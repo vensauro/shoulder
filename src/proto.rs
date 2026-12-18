@@ -17,7 +17,7 @@ pub const KIND_AUDIO: u8 = 2;
 
 /// Record is a keyframe: a viewer can start decoding here.
 pub const F_KEY: u8 = 1;
-/// Record is the H.264 decoder configuration (SPS/PPS).
+/// Record is the decoder configuration (H.264/HEVC parameter sets, AV1 sequence header).
 pub const F_CONFIG: u8 = 2;
 /// Audio record is Opus-compressed (48 kHz stereo); unset means legacy raw PCM.
 pub const F_OPUS: u8 = 4;
@@ -48,7 +48,15 @@ pub enum ClientMsg {
         /// Viewer only: optional nick shown to the host on join/leave.
         #[serde(default)]
         viewer_nick: Option<String>,
+        /// Viewer only: the codecs it can decode ([`Codec::name`]). Older viewers
+        /// leave it out; they only know H.264.
+        #[serde(default)]
+        codecs: Option<Vec<String>>,
     },
+    /// Viewer: the video arrives late because data is piling up on the way.
+    /// The relay throws away what it has queued for this viewer and starts
+    /// again at the next keyframe.
+    Behind,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -64,7 +72,59 @@ pub enum ServerMsg {
         joined: Option<String>,
         #[serde(default)]
         left: Option<String>,
+        /// The codecs every viewer in the room can decode. Older relays leave it
+        /// out, and then only H.264 is safe.
+        #[serde(default)]
+        codecs: Option<Vec<String>>,
     },
+}
+
+/// Video codecs, best first: at the same bitrate AV1 looks better than HEVC,
+/// which looks better than H.264. H.264 is the one every computer can decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Codec {
+    Av1,
+    Hevc,
+    H264,
+}
+
+impl Codec {
+    pub const ALL: [Codec; 3] = [Codec::Av1, Codec::Hevc, Codec::H264];
+
+    /// The name on the wire and on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Codec::Av1 => "av1",
+            Codec::Hevc => "hevc",
+            Codec::H264 => "h264",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::Av1 => "AV1",
+            Codec::Hevc => "HEVC",
+            Codec::H264 => "H.264",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Codec> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "av1" => Some(Codec::Av1),
+            "hevc" | "h265" => Some(Codec::Hevc),
+            "h264" | "avc" => Some(Codec::H264),
+            _ => None,
+        }
+    }
+
+    /// The codecs named in `names`, best first; names it doesn't know are skipped.
+    pub fn list(names: &[String]) -> Vec<Codec> {
+        Codec::ALL.into_iter().filter(|c| names.iter().any(|n| n == c.name())).collect()
+    }
+
+    pub fn names(codecs: &[Codec]) -> Vec<String> {
+        codecs.iter().map(|c| c.name().to_string()).collect()
+    }
 }
 
 pub async fn write_record(s: &mut quinn::SendStream, body: &[u8]) -> Result<()> {

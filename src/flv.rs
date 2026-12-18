@@ -4,6 +4,7 @@
 //! frame can be sent the moment it is written, with no need to wait for the
 //! start of the next one (which a raw H.264 stream would require).
 
+use crate::proto::Codec;
 use anyhow::{bail, Result};
 use std::io::{self, Read, Write};
 
@@ -52,6 +53,53 @@ impl<R: Read> Reader<R> {
     }
 }
 
+/// What a video tag holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packet {
+    /// Decoder configuration (sequence header).
+    Config,
+    /// A coded frame; `key` when decoding can start there.
+    Frame { key: bool },
+    /// Anything else (end of sequence, metadata): not needed to decode.
+    Other,
+}
+
+/// Reads the header of a video tag body: its codec and what it carries.
+///
+/// H.264 uses the classic FLV layout (codec id 7). HEVC and AV1 use
+/// "Enhanced RTMP" FLV, which ffmpeg 6.1+ writes: the top bit of the first byte
+/// is set and a FourCC names the codec.
+pub fn video_packet(body: &[u8]) -> Option<(Codec, Packet)> {
+    let b0 = *body.first()?;
+    let frame_type = (b0 >> 4) & 0x07;
+    if b0 & 0x80 != 0 {
+        let codec = match body.get(1..5)? {
+            b"av01" => Codec::Av1,
+            b"hvc1" => Codec::Hevc,
+            b"avc1" => Codec::H264,
+            _ => return None,
+        };
+        let packet = match b0 & 0x0f {
+            0 => Packet::Config,
+            // CodedFrames (with composition time) and CodedFramesX (without).
+            1 | 3 => Packet::Frame { key: frame_type == 1 },
+            _ => Packet::Other,
+        };
+        return Some((codec, packet));
+    }
+    let codec = match b0 & 0x0f {
+        7 => Codec::H264,
+        12 => Codec::Hevc, // the pre-standard HEVC id some muxers used
+        _ => return None,
+    };
+    let packet = match body.get(1)? {
+        0 => Packet::Config,
+        1 => Packet::Frame { key: frame_type == 1 },
+        _ => Packet::Other,
+    };
+    Some((codec, packet))
+}
+
 /// FLV file header for a video-only stream, including PreviousTagSize0.
 pub const HEADER_VIDEO_ONLY: &[u8] = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00";
 
@@ -78,5 +126,23 @@ mod tests {
         let t = r.next_tag().unwrap().unwrap();
         assert_eq!((t.kind, t.ts, &t.body[..]), (TAG_VIDEO, 0x0102_0304, &b"abc"[..]));
         assert!(r.next_tag().unwrap().is_none());
+    }
+
+    #[test]
+    fn video_packets() {
+        // Tag starts as ffmpeg writes them (see the test clips in assets/probe).
+        let p = |b: &[u8]| video_packet(b).unwrap();
+        assert_eq!(p(&[0x17, 0, 0, 0, 0]), (Codec::H264, Packet::Config));
+        assert_eq!(p(&[0x17, 1, 0, 0, 0]), (Codec::H264, Packet::Frame { key: true }));
+        assert_eq!(p(&[0x27, 1, 0, 0, 0]), (Codec::H264, Packet::Frame { key: false }));
+        assert_eq!(p(&[0x17, 2, 0, 0, 0]), (Codec::H264, Packet::Other));
+        assert_eq!(p(b"\x90av01\x81"), (Codec::Av1, Packet::Config));
+        assert_eq!(p(b"\x91av01\x12"), (Codec::Av1, Packet::Frame { key: true }));
+        assert_eq!(p(b"\xa1av01\x12"), (Codec::Av1, Packet::Frame { key: false }));
+        assert_eq!(p(b"\xd4av01\x02"), (Codec::Av1, Packet::Other));
+        assert_eq!(p(b"\x90hvc1\x01"), (Codec::Hevc, Packet::Config));
+        assert_eq!(p(b"\x93hvc1\x00"), (Codec::Hevc, Packet::Frame { key: true }));
+        assert_eq!(p(b"\xa3hvc1\x00"), (Codec::Hevc, Packet::Frame { key: false }));
+        assert!(video_packet(b"\x90vp09").is_none());
     }
 }
