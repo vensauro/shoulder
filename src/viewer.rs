@@ -81,7 +81,7 @@ pub struct Watch {
     pub shared: Arc<Shared>,
     rt: Option<tokio::runtime::Runtime>,
     decoder: Arc<Mutex<Option<Child>>>,
-    _player: Option<Arc<Player>>,
+    player: Option<Arc<Player>>,
 }
 
 impl Drop for Watch {
@@ -124,7 +124,18 @@ impl Watch {
         };
         let rt = crate::runtime()?;
         rt.spawn(net_loop(p, dtx, player.clone(), shared.clone(), notify));
-        Ok(Watch { shared, rt: Some(rt), decoder, _player: player })
+        Ok(Watch { shared, rt: Some(rt), decoder, player })
+    }
+
+    /// Sound volume from 0 (muted) to 1. Does nothing when there is no sound.
+    pub fn set_volume(&self, v: f32) {
+        if let Some(p) = &self.player {
+            p.set_gain(v);
+        }
+    }
+
+    pub fn has_sound(&self) -> bool {
+        self.player.is_some()
     }
 }
 

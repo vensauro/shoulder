@@ -21,7 +21,64 @@ pub struct Chunk {
     pub pcm: Vec<i16>,
 }
 
-pub fn start_capture(source: Option<String>, tx: mpsc::Sender<Chunk>) -> Result<String> {
+/// Which apps' sound to send (Windows, and Linux with PipeWire).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum AppAudio {
+    /// Everything the computer plays.
+    #[default]
+    All,
+    /// Everything except these apps (executable names, e.g. `Discord.exe`).
+    Except(Vec<String>),
+    /// Only these apps.
+    Only(Vec<String>),
+}
+
+/// An app with sound: its executable name and whether it plays right now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundApp {
+    pub exe: String,
+    pub active: bool,
+}
+
+/// Whether this computer can send only some apps' sound: Windows 10 2004+,
+/// or Linux with PipeWire.
+pub fn apps_supported() -> bool {
+    #[cfg(windows)]
+    return true;
+    #[cfg(target_os = "linux")]
+    return crate::pipewire::available();
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Apps whose sound can be picked; empty where that isn't supported.
+pub fn sound_apps() -> Vec<SoundApp> {
+    #[cfg(windows)]
+    return crate::win::audio_apps().into_iter().map(|a| SoundApp { exe: a.exe, active: a.active }).collect();
+    #[cfg(target_os = "linux")]
+    return crate::pipewire::audio_apps();
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
+/// Undoes what sending some apps' sound set up (Linux: the virtual output). Call when the
+/// session ends, before the program may exit.
+pub fn stop_capture() {
+    #[cfg(target_os = "linux")]
+    crate::pipewire::cleanup();
+}
+
+pub fn start_capture(source: Option<String>, apps: &AppAudio, tx: mpsc::Sender<Chunk>) -> Result<String> {
+    if *apps != AppAudio::All {
+        #[cfg(windows)]
+        return crate::win::capture_apps(apps, tx);
+        #[cfg(target_os = "linux")]
+        return crate::pipewire::capture_apps(apps, tx);
+        #[allow(unreachable_code)]
+        {
+            bail!("choosing which apps to send only works on Windows and Linux (PipeWire)");
+        }
+    }
     #[cfg(target_os = "linux")]
     return linux_parec(source, tx);
     #[cfg(not(target_os = "linux"))]
@@ -32,7 +89,7 @@ pub fn start_capture(source: Option<String>, tx: mpsc::Sender<Chunk>) -> Result<
 }
 
 #[cfg(target_os = "linux")]
-fn linux_parec(source: Option<String>, tx: mpsc::Sender<Chunk>) -> Result<String> {
+pub fn linux_parec(source: Option<String>, tx: mpsc::Sender<Chunk>) -> Result<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let dev = source.unwrap_or_else(|| "@DEFAULT_MONITOR@".into());
@@ -161,6 +218,8 @@ struct PlayBuf {
     frac: f64,
     prev: [f32; 2],
     primed: bool,
+    /// 0 = muted, 1 = as sent.
+    gain: f32,
 }
 
 pub struct Player {
@@ -185,6 +244,7 @@ impl Player {
             frac: 0.0,
             prev: [0.0; 2],
             primed: false,
+            gain: 1.0,
         }));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
@@ -223,6 +283,11 @@ impl Player {
         });
         rrx.recv()??;
         Ok(Arc::new(Player { buf, stop }))
+    }
+
+    /// Volume from 0 (muted) to 1.
+    pub fn set_gain(&self, gain: f32) {
+        self.buf.lock().unwrap().gain = gain.clamp(0.0, 1.0);
     }
 
     /// Queues interleaved stereo PCM recorded at `in_rate`, resampling linearly.
@@ -278,9 +343,11 @@ where
             if !b.primed && b.q.len() >= target {
                 b.primed = true;
             }
+            // Squared, so each volume step sounds about as big as the last.
+            let g = b.gain * b.gain;
             for fr in out.chunks_mut(chans) {
                 let (l, r) = if b.primed && b.q.len() >= 2 {
-                    (b.q.pop_front().unwrap(), b.q.pop_front().unwrap())
+                    (b.q.pop_front().unwrap() * g, b.q.pop_front().unwrap() * g)
                 } else {
                     b.primed = false;
                     (0.0, 0.0)

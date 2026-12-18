@@ -38,6 +38,40 @@ pub struct Config {
     pub server_passwords: BTreeMap<String, String>,
     #[serde(default)]
     pub host_quality: Option<Quality>,
+    /// The monitor picked last time (Windows; ddagrab's output index).
+    #[serde(default)]
+    pub host_monitor: Option<u32>,
+    #[serde(default)]
+    pub host_sound: Option<SoundChoice>,
+    /// Watching: sound volume 0..=1, and whether it is muted.
+    #[serde(default)]
+    pub watch_volume: Option<f32>,
+    #[serde(default)]
+    pub watch_muted: bool,
+}
+
+/// What sound the Host tab sends.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct SoundChoice {
+    pub mode: SoundMode,
+    /// The apps left out in `Except` mode (executable names, e.g. `Discord.exe`).
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub except: Vec<String>,
+    /// The apps sent in `Only` mode.
+    #[serde(default)]
+    pub only: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub enum SoundMode {
+    Off,
+    /// Everything the computer plays.
+    #[default]
+    All,
+    /// Everything except some apps.
+    Except,
+    /// Only the chosen apps.
+    Only,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -147,5 +181,35 @@ impl Server {
             .context("saving the server's fingerprint")?;
         }
         Ok((ep, conn))
+    }
+}
+
+/// Reads a list that older versions saved as a single value (or null).
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(d)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(s)) => vec![s],
+        Some(OneOrMany::Many(v)) => v,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn except_reads_old_and_new() {
+        let old: SoundChoice = serde_json::from_str(r#"{"mode":"Except","except":"Discord.exe"}"#).unwrap();
+        assert_eq!(old.except, vec!["Discord.exe"]);
+        let none: SoundChoice = serde_json::from_str(r#"{"mode":"All","except":null}"#).unwrap();
+        assert!(none.except.is_empty());
+        let new: SoundChoice = serde_json::from_str(r#"{"mode":"Except","except":["a.exe","b.exe"]}"#).unwrap();
+        assert_eq!(new.except.len(), 2);
     }
 }

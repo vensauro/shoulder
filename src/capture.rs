@@ -137,6 +137,27 @@ pub fn print_encoders() -> Result<()> {
     Ok(())
 }
 
+/// A screen that can be captured, as the Host tab lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screen {
+    /// `--monitor` / ddagrab's `output_idx`.
+    pub index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// The screens to choose from; empty where the system picks (Linux).
+pub fn screens() -> Vec<Screen> {
+    #[cfg(windows)]
+    return crate::win::monitors()
+        .into_iter()
+        .map(|m| Screen { index: m.index, width: m.width, height: m.height, primary: m.primary })
+        .collect();
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 #[allow(dead_code)] // some fields are only used on one platform
 pub struct Opts {
     pub fps: u32,

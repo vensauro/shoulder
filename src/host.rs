@@ -68,6 +68,22 @@ pub struct HostArgs {
     /// PulseAudio/PipeWire source to send (Linux). Default: what the default output plays
     #[arg(long)]
     pub audio_source: Option<String>,
+    /// Windows/Linux: send only this app's sound, e.g. --audio-only game.exe (repeat for more apps)
+    #[arg(long, value_name = "EXE")]
+    pub audio_only: Vec<String>,
+    /// Windows/Linux: send everything except this app's sound, e.g. --audio-except Discord.exe (repeat for more apps)
+    #[arg(long, value_name = "EXE", conflicts_with = "audio_only")]
+    pub audio_except: Vec<String>,
+}
+
+impl HostArgs {
+    fn app_audio(&self) -> audio::AppAudio {
+        match (self.audio_except.is_empty(), self.audio_only.is_empty()) {
+            (false, _) => audio::AppAudio::Except(self.audio_except.clone()),
+            (true, false) => audio::AppAudio::Only(self.audio_only.clone()),
+            (true, true) => audio::AppAudio::All,
+        }
+    }
 }
 
 /// What a host session reports as it goes: printed by the CLI, shown by the app.
@@ -383,7 +399,7 @@ async fn session(
     let (atx, mut arx) = mpsc::channel::<audio::Chunk>(64);
     if !a.no_audio {
         report(HostEvent::Audio(
-            audio::start_capture(a.audio_source.clone(), atx).map_err(|e| format!("{e:#}")),
+            audio::start_capture(a.audio_source.clone(), &a.app_audio(), atx).map_err(|e| format!("{e:#}")),
         ));
     } else {
         drop(atx);
@@ -434,6 +450,7 @@ async fn session(
         _ = stop => Ok(()),
     };
     drop(_reap);
+    audio::stop_capture();
     conn.close(0u32.into(), b"host stopped");
     tokio::time::sleep(Duration::from_millis(100)).await;
     result

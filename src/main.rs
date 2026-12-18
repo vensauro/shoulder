@@ -22,6 +22,10 @@ mod ui;
 mod viewer;
 #[cfg(all(feature = "client", target_os = "linux"))]
 mod wayland;
+#[cfg(all(feature = "client", target_os = "linux"))]
+mod pipewire;
+#[cfg(all(feature = "client", windows))]
+mod win;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -51,6 +55,20 @@ enum Cmd {
     /// Show which hardware video encoders work on this computer.
     #[cfg(feature = "client")]
     Encoders,
+    /// List the monitors (for --monitor) and the apps playing sound (for --audio-only/--audio-except).
+    #[cfg(feature = "client")]
+    Devices,
+    /// Record the sound a host would send for a few seconds and print its level.
+    #[cfg(feature = "client")]
+    #[command(hide = true)]
+    AudioMeter {
+        #[arg(long, value_name = "EXE")]
+        audio_only: Vec<String>,
+        #[arg(long, value_name = "EXE")]
+        audio_except: Vec<String>,
+        #[arg(long, default_value_t = 4)]
+        seconds: u64,
+    },
 }
 
 #[cfg(feature = "client")]
@@ -92,6 +110,61 @@ fn main() -> Result<()> {
         Some(Cmd::Host(a)) => runtime()?.block_on(host::run(a)),
         #[cfg(feature = "client")]
         Some(Cmd::Encoders) => capture::print_encoders(),
+        #[cfg(feature = "client")]
+        Some(Cmd::Devices) => {
+            let screens = capture::screens();
+            if screens.is_empty() {
+                println!("monitors: chosen by the system (X11 display or the Wayland dialog)");
+            }
+            for s in screens {
+                let main = if s.primary { "  (main)" } else { "" };
+                println!("--monitor {}   {}x{}{main}", s.index, s.width, s.height);
+            }
+            let apps = audio::sound_apps();
+            if apps.is_empty() {
+                println!("\napps: none found (picking apps needs Windows, or Linux with PipeWire)");
+            } else {
+                println!("\napps with sound:");
+            }
+            for a in apps {
+                println!("  {}{}", a.exe, if a.active { "   (playing)" } else { "" });
+            }
+            Ok(())
+        }
+        #[cfg(feature = "client")]
+        Some(Cmd::AudioMeter { audio_only, audio_except, seconds }) => {
+            let apps = match (audio_except.is_empty(), audio_only.is_empty()) {
+                (false, _) => audio::AppAudio::Except(audio_except),
+                (true, false) => audio::AppAudio::Only(audio_only),
+                (true, true) => audio::AppAudio::All,
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            println!("recording {}", audio::start_capture(None, &apps, tx)?);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            let (mut sum, mut n, mut chunks) = (0f64, 0u64, 0u32);
+            while std::time::Instant::now() < end {
+                let c = match rx.try_recv() {
+                    Ok(c) => c,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                chunks += 1;
+                for s in c.pcm {
+                    sum += (s as f64).powi(2);
+                    n += 1;
+                }
+                if chunks % 100 == 0 {
+                    let rms = (sum / n.max(1) as f64).sqrt();
+                    println!("{chunks:5} chunks  rms {rms:7.1}");
+                    (sum, n) = (0.0, 0);
+                }
+            }
+            audio::stop_capture();
+            Ok(())
+        }
         #[cfg(feature = "client")]
         Some(Cmd::Watch(a)) => watch(a),
         #[cfg(feature = "client")]
