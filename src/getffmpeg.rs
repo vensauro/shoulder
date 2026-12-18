@@ -67,6 +67,25 @@ fn find_exe(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The size of the ffmpeg the app downloaded, if it's there.
+pub fn downloaded_size() -> Option<u64> {
+    std::fs::metadata(own_ffmpeg()).ok().filter(|m| m.is_file()).map(|m| m.len())
+}
+
+/// Deletes the ffmpeg the app downloaded (its whole folder). Fails while
+/// a stream is using it.
+pub fn remove() -> Result<()> {
+    let dir = own_ffmpeg().parent().context("ffmpeg folder")?.to_path_buf();
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            bail!("ffmpeg is in use: stop watching and hosting first")
+        }
+        Err(e) => Err(e).with_context(|| format!("deleting {}", dir.display())),
+    }
+}
+
 /// Downloads ffmpeg into the app's data folder. `progress` gets the bytes
 /// downloaded so far, now and then. Blocks until done (a minute or so).
 pub fn download(progress: impl Fn(u64)) -> Result<PathBuf> {

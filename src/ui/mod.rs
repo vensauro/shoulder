@@ -221,6 +221,9 @@ struct Shell {
     /// Where Settings goes back to.
     back_to: Tab,
     s_error: Option<SharedString>,
+    /// Why deleting the downloaded ffmpeg failed.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    f_error: Option<SharedString>,
     quality: Quality,
     sound: SoundChoice,
     /// Screens to pick from (Windows), and the one picked.
@@ -294,6 +297,7 @@ impl Shell {
             }),
             back_to: Tab::Watch,
             s_error: None,
+            f_error: None,
             quality: cfg.host_quality.unwrap_or_default(),
             sound: cfg.host_sound.clone().unwrap_or_default(),
             screens: Vec::new(),
@@ -1174,6 +1178,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
             )
             .child(hint("Enter to save"))
+            .children(self.render_ffmpeg_settings(cx))
             .child(
                 div()
                     .mt(px(14.))
@@ -1192,6 +1197,62 @@ impl Shell {
                         ),
                     ),
             )
+    }
+
+    /// Which ffmpeg the app uses and, when it's the one the app downloaded,
+    /// a way to delete it.
+    #[cfg(windows)]
+    fn render_ffmpeg_settings(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if matches!(self.ffmpeg, Ffmpeg::Checking | Ffmpeg::Downloading(_)) {
+            return None;
+        }
+        let downloaded = crate::getffmpeg::downloaded_size();
+        let used = crate::capture::ffmpeg_bin();
+        let own = crate::capture::own_ffmpeg();
+        let using_own = downloaded.is_some() && std::path::Path::new(&used) == own;
+        let text = match (&self.ffmpeg, downloaded) {
+            (Ffmpeg::Missing | Ffmpeg::Failed(_), _) => "Not installed.".to_string(),
+            (_, Some(size)) if using_own => format!(
+                "Downloaded by this app ({} MB), in {}",
+                size / 1_000_000,
+                own.parent().map(|d| d.display().to_string()).unwrap_or_default()
+            ),
+            (_, Some(size)) => format!(
+                "Using {used}. The copy this app downloaded ({} MB) isn't used.",
+                size / 1_000_000
+            ),
+            (_, None) if used == "ffmpeg" => "Using the one installed on this computer.".to_string(),
+            (_, None) => format!("Using {used}"),
+        };
+        let section = div()
+            .mt(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("ffmpeg"))
+            .child(hint(text))
+            .children(self.f_error.clone().map(error_line));
+        Some(match downloaded {
+            Some(_) => section.child(
+                div().flex().child(
+                    chip("delete-ffmpeg".into(), "Delete downloaded ffmpeg", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.f_error = crate::getffmpeg::remove().err().map(|e| format!("{e:#}").into());
+                            if this.f_error.is_none() {
+                                this.check_ffmpeg(cx);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                ),
+            ),
+            None => section,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn render_ffmpeg_settings(&self, _: &mut Context<Self>) -> Option<Div> {
+        None
     }
 
     fn render_host_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
