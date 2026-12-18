@@ -26,6 +26,8 @@ pub struct Config {
     #[serde(default)]
     pub host_nick: Option<String>,
     #[serde(default)]
+    pub viewer_nick: Option<String>,
+    #[serde(default)]
     pub last_watched: Option<String>,
     /// Lets the Wayland portal skip its dialog next time.
     #[serde(default)]
