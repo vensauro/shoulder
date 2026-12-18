@@ -1030,6 +1030,24 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
             )
             .child(hint("Enter to save"))
+            .child(
+                div()
+                    .mt(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Diagnostics"))
+                    .child(hint(
+                        "Every run keeps a log of how the stream went: frames per second at each step, \
+                         and every drop with its cause. If the picture stutters, send the newest file.",
+                    ))
+                    .child(
+                        div().flex().child(
+                            chip("open-logs".into(), "Open logs folder", false)
+                                .on_click(|_, _, _| open_logs_folder()),
+                        ),
+                    ),
+            )
     }
 
     fn render_host_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1846,6 +1864,22 @@ fn field(label: &'static str, input: &Entity<TextInput>) -> Div {
         .gap(px(6.))
         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(label))
         .child(input.clone())
+}
+
+/// Shows the diagnostic logs in the file manager, this run's file selected where possible.
+fn open_logs_folder() {
+    let dir = crate::diag::dir();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    let r = match crate::diag::path() {
+        Some(f) => std::process::Command::new("explorer").arg(format!("/select,{}", f.display())).spawn(),
+        None => std::process::Command::new("explorer").arg(&dir).spawn(),
+    };
+    #[cfg(not(windows))]
+    let r = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    if let Err(e) = r {
+        eprintln!("could not open {}: {e}", dir.display());
+    }
 }
 
 fn hint(s: impl Into<SharedString>) -> Div {

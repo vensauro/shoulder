@@ -167,6 +167,7 @@ impl Room {
                     }
                     if v.video.try_send((now, rec.clone())).is_err() {
                         v.need_key = true;
+                        crate::diag!("relay", "{}: queue full (network too slow for them): skipping to the next keyframe", v.nick);
                     }
                 }
             }
@@ -292,7 +293,7 @@ impl Relay {
                         .unwrap_or_else(|| "a friend".into());
                     let (vtx, vrx) = mpsc::channel::<(Instant, Rec)>(VIDEO_QUEUE);
                     let (atx, arx) = mpsc::channel::<Rec>(AUDIO_QUEUE);
-                    viewer_rx = Some((vrx, arx));
+                    viewer_rx = Some((vrx, arx, vnick.clone()));
                     let _ = ctx.send(ServerMsg::Welcome);
                     let _ = ctx.send(if r.host.is_some() {
                         ServerMsg::HostOnline { protected: r.protected }
@@ -354,7 +355,7 @@ impl Relay {
                     r.broadcast(ServerMsg::HostOffline);
                 }
             }
-            Some((mut vrx, mut arx)) => {
+            Some((mut vrx, mut arx, vnick)) => {
                 let behind = Notify::new();
                 // The viewer's side of the control stream: it may say it's behind.
                 let listen = async {
@@ -378,10 +379,13 @@ impl Relay {
                     let video = async {
                         // After a drop: wait for a keyframe, then send the config before it.
                         let mut skipping = false;
+                        // Frames dropped for being old: since when, how many.
+                        let mut old: Option<(Instant, u32)> = None;
                         loop {
                             tokio::select! {
                                 biased;
                                 _ = behind.notified() => {
+                                    crate::diag!("relay", "{vnick} is behind: dropping what we hold for them, starting at the next keyframe");
                                     // Whatever QUIC still holds for the old stream is
                                     // thrown away with it.
                                     let _ = vs.reset(0u32.into());
@@ -397,8 +401,22 @@ impl Relay {
                                         continue;
                                     }
                                     if at.elapsed() > MAX_AGE || (skipping && flags & F_KEY == 0) {
+                                        if at.elapsed() > MAX_AGE && old.is_none() {
+                                            crate::diag!(
+                                                "relay",
+                                                "{vnick}: frames waited {} ms here (sending to them is too slow): skipping to the next keyframe",
+                                                at.elapsed().as_millis()
+                                            );
+                                            old = Some((Instant::now(), 0));
+                                        }
+                                        if let Some((_, n)) = &mut old {
+                                            *n += 1;
+                                        }
                                         skipping = true;
                                         continue;
+                                    }
+                                    if let Some((since, n)) = old.take() {
+                                        crate::diag!("relay", "{vnick}: back at a keyframe, {n} frames dropped over {} ms", since.elapsed().as_millis());
                                     }
                                     if skipping {
                                         let config = room_arc.lock().unwrap().config.clone();
@@ -448,9 +466,18 @@ async fn open_video(conn: &quinn::Connection) -> Result<quinn::SendStream> {
 }
 
 async fn host_media(room: Arc<Mutex<Room>>, host_id: u64, kind: u8, mut r: quinn::RecvStream) {
+    let mut last: Option<Instant> = None;
     while let Ok(Some(rec)) = read_record(&mut r).await {
         if rec.is_empty() {
             continue;
+        }
+        if kind == KIND_VIDEO {
+            let now = Instant::now();
+            if let Some(gap) = last.replace(now).map(|t| now.duration_since(t)) {
+                if gap >= Duration::from_millis(250) {
+                    crate::diag!("relay", "no video from the host for {} ms", gap.as_millis());
+                }
+            }
         }
         if !room.lock().unwrap().dispatch(host_id, kind, Arc::new(rec)) {
             break;

@@ -10,6 +10,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod config;
 mod crypto;
+mod diag;
 mod link;
 mod proto;
 mod relay;
@@ -119,7 +120,10 @@ fn main() -> Result<()> {
     match cli.cmd {
         Some(Cmd::Serve(a)) => runtime()?.block_on(relay::serve(a)),
         #[cfg(feature = "client")]
-        Some(Cmd::Host(a)) => runtime()?.block_on(host::run(a)),
+        Some(Cmd::Host(a)) => {
+            diag::start("host");
+            runtime()?.block_on(host::run(a))
+        }
         #[cfg(feature = "client")]
         Some(Cmd::Encoders) => capture::print_encoders(),
         #[cfg(feature = "client")]
@@ -189,10 +193,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(feature = "client")]
-        Some(Cmd::Watch(a)) => watch(a),
+        Some(Cmd::Watch(a)) => {
+            diag::start("watch");
+            watch(a)
+        }
         #[cfg(feature = "client")]
         None => {
             hide_own_console();
+            diag::start("app");
             ui::run(ui::Launch { watch: None, fullscreen: false, swdec: false, audio: true, bt601: false })
         }
         #[cfg(not(feature = "client"))]

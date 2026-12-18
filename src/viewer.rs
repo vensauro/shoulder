@@ -11,6 +11,7 @@ use crate::capture::{check_ffmpeg, ffmpeg};
 use crate::config::Server;
 use crate::crypto::{room_key, Sealer};
 use crate::decode::{self, Colors, Method};
+use crate::diag;
 use crate::flv;
 use crate::proto::*;
 use anyhow::{bail, Result};
@@ -78,8 +79,139 @@ struct Timing {
     asked_at: Option<Instant>,
 }
 
+/// What each stage did during the current second, for the diagnostic log.
+#[derive(Default)]
+struct ViewDiag {
+    /// "watch <nick>", the log lines' tag.
+    tag: std::sync::OnceLock<String>,
+    stop: std::sync::atomic::AtomicBool,
+    recv: AtomicU64,
+    recv_bytes: AtomicU64,
+    /// Time between video frames arriving.
+    arrival: diag::Timer,
+    /// The largest gap between the send times of consecutive frames: a gap
+    /// already there when the host sent them.
+    sent_gap_ms: AtomicU64,
+    late_max: AtomicU64,
+    last: Mutex<Option<(Instant, u32)>>,
+    /// Frames given to the decoder, and how long writing each took.
+    fed: AtomicU64,
+    feed: diag::Timer,
+    /// Frames out of the decoder; from arrival to decoded; converting to BGRA.
+    out: AtomicU64,
+    decode: diag::Timer,
+    convert: diag::Timer,
+    /// Frames the window took, and the time between them.
+    taken: AtomicU64,
+    window_gap: diag::Timer,
+    last_taken: Mutex<Option<Instant>>,
+    /// Decoded, then replaced by the next before the window took it.
+    replaced: AtomicU64,
+    /// Lost before decoding: the decoder's queue was full / waiting for a keyframe after that.
+    lost_full: AtomicU64,
+    lost_wait_key: AtomicU64,
+    /// Since when frames are being dropped, and how many so far.
+    dropping: Mutex<Option<(Instant, u64)>>,
+}
+
+impl ViewDiag {
+    fn tag(&self) -> &str {
+        self.tag.get().map(String::as_str).unwrap_or("watch")
+    }
+
+    /// A video frame arrived; notes a long silence before it.
+    fn arrival(&self, now: Instant, ts: u32, len: usize) {
+        self.recv.fetch_add(1, Relaxed);
+        self.recv_bytes.fetch_add(len as u64, Relaxed);
+        let prev = self.last.lock().unwrap().replace((now, ts));
+        let Some((at, prev_ts)) = prev else { return };
+        let gap = now.duration_since(at);
+        let sent_gap = ts.wrapping_sub(prev_ts) as u64;
+        // A jump back is the host starting over, not a gap.
+        if sent_gap < 60_000 {
+            self.sent_gap_ms.fetch_max(sent_gap, Relaxed);
+        }
+        self.arrival.add(gap);
+        if gap >= Duration::from_millis(250) {
+            crate::diag!(
+                self.tag(),
+                "no video for {} ms (the host sent these {} ms apart{})",
+                gap.as_millis(),
+                sent_gap,
+                if sent_gap + 100 < gap.as_millis() as u64 {
+                    ", so the delay is on the way: network or server"
+                } else if sent_gap > gap.as_millis() as u64 + 100 {
+                    ": frames between them were dropped on the way (the server skipped to a keyframe)"
+                } else {
+                    ", so the host itself paused"
+                }
+            );
+        }
+    }
+
+    /// A frame was lost before decoding.
+    fn lost(&self, why: &str, full: bool) {
+        if full {
+            self.lost_full.fetch_add(1, Relaxed);
+        } else {
+            self.lost_wait_key.fetch_add(1, Relaxed);
+        }
+        let mut d = self.dropping.lock().unwrap();
+        match &mut *d {
+            Some((_, n)) => *n += 1,
+            None => {
+                crate::diag!(self.tag(), "dropping frames until the next keyframe: {why}");
+                *d = Some((Instant::now(), 1));
+            }
+        }
+    }
+
+    /// Frames go to the decoder again.
+    fn resumed(&self) {
+        if let Some((since, n)) = self.dropping.lock().unwrap().take() {
+            crate::diag!(
+                self.tag(),
+                "back at a keyframe: {n} frames dropped over {} ms",
+                since.elapsed().as_millis()
+            );
+        }
+    }
+
+    /// One line on the last second.
+    fn report(&self, shared: &Shared) {
+        let recv = self.recv.swap(0, Relaxed);
+        let bytes = self.recv_bytes.swap(0, Relaxed);
+        let lost_full = self.lost_full.swap(0, Relaxed);
+        let lost_wait = self.lost_wait_key.swap(0, Relaxed);
+        crate::diag!(
+            self.tag(),
+            "recv {recv} fr {:.1} Mbps, every {} ms (sent ≤{} ms apart), late {} ms (max {}), rtt {} ms \
+             | {}: fed {} (write {} ms), out {}, arrival→decoded {} ms, to BGRA {} ms \
+             | window took {} (every {} ms), {} replaced unseen | lost: {} decoder full, {} waiting keyframe",
+            bytes as f64 * 8.0 / 1e6,
+            self.arrival.take(),
+            self.sent_gap_ms.swap(0, Relaxed),
+            shared.jitter_ms.load(Relaxed),
+            self.late_max.swap(0, Relaxed),
+            shared.rtt_ms.load(Relaxed),
+            shared.decoder().unwrap_or_else(|| "no decoder".into()),
+            self.fed.swap(0, Relaxed),
+            self.feed.take(),
+            self.out.swap(0, Relaxed),
+            self.decode.take(),
+            self.convert.take(),
+            self.taken.swap(0, Relaxed),
+            self.window_gap.take(),
+            self.replaced.swap(0, Relaxed),
+            lost_full,
+            lost_wait,
+        );
+    }
+}
+
 #[derive(Default)]
 pub struct Shared {
+    diag: ViewDiag,
     frame: Mutex<Option<Frame>>,
     state: Mutex<Option<State>>,
     in_flight: Mutex<VecDeque<Instant>>,
@@ -101,7 +233,15 @@ pub struct Shared {
 
 impl Shared {
     pub fn take_frame(&self) -> Option<Frame> {
-        self.frame.lock().unwrap().take()
+        let f = self.frame.lock().unwrap().take();
+        if f.is_some() {
+            let now = Instant::now();
+            self.diag.taken.fetch_add(1, Relaxed);
+            if let Some(prev) = self.diag.last_taken.lock().unwrap().replace(now) {
+                self.diag.window_gap.add(now.duration_since(prev));
+            }
+        }
+        f
     }
 
     pub fn state(&self) -> State {
@@ -153,6 +293,7 @@ impl Drop for Watch {
         if let Some(mut c) = self.decoder.lock().unwrap().take() {
             let _ = c.kill();
         }
+        self.shared.diag.stop.store(true, Relaxed);
     }
 }
 
@@ -166,6 +307,20 @@ impl Watch {
         check_ffmpeg()?;
         decode::warm_up();
         let shared = Arc::new(Shared::default());
+        let _ = shared.diag.tag.set(format!("watch {}", p.nick));
+        crate::diag!(shared.diag.tag(), "start (decoding on the {})", if p.swdec { "CPU" } else { "GPU if it can" });
+        {
+            // A line a second while live.
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                while !shared.diag.stop.load(Relaxed) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if shared.state() == State::Live && !shared.diag.stop.load(Relaxed) {
+                        shared.diag.report(&shared);
+                    }
+                }
+            });
+        }
         let decoder: Arc<Mutex<Option<Child>>> = Arc::default();
         let (dtx, drx) = sync_channel::<DecMsg>(DECODE_QUEUE);
         {
@@ -204,6 +359,7 @@ impl Watch {
 fn set_state(shared: &Shared, notify: &Notify, s: State) {
     let mut g = shared.state.lock().unwrap();
     if g.as_ref() != Some(&s) {
+        crate::diag!(shared.diag.tag(), "{s:?}");
         *g = Some(s);
         drop(g);
         notify(Event::State);
@@ -213,6 +369,9 @@ fn set_state(shared: &Shared, notify: &Notify, s: State) {
 fn set_problem(shared: &Shared, notify: &Notify, p: Option<String>) {
     let mut g = shared.problem.lock().unwrap();
     if *g != p {
+        if let Some(p) = &p {
+            crate::diag!(shared.diag.tag(), "problem: {p}");
+        }
         *g = p;
         drop(g);
         notify(Event::State);
@@ -431,19 +590,36 @@ async fn video_reader(
             tokio::task::block_in_place(|| dtx.send(m))?;
             continue;
         }
+        shared.diag.arrival(now, ts, rec.len());
         if arrived(shared, ts, now) {
+            crate::diag!(
+                shared.diag.tag(),
+                "video {} ms late for over a second: asking the server to drop what it holds for us",
+                shared.jitter_ms.load(Relaxed)
+            );
             let _ = ctl.send(ClientMsg::Behind);
         }
+        shared.diag.late_max.fetch_max(shared.jitter_ms.load(Relaxed), Relaxed);
         let key = flags & F_KEY != 0;
         if need_key && !key {
             shared.skipped.fetch_add(1, Relaxed);
+            shared.diag.lost("", false);
             continue;
         }
         match dtx.try_send(DecMsg::Frame { key, ts, body, received_at: now }) {
-            Ok(()) => need_key = false,
+            Ok(()) => {
+                if need_key {
+                    shared.diag.resumed();
+                }
+                need_key = false
+            }
             Err(TrySendError::Full(_)) => {
                 need_key = true;
                 shared.skipped.fetch_add(1, Relaxed);
+                shared.diag.lost(
+                    &format!("the decoder is behind ({DECODE_QUEUE} frames waiting for it)"),
+                    true,
+                );
             }
             Err(TrySendError::Disconnected(_)) => bail!("decoder stopped"),
         }
@@ -535,6 +711,7 @@ fn decode_loop(
                     *stdin = Some(si);
                 }
                 *shared.decoder.lock().unwrap() = Some(format!("{} · {}", d.codec.label(), method.label()));
+                crate::diag!(shared.diag.tag(), "decoder started: {} · {}", d.codec.label(), method.label());
                 set_problem(&shared, &notify, None);
             }
             Err(e) => set_problem(&shared, &notify, Some(format!("decoder: {e:#}"))),
@@ -559,7 +736,11 @@ fn decode_loop(
             }
             DecMsg::Frame { key, ts, body, received_at } => {
                 if waiting_key && !key {
+                    shared.diag.lost("the decoder (re)started and needs one", false);
                     continue;
+                }
+                if waiting_key {
+                    shared.diag.resumed();
                 }
                 if stdin.is_none() {
                     match &config {
@@ -576,10 +757,16 @@ fn decode_loop(
                     }
                     q.push_back(received_at);
                 }
-                if flv::write_tag(si, flv::TAG_VIDEO, ts, &body)
-                    .and_then(|_| si.flush())
-                    .is_err()
-                {
+                let t = Instant::now();
+                let wrote = flv::write_tag(si, flv::TAG_VIDEO, ts, &body).and_then(|_| si.flush());
+                shared.diag.fed.fetch_add(1, Relaxed);
+                shared.diag.feed.add(t.elapsed());
+                if wrote.is_err() {
+                    crate::diag!(
+                        shared.diag.tag(),
+                        "decoder stopped ({} frames out of it)",
+                        shared.from_decoder.load(Relaxed)
+                    );
                     // The decoder stopped. If it never gave a frame, this way
                     // of decoding doesn't work here: after twice, use the next.
                     stdin = None;
@@ -640,8 +827,14 @@ fn read_frames(out: impl std::io::Read, bt601: bool, shared: &Shared, notify: &N
         shared.from_decoder.fetch_add(1, Relaxed);
         let (vw, vh) = shared.view_size();
         let k = decode::shrink_factor(w, h, vw, vh);
-        let (ow, oh, bgra) = decode::to_bgra(&yuv, w, h, k, colors);
         let received_at = shared.in_flight.lock().unwrap().pop_front();
+        if let Some(t) = received_at {
+            shared.diag.decode.add(t.elapsed());
+        }
+        shared.diag.out.fetch_add(1, Relaxed);
+        let t = Instant::now();
+        let (ow, oh, bgra) = decode::to_bgra(&yuv, w, h, k, colors);
+        shared.diag.convert.add(t.elapsed());
         let frame = Frame {
             w: ow as u32,
             h: oh as u32,
@@ -651,6 +844,7 @@ fn read_frames(out: impl std::io::Read, bt601: bool, shared: &Shared, notify: &N
         };
         if shared.frame.lock().unwrap().replace(frame).is_some() {
             shared.skipped.fetch_add(1, Relaxed);
+            shared.diag.replaced.fetch_add(1, Relaxed);
         }
         shared.decoded.fetch_add(1, Relaxed);
         notify(Event::Frame);

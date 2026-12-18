@@ -377,6 +377,16 @@ async fn session(
     stats_every: Duration,
     paused: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
+    // Everything but the regular statistics goes to the diagnostic log too.
+    let report: Report = {
+        let inner = report;
+        Arc::new(move |e: HostEvent| {
+            if !matches!(e, HostEvent::Sending { .. }) {
+                crate::diag!("host", "{e:?}");
+            }
+            inner(e)
+        })
+    };
     let bitrate = parse_bitrate(&a.bitrate)?;
     let cfg = Config::load();
     let nick = a
@@ -536,11 +546,13 @@ async fn session(
         }
     };
     report(capture_event(opts.codec));
-    let (vtx, mut vrx) = mpsc::channel::<Vec<u8>>(16);
+    let (vtx, mut vrx) = mpsc::channel::<Vec<u8>>(SEND_QUEUE);
+    // How long each network write of a video frame takes (for the log).
+    let writes = Arc::new(crate::diag::Timer::default());
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<String>();
     {
         let (sealer, report, paused) = (sealer.clone(), report.clone(), paused.clone());
-        let (choice, proc) = (choice.clone(), proc.clone());
+        let (choice, proc, writes) = (choice.clone(), proc.clone(), writes.clone());
         let rt = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
             let mut stdout = stdout;
@@ -549,7 +561,7 @@ async fn session(
             let mut clock = Clock { offset: None, last: 0, epoch: Instant::now() };
             let mut recent: Vec<Instant> = Vec::new();
             let msg = loop {
-                let r = video_pump(stdout, &sealer, &vtx, &report, stats_every, &mut clock, &paused);
+                let r = video_pump(stdout, &sealer, &vtx, &report, stats_every, &mut clock, &paused, &writes);
                 let sent_any = clock.offset.is_some();
                 clock.offset = None;
                 if proc.stopped() || vtx.is_closed() {
@@ -657,7 +669,9 @@ async fn session(
 
     let video = async move {
         while let Some(r) = vrx.recv().await {
+            let t = Instant::now();
             write_record(&mut vstream, &r).await?;
+            writes.add(t.elapsed());
         }
         anyhow::Ok(())
     };
@@ -806,15 +820,18 @@ fn video_pump(
     stats_every: Duration,
     clock: &mut Clock,
     paused: &std::sync::atomic::AtomicBool,
+    writes: &crate::diag::Timer,
 ) -> Result<()> {
     let mut rd = flv::Reader::new(BufReader::with_capacity(1 << 20, stdout))?;
     let mut need_key = false;
     let (mut t0, mut frames, mut bytes, mut drops) = (Instant::now(), 0u32, 0usize, 0u32);
     let mut last_warn = Instant::now() - Duration::from_secs(60);
+    let mut d = PumpDiag::new();
     while let Some(tag) = rd.next_tag()? {
         if tag.kind != flv::TAG_VIDEO || tag.body.len() < 2 {
             continue;
         }
+        d.from_encoder(tag.body.len(), tag.ts);
         let Some((_, packet)) = flv::video_packet(&tag.body) else {
             bail!("ffmpeg produced a codec this app doesn't know");
         };
@@ -844,20 +861,41 @@ fn video_pump(
             continue;
         }
         let rec = sealer.seal(flags, &pt);
+        if key {
+            d.keys += 1;
+        }
+        d.queue_max = d.queue_max.max(tx.max_capacity() - tx.capacity());
+        d.maybe_report(writes);
         if need_key && !key {
             drops += 1;
+            d.lost += 1;
             continue;
         }
         let len = rec.len();
         match tx.try_send(rec) {
             Ok(()) => {
+                if let Some((since, n)) = d.dropping.take() {
+                    crate::diag!("host", "back at a keyframe: {n} frames not sent over {} ms", since.elapsed().as_millis());
+                }
                 need_key = false;
                 frames += 1;
                 bytes += len;
+                d.sent += 1;
             }
             Err(TrySendError::Full(_)) => {
                 need_key = true;
                 drops += 1;
+                d.lost += 1;
+                d.dropping.get_or_insert_with(|| {
+                    crate::diag!(
+                        "host",
+                        "the network can't keep up ({SEND_QUEUE} frames waiting to go out): skipping to the next keyframe"
+                    );
+                    (Instant::now(), 0)
+                });
+                if let Some((_, n)) = &mut d.dropping {
+                    *n += 1;
+                }
                 if last_warn.elapsed() > Duration::from_secs(5) {
                     last_warn = Instant::now();
                     report(HostEvent::Slow);
@@ -877,6 +915,94 @@ fn video_pump(
         }
     }
     Ok(())
+}
+
+/// Encoded frames waiting to go out; more and the network is too slow.
+const SEND_QUEUE: usize = 16;
+
+/// The capture side of the diagnostic log: what came out of the encoder and
+/// what made it into the send queue, a line a second.
+struct PumpDiag {
+    at: Instant,
+    last_out: Option<Instant>,
+    last_ts: Option<u32>,
+    out: u32,
+    gap: crate::diag::Timer,
+    out_bytes: usize,
+    max_frame: usize,
+    keys: u32,
+    sent: u32,
+    lost: u32,
+    queue_max: usize,
+    dropping: Option<(Instant, u32)>,
+}
+
+impl PumpDiag {
+    fn new() -> Self {
+        PumpDiag {
+            at: Instant::now(),
+            last_out: None,
+            last_ts: None,
+            out: 0,
+            gap: Default::default(),
+            out_bytes: 0,
+            max_frame: 0,
+            keys: 0,
+            sent: 0,
+            lost: 0,
+            queue_max: 0,
+            dropping: None,
+        }
+    }
+
+    /// A tag came out of ffmpeg; notes a long wait before it.
+    fn from_encoder(&mut self, len: usize, ts: u32) {
+        let now = Instant::now();
+        self.out += 1;
+        self.out_bytes += len;
+        self.max_frame = self.max_frame.max(len);
+        if let Some(prev) = self.last_out.replace(now) {
+            let gap = now.duration_since(prev);
+            self.gap.add(gap);
+            if gap >= Duration::from_millis(250) {
+                let ts_gap = self.last_ts.map(|p| ts.wrapping_sub(p)).unwrap_or(0);
+                crate::diag!(
+                    "host",
+                    "nothing from the capture/encoder for {} ms (frame times {ts_gap} ms apart){}",
+                    gap.as_millis(),
+                    if ts_gap as u128 + 100 >= gap.as_millis() {
+                        ": the screen didn't change, or capture paused"
+                    } else {
+                        ": ffmpeg was slow to hand them over (GPU or CPU busy?)"
+                    }
+                );
+            }
+        }
+        self.last_ts = Some(ts);
+    }
+
+    fn maybe_report(&mut self, writes: &crate::diag::Timer) {
+        let dt = self.at.elapsed();
+        if dt < Duration::from_secs(1) {
+            return;
+        }
+        crate::diag!(
+            "host",
+            "encoder out {} fr {:.1} Mbps, every {} ms, biggest {} KB, {} keyframes | sent {}, lost {} | send queue ≤{}, network write {} ms",
+            self.out,
+            self.out_bytes as f64 * 8.0 / dt.as_secs_f64() / 1e6,
+            self.gap.take(),
+            self.max_frame / 1024,
+            self.keys,
+            self.sent,
+            self.lost,
+            self.queue_max,
+            writes.take(),
+        );
+        let (last_out, last_ts, dropping) = (self.last_out, self.last_ts, self.dropping.take());
+        *self = PumpDiag::new();
+        (self.last_out, self.last_ts, self.dropping) = (last_out, last_ts, dropping);
+    }
 }
 
 fn parse_bitrate(s: &str) -> Result<u64> {
