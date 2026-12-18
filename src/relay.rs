@@ -1,9 +1,11 @@
 //! The relay: receives one encrypted copy from the host and fans it out.
 //!
 //! Each viewer has small bounded queues. When a viewer can't keep up, its
-//! video queue fills and the relay drops that viewer's frames until the next
-//! keyframe: the other viewers and the host never slow down, and nobody
-//! accumulates seconds of delay.
+//! video queue fills (or what is queued gets too old) and the relay drops that
+//! viewer's frames until the next keyframe: the other viewers and the host
+//! never slow down, and nobody accumulates seconds of delay. A viewer that
+//! still sees its video arrive late (data waiting in network buffers on the
+//! way) says so, and the relay throws its stream away and starts a fresh one.
 
 use crate::proto::*;
 use crate::tls;
@@ -15,12 +17,18 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Notify};
 
 type Rec = Arc<Vec<u8>>;
 
 const VIDEO_QUEUE: usize = 24;
 const AUDIO_QUEUE: usize = 64;
+/// A video frame that waited this long for a slow viewer is dropped, with the
+/// frames after it up to the next keyframe.
+const MAX_AGE: Duration = Duration::from_millis(300);
+/// A viewer can ask for a fresh stream at most this often.
+const BEHIND_EVERY: Duration = Duration::from_secs(3);
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
@@ -95,7 +103,10 @@ struct HostSlot {
 
 struct ViewerSlot {
     nick: String,
-    video: mpsc::Sender<Rec>,
+    /// What it can decode (codec names).
+    codecs: Vec<String>,
+    /// Video records with the time they arrived here.
+    video: mpsc::Sender<(Instant, Rec)>,
     audio: mpsc::Sender<Rec>,
     ctrl: mpsc::UnboundedSender<ServerMsg>,
     need_key: bool,
@@ -110,8 +121,19 @@ impl Room {
 
     fn tell_host_viewers(&self, joined: Option<String>, left: Option<String>) {
         if let Some(h) = &self.host {
-            let _ = h.ctrl.send(ServerMsg::Viewers { n: self.viewers.len(), joined, left });
+            let _ = h.ctrl.send(ServerMsg::Viewers {
+                n: self.viewers.len(),
+                joined,
+                left,
+                codecs: Some(self.common_codecs()),
+            });
         }
+    }
+
+    /// The codecs every viewer can decode, best first (all of them when nobody watches).
+    fn common_codecs(&self) -> Vec<String> {
+        let all = Codec::ALL.map(|c| c.name().to_string());
+        all.into_iter().filter(|c| self.viewers.values().all(|v| v.codecs.contains(c))).collect()
     }
 
     /// Forwards one record from the host. Returns false if `host_id` is no longer the host.
@@ -120,6 +142,7 @@ impl Room {
             return false;
         }
         let flags = rec[0];
+        let now = Instant::now();
         match kind {
             KIND_VIDEO => {
                 if flags & F_CONFIG != 0 {
@@ -136,13 +159,13 @@ impl Room {
                             continue;
                         }
                         if let Some(c) = &self.config {
-                            if v.video.try_send(c.clone()).is_err() {
+                            if v.video.try_send((now, c.clone())).is_err() {
                                 continue;
                             }
                         }
                         v.need_key = false;
                     }
-                    if v.video.try_send(rec.clone()).is_err() {
+                    if v.video.try_send((now, rec.clone())).is_err() {
                         v.need_key = true;
                     }
                 }
@@ -209,7 +232,7 @@ impl Relay {
     async fn handle(self: Arc<Self>, inc: quinn::Incoming) -> Result<()> {
         let conn = inc.await?;
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let Some(ClientMsg::Hello { v, room, role, host_token, password, protected, viewer_nick }) =
+        let Some(ClientMsg::Hello { v, room, role, host_token, password, protected, viewer_nick, codecs }) =
             read_msg::<ClientMsg>(&mut recv).await?
         else {
             bail!("no hello");
@@ -267,7 +290,7 @@ impl Relay {
                         .map(|s| s.trim().chars().take(32).collect::<String>())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "a friend".into());
-                    let (vtx, vrx) = mpsc::channel::<Rec>(VIDEO_QUEUE);
+                    let (vtx, vrx) = mpsc::channel::<(Instant, Rec)>(VIDEO_QUEUE);
                     let (atx, arx) = mpsc::channel::<Rec>(AUDIO_QUEUE);
                     viewer_rx = Some((vrx, arx));
                     let _ = ctx.send(ServerMsg::Welcome);
@@ -278,7 +301,15 @@ impl Relay {
                     });
                     r.viewers.insert(
                         id,
-                        ViewerSlot { nick: vnick.clone(), video: vtx, audio: atx, ctrl: ctx.clone(), need_key: true },
+                        ViewerSlot {
+                            nick: vnick.clone(),
+                            // Viewers from before codecs were negotiated only know H.264.
+                            codecs: codecs.unwrap_or_else(|| vec![Codec::H264.name().to_string()]),
+                            video: vtx,
+                            audio: atx,
+                            ctrl: ctx.clone(),
+                            need_key: true,
+                        },
                     );
                     r.tell_host_viewers(Some(vnick), None);
                     Ok(())
@@ -324,15 +355,61 @@ impl Relay {
                 }
             }
             Some((mut vrx, mut arx)) => {
+                let behind = Notify::new();
+                // The viewer's side of the control stream: it may say it's behind.
+                let listen = async {
+                    let mut last: Option<Instant> = None;
+                    while let Ok(Some(m)) = read_msg::<ClientMsg>(&mut recv).await {
+                        if let ClientMsg::Behind = m {
+                            if last.is_none_or(|t| t.elapsed() >= BEHIND_EVERY) {
+                                last = Some(Instant::now());
+                                behind.notify_one();
+                            }
+                        }
+                    }
+                    // An older viewer never writes again; that's fine.
+                    std::future::pending::<()>().await;
+                };
                 let fwd = async {
-                    let mut vs = conn.open_uni().await?;
-                    vs.write_all(&[KIND_VIDEO]).await?;
+                    let mut vs = open_video(&conn).await?;
                     let mut aus = conn.open_uni().await?;
                     aus.write_all(&[KIND_AUDIO]).await?;
                     let _ = aus.set_priority(10);
                     let video = async {
-                        while let Some(r) = vrx.recv().await {
-                            write_record(&mut vs, &r).await?;
+                        // After a drop: wait for a keyframe, then send the config before it.
+                        let mut skipping = false;
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = behind.notified() => {
+                                    // Whatever QUIC still holds for the old stream is
+                                    // thrown away with it.
+                                    let _ = vs.reset(0u32.into());
+                                    while vrx.try_recv().is_ok() {}
+                                    vs = open_video(&conn).await?;
+                                    skipping = true;
+                                }
+                                r = vrx.recv() => {
+                                    let Some((at, rec)) = r else { break };
+                                    let flags = rec[0];
+                                    if flags & F_CONFIG != 0 {
+                                        write_record(&mut vs, &rec).await?;
+                                        continue;
+                                    }
+                                    if at.elapsed() > MAX_AGE || (skipping && flags & F_KEY == 0) {
+                                        skipping = true;
+                                        continue;
+                                    }
+                                    if skipping {
+                                        let config = room_arc.lock().unwrap().config.clone();
+                                        if let Some(c) = config {
+                                            write_record(&mut vs, &c).await?;
+                                        }
+                                        skipping = false;
+                                    }
+                                    write_record(&mut vs, &rec).await?;
+                                }
+                            }
                         }
                         anyhow::Ok(())
                     };
@@ -350,6 +427,7 @@ impl Relay {
                 };
                 tokio::select! {
                     _ = fwd => {}
+                    _ = listen => {}
                     _ = conn.closed() => {}
                 }
                 let mut r = room_arc.lock().unwrap();
@@ -361,6 +439,12 @@ impl Relay {
         self.gc(&room);
         Ok(())
     }
+}
+
+async fn open_video(conn: &quinn::Connection) -> Result<quinn::SendStream> {
+    let mut s = conn.open_uni().await?;
+    s.write_all(&[KIND_VIDEO]).await?;
+    Ok(s)
 }
 
 async fn host_media(room: Arc<Mutex<Room>>, host_id: u64, kind: u8, mut r: quinn::RecvStream) {

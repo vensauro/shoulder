@@ -1,25 +1,34 @@
 //! Watching: receive, decrypt, decode. The window lives in `ui`.
 //!
 //! Network runs on its own tokio runtime, decoding in an ffmpeg child fed from
-//! a plain thread. Each stage only keeps the newest data: a decoded frame that
-//! hasn't been drawn yet is replaced by the next one, and a decoder that falls
-//! behind skips to the next keyframe.
+//! a plain thread (see `decode`). Each stage only keeps the newest data: a
+//! decoded frame that hasn't been drawn yet is replaced by the next one, a
+//! decoder that falls behind skips to the next keyframe, and when the video
+//! keeps arriving late the relay is asked to drop what it holds for us.
 
 use crate::audio::Player;
-use crate::capture::{check_ffmpeg, ffmpeg_bin};
+use crate::capture::{check_ffmpeg, ffmpeg};
 use crate::config::Server;
 use crate::crypto::{room_key, Sealer};
+use crate::decode::{self, Colors, Method};
 use crate::flv;
 use crate::proto::*;
 use anyhow::{bail, Result};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::{BufReader, Write};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+
+/// Encoded frames waiting for the decoder; more means it can't keep up.
+const DECODE_QUEUE: usize = 8;
+/// Video arriving this much later than it should (beyond the usual jitter)…
+const LATE_MS: u64 = 400;
+/// …for this long means data is piling up on the way.
+const LATE_FOR: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct WatchParams {
@@ -27,7 +36,8 @@ pub struct WatchParams {
     pub nick: String,
     pub viewer_nick: Option<String>,
     pub password: Option<String>,
-    pub hwdec: bool,
+    /// Decode on the CPU even where the GPU could.
+    pub swdec: bool,
     pub audio: bool,
     pub bt601: bool,
 }
@@ -49,7 +59,23 @@ pub struct Frame {
     pub w: u32,
     pub h: u32,
     pub bgra: Vec<u8>,
+    /// The size it was sent at (`w` x `h` may be smaller, see `set_view_size`).
+    pub source: (u32, u32),
     pub received_at: Option<Instant>,
+}
+
+/// When video records arrive compared to when they were sent.
+struct Timing {
+    base_at: Instant,
+    base_ts: u32,
+    /// The smallest (arrival - send) seen: what "on time" looks like.
+    min_off: i64,
+    last_ts: u32,
+    late_since: Option<Instant>,
+    /// Asking the relay to start over didn't help this many times in a row
+    /// (the delay may be before the relay); each makes the next ask wait longer.
+    asked: u32,
+    asked_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -57,6 +83,15 @@ pub struct Shared {
     frame: Mutex<Option<Frame>>,
     state: Mutex<Option<State>>,
     in_flight: Mutex<VecDeque<Instant>>,
+    timing: Mutex<Option<Timing>>,
+    /// Device pixels the picture is shown in, `w << 32 | h`; 0 when unknown.
+    view: AtomicU64,
+    /// Codec and decoding method, for the statistics.
+    decoder: Mutex<Option<String>>,
+    /// Why the picture can't be shown, when that's not a network matter.
+    problem: Mutex<Option<String>>,
+    /// Frames out of the current decoder.
+    from_decoder: AtomicU64,
     pub decoded: AtomicU64,
     pub bytes: AtomicU64,
     pub skipped: AtomicU64,
@@ -71,6 +106,26 @@ impl Shared {
 
     pub fn state(&self) -> State {
         self.state.lock().unwrap().clone().unwrap_or(State::Connecting)
+    }
+
+    /// The size, in device pixels, the picture is drawn at. Frames much bigger
+    /// than that are shrunk before they reach the window.
+    pub fn set_view_size(&self, w: u32, h: u32) {
+        self.view.store((w as u64) << 32 | h as u64, Relaxed);
+    }
+
+    fn view_size(&self) -> (usize, usize) {
+        let v = self.view.load(Relaxed);
+        ((v >> 32) as usize, (v & 0xffff_ffff) as usize)
+    }
+
+    /// E.g. "AV1 · GPU (D3D11)".
+    pub fn decoder(&self) -> Option<String> {
+        self.decoder.lock().unwrap().clone()
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        self.problem.lock().unwrap().clone()
     }
 }
 
@@ -109,13 +164,14 @@ enum DecMsg {
 impl Watch {
     pub fn start(p: WatchParams, notify: Notify) -> Result<Watch> {
         check_ffmpeg()?;
+        decode::warm_up();
         let shared = Arc::new(Shared::default());
         let decoder: Arc<Mutex<Option<Child>>> = Arc::default();
-        let (dtx, drx) = sync_channel::<DecMsg>(32);
+        let (dtx, drx) = sync_channel::<DecMsg>(DECODE_QUEUE);
         {
             let (shared, notify, decoder) = (shared.clone(), notify.clone(), decoder.clone());
-            let (hw, bt601) = (p.hwdec, p.bt601);
-            std::thread::spawn(move || decode_loop(drx, shared, notify, decoder, hw, bt601));
+            let (gpu, bt601) = (!p.swdec, p.bt601);
+            std::thread::spawn(move || decode_loop(drx, shared, notify, decoder, gpu, bt601));
         }
         let player = if p.audio {
             match Player::start() {
@@ -149,6 +205,15 @@ fn set_state(shared: &Shared, notify: &Notify, s: State) {
     let mut g = shared.state.lock().unwrap();
     if g.as_ref() != Some(&s) {
         *g = Some(s);
+        drop(g);
+        notify(Event::State);
+    }
+}
+
+fn set_problem(shared: &Shared, notify: &Notify, p: Option<String>) {
+    let mut g = shared.problem.lock().unwrap();
+    if *g != p {
+        *g = p;
         drop(g);
         notify(Event::State);
     }
@@ -188,6 +253,8 @@ async fn session(
     shared: &Arc<Shared>,
     notify: &Notify,
 ) -> Result<()> {
+    let gpu = !p.swdec;
+    let codecs = tokio::task::spawn_blocking(move || decode::caps().offer(gpu)).await?;
     let (_ep, conn) = p.server.connect().await?;
     let (mut s, mut r) = conn.open_bi().await?;
     write_msg(&mut s, &ClientMsg::Hello {
@@ -198,6 +265,7 @@ async fn session(
         password: None,
         protected: false,
         viewer_nick: p.viewer_nick.clone(),
+        codecs: Some(Codec::names(&codecs)),
     })
     .await?;
     match read_msg::<ServerMsg>(&mut r).await? {
@@ -205,6 +273,14 @@ async fn session(
         Some(ServerMsg::Error { msg }) => bail!("{msg}"),
         other => bail!("unexpected answer: {other:?}"),
     }
+    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ClientMsg>();
+    let control_out = async {
+        while let Some(m) = ctl_rx.recv().await {
+            write_msg(&mut s, &m).await?;
+        }
+        std::future::pending::<()>().await;
+        anyhow::Ok(())
+    };
     let control = async {
         while let Some(m) = read_msg::<ServerMsg>(&mut r).await? {
             match m {
@@ -232,10 +308,11 @@ async fn session(
             u.read_exact(&mut k).await?;
             let (shared, notify, keys) = (shared.clone(), notify.clone(), keys.subscribe());
             match k[0] {
+                // A new video stream also comes when the relay starts us over.
                 KIND_VIDEO => {
-                    let dtx = dtx.clone();
+                    let (dtx, ctl) = (dtx.clone(), ctl_tx.clone());
                     tokio::spawn(async move {
-                        if let Err(e) = video_reader(u, keys, dtx, &shared).await {
+                        if let Err(e) = video_reader(u, keys, dtx, ctl, &shared).await {
                             if format!("{e:#}").contains("password") {
                                 set_state(&shared, &notify, State::WrongPassword);
                             }
@@ -267,6 +344,7 @@ async fn session(
     };
     tokio::select! {
         r = control => r,
+        r = control_out => r,
         r = media => r,
         _ = rtt_tick => Ok(()),
         _ = wait_fatal(shared) => Ok(()),
@@ -288,14 +366,57 @@ async fn current_key(keys: &mut watch::Receiver<Option<Arc<Sealer>>>) -> Result<
     Ok(k.clone().unwrap())
 }
 
+/// Tracks how late a record arrived. Returns true when the video has been
+/// arriving late for a while and it's time to ask the relay to start over.
+fn arrived(shared: &Shared, ts: u32, now: Instant) -> bool {
+    let mut g = shared.timing.lock().unwrap();
+    let t = match &mut *g {
+        // A jump back means the host started over: start measuring again.
+        Some(t) if ts.saturating_add(1000) >= t.last_ts => t,
+        _ => {
+            *g = Some(Timing {
+                base_at: now,
+                base_ts: ts,
+                min_off: 0,
+                last_ts: ts,
+                late_since: None,
+                asked: 0,
+                asked_at: None,
+            });
+            shared.jitter_ms.store(0, Relaxed);
+            return false;
+        }
+    };
+    t.last_ts = ts;
+    let off = now.duration_since(t.base_at).as_millis() as i64 - (ts as i64 - t.base_ts as i64);
+    t.min_off = t.min_off.min(off);
+    let late = (off - t.min_off).max(0) as u64;
+    shared.jitter_ms.store(late, Relaxed);
+    if late < LATE_MS {
+        t.late_since = None;
+        t.asked = 0;
+        return false;
+    }
+    let since = *t.late_since.get_or_insert(now);
+    // 3 s, then 6, 12… up to a minute when asking doesn't help.
+    let wait = Duration::from_secs(3 << t.asked.saturating_sub(1).min(5));
+    if now.duration_since(since) >= LATE_FOR && t.asked_at.is_none_or(|a| now.duration_since(a) >= wait) {
+        t.asked_at = Some(now);
+        t.asked += 1;
+        t.late_since = None;
+        return true;
+    }
+    false
+}
+
 async fn video_reader(
     mut u: quinn::RecvStream,
     mut keys: watch::Receiver<Option<Arc<Sealer>>>,
     dtx: SyncSender<DecMsg>,
+    ctl: mpsc::UnboundedSender<ClientMsg>,
     shared: &Shared,
 ) -> Result<()> {
     let mut need_key = false;
-    let mut timing: Option<(Instant, u32, i64, u32)> = None;
     while let Some(rec) = read_record(&mut u).await? {
         let now = Instant::now();
         shared.bytes.fetch_add(rec.len() as u64, Relaxed);
@@ -310,19 +431,8 @@ async fn video_reader(
             tokio::task::block_in_place(|| dtx.send(m))?;
             continue;
         }
-        match &mut timing {
-            Some((base_at, base_ts, min_off, last_ts)) if ts.saturating_add(1000) >= *last_ts => {
-                *last_ts = ts;
-                let off = now.duration_since(*base_at).as_millis() as i64 - (ts as i64 - *base_ts as i64);
-                if off < *min_off {
-                    *min_off = off;
-                }
-                shared.jitter_ms.store((off - *min_off).max(0) as u64, Relaxed);
-            }
-            _ => {
-                timing = Some((now, ts, 0, ts));
-                shared.jitter_ms.store(0, Relaxed);
-            }
+        if arrived(shared, ts, now) {
+            let _ = ctl.send(ClientMsg::Behind);
         }
         let key = flags & F_KEY != 0;
         if need_key && !key {
@@ -373,26 +483,50 @@ async fn audio_reader(
     }
 }
 
+/// The decoder for the stream's current codec, and the ways left to try.
+struct Decoding {
+    codec: Codec,
+    /// Best first; the first is in use. A way that fails twice without a
+    /// single frame is dropped for the next (in the end, the CPU).
+    methods: Vec<Method>,
+    failures: u32,
+}
+
 /// Feeds the decoder; (re)starts it when the stream configuration changes.
 fn decode_loop(
     rx: Receiver<DecMsg>,
     shared: Arc<Shared>,
     notify: Notify,
     holder: Arc<Mutex<Option<Child>>>,
-    hwdec: bool,
+    gpu: bool,
     bt601: bool,
 ) {
     let mut config: Option<Vec<u8>> = None;
+    let mut decoding: Option<Decoding> = None;
     let mut stdin: Option<ChildStdin> = None;
     let mut waiting_key = true;
-    let restart = |cfg: &[u8], stdin: &mut Option<ChildStdin>| {
+    let restart = |cfg: &[u8], d: &Option<Decoding>, stdin: &mut Option<ChildStdin>| {
         *stdin = None;
         shared.in_flight.lock().unwrap().clear();
         if let Some(mut c) = holder.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
         }
-        match start_decoder(hwdec, bt601, shared.clone(), notify.clone()) {
+        let Some(d) = d else { return };
+        let Some(&method) = d.methods.first() else {
+            *shared.decoder.lock().unwrap() = None;
+            set_problem(
+                &shared,
+                &notify,
+                Some(format!(
+                    "This stream is {}, which this computer can't decode. Updating ffmpeg may help.",
+                    d.codec.label()
+                )),
+            );
+            return;
+        };
+        shared.from_decoder.store(0, Relaxed);
+        match start_decoder(d.codec, method, bt601, shared.clone(), notify.clone()) {
             Ok((child, mut si)) => {
                 let ok = si.write_all(flv::HEADER_VIDEO_ONLY).is_ok()
                     && flv::write_tag(&mut si, flv::TAG_VIDEO, 0, cfg).is_ok();
@@ -400,15 +534,25 @@ fn decode_loop(
                 if ok {
                     *stdin = Some(si);
                 }
+                *shared.decoder.lock().unwrap() = Some(format!("{} · {}", d.codec.label(), method.label()));
+                set_problem(&shared, &notify, None);
             }
-            Err(e) => set_state(&shared, &notify, State::Trouble(format!("decoder: {e:#}"))),
+            Err(e) => set_problem(&shared, &notify, Some(format!("decoder: {e:#}"))),
         }
     };
     for msg in rx {
         match msg {
             DecMsg::Config(c) => {
                 if config.as_ref() != Some(&c) || stdin.is_none() {
-                    restart(&c, &mut stdin);
+                    let codec = flv::video_packet(&c).map(|(codec, _)| codec);
+                    if codec != decoding.as_ref().map(|d| d.codec) {
+                        decoding = codec.map(|codec| Decoding {
+                            codec,
+                            methods: decode::caps().methods(codec, gpu),
+                            failures: 0,
+                        });
+                    }
+                    restart(&c, &decoding, &mut stdin);
                     config = Some(c);
                     waiting_key = true;
                 }
@@ -419,7 +563,7 @@ fn decode_loop(
                 }
                 if stdin.is_none() {
                     match &config {
-                        Some(c) if key => restart(c, &mut stdin),
+                        Some(c) if key => restart(c, &decoding, &mut stdin),
                         _ => continue,
                     }
                 }
@@ -436,8 +580,20 @@ fn decode_loop(
                     .and_then(|_| si.flush())
                     .is_err()
                 {
+                    // The decoder stopped. If it never gave a frame, this way
+                    // of decoding doesn't work here: after twice, use the next.
                     stdin = None;
                     waiting_key = true;
+                    if let Some(d) = &mut decoding {
+                        if shared.from_decoder.load(Relaxed) == 0 {
+                            d.failures += 1;
+                            if d.failures >= 2 && d.methods.len() > 1 {
+                                eprintln!("decoding on the {} failed; trying the next way", d.methods[0].label());
+                                d.methods.remove(0);
+                                d.failures = 0;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -445,157 +601,61 @@ fn decode_loop(
 }
 
 fn start_decoder(
-    hwdec: bool,
+    codec: Codec,
+    method: Method,
     bt601: bool,
     shared: Arc<Shared>,
     notify: Notify,
 ) -> Result<(Child, ChildStdin)> {
-    let mut a: Vec<&str> = vec!["-hide_banner", "-loglevel", "error"];
-    if hwdec {
-        a.extend(["-hwaccel", "auto"]);
+    let args = decode::decoder_args(codec, method);
+    if std::env::var_os("SHOULDER_DEBUG").is_some() {
+        eprintln!("ffmpeg {}", args.join(" "));
     }
-    a.extend([
-        "-probesize", "32", "-analyzeduration", "0", "-fflags", "nobuffer", "-flags", "low_delay",
-        "-f", "flv", "-i", "pipe:0",
-        "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "yuv420p",
-        "-f", "yuv4mpegpipe", "-flush_packets", "1", "pipe:1",
-    ]);
-    let mut cmd = Command::new(ffmpeg_bin());
-    cmd.args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up
-    }
-    let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("starting ffmpeg: {e}"))?;
+    let mut child = ffmpeg()
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("starting ffmpeg: {e}"))?;
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
-        if let Err(e) = read_y4m(stdout, bt601, &shared, &notify) {
+        if let Err(e) = read_frames(stdout, bt601, &shared, &notify) {
             eprintln!("decoder output: {e:#}");
         }
     });
     Ok((child, stdin))
 }
 
-fn read_y4m(out: impl Read, bt601: bool, shared: &Shared, notify: &Notify) -> Result<()> {
+/// Turns the decoder's frames into pictures for the window.
+fn read_frames(out: impl std::io::Read, bt601: bool, shared: &Shared, notify: &Notify) -> Result<()> {
     let mut r = BufReader::with_capacity(4 << 20, out);
-    let mut line = Vec::new();
-    if r.read_until(b'\n', &mut line)? == 0 {
+    let Some((w, h, full)) = decode::read_y4m_header(&mut r)? else {
         return Ok(());
-    }
-    let hdr = String::from_utf8_lossy(&line).to_string();
-    if !hdr.starts_with("YUV4MPEG2") {
-        bail!("decoder sent an unexpected header");
-    }
-    let (mut w, mut h, mut full) = (0usize, 0usize, false);
-    for tok in hdr.split_whitespace().skip(1) {
-        match tok.as_bytes()[0] {
-            b'W' => w = tok[1..].parse()?,
-            b'H' => h = tok[1..].parse()?,
-            b'C' if !tok.starts_with("C420") => bail!("unsupported pixel layout {tok}"),
-            b'X' if tok.eq_ignore_ascii_case("XCOLORRANGE=FULL") => full = true,
-            _ => {}
-        }
-    }
-    if w == 0 || h == 0 {
-        bail!("decoder sent no frame size");
-    }
-    let (cw, ch) = ((w + 1) / 2, (h + 1) / 2);
-    let mut yuv = vec![0u8; w * h + 2 * cw * ch];
-    let m = Matrix::new(full, bt601);
-    loop {
-        line.clear();
-        if r.read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
-        }
-        if !line.starts_with(b"FRAME") {
-            bail!("decoder output out of sync");
-        }
-        match r.read_exact(&mut yuv) {
-            Ok(()) => {}
-            // The decoder was stopped (restart or exit) in the middle of a frame.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e.into()),
-        }
-        let mut bgra = vec![0u8; w * h * 4];
-        yuv420_to_bgra(&yuv, w, h, &m, &mut bgra);
+    };
+    let mut yuv = vec![0u8; w * h + 2 * w.div_ceil(2) * h.div_ceil(2)];
+    let colors = Colors::new(full, bt601);
+    while decode::read_y4m_frame(&mut r, &mut yuv)? {
+        shared.from_decoder.fetch_add(1, Relaxed);
+        let (vw, vh) = shared.view_size();
+        let k = decode::shrink_factor(w, h, vw, vh);
+        let (ow, oh, bgra) = decode::to_bgra(&yuv, w, h, k, colors);
         let received_at = shared.in_flight.lock().unwrap().pop_front();
-        if shared
-            .frame
-            .lock()
-            .unwrap()
-            .replace(Frame { w: w as u32, h: h as u32, bgra, received_at })
-            .is_some()
-        {
+        let frame = Frame {
+            w: ow as u32,
+            h: oh as u32,
+            bgra,
+            source: (w as u32, h as u32),
+            received_at,
+        };
+        if shared.frame.lock().unwrap().replace(frame).is_some() {
             shared.skipped.fetch_add(1, Relaxed);
         }
         shared.decoded.fetch_add(1, Relaxed);
         notify(Event::Frame);
     }
-}
-
-/// YUV to RGB coefficients in 10-bit fixed point.
-struct Matrix {
-    y_off: i32,
-    cy: i32,
-    rv: i32,
-    gu: i32,
-    gv: i32,
-    bu: i32,
-}
-
-impl Matrix {
-    fn new(full: bool, bt601: bool) -> Self {
-        let (rv, gu, gv, bu) = if bt601 {
-            (1.402, 0.344136, 0.714136, 1.772)
-        } else {
-            (1.5748, 0.187324, 0.468124, 1.8556)
-        };
-        let (ys, cs) = if full { (1.0, 1.0) } else { (255.0 / 219.0, 255.0 / 224.0) };
-        let q = |x: f64| (x * 1024.0).round() as i32;
-        Matrix {
-            y_off: if full { 0 } else { 16 },
-            cy: q(ys),
-            rv: q(rv * cs),
-            gu: q(gu * cs),
-            gv: q(gv * cs),
-            bu: q(bu * cs),
-        }
-    }
-}
-
-/// Converts on all cores; about a millisecond for 1080p.
-fn yuv420_to_bgra(yuv: &[u8], w: usize, h: usize, m: &Matrix, out: &mut [u8]) {
-    let (cw, ch) = ((w + 1) / 2, (h + 1) / 2);
-    let (yp, rest) = yuv.split_at(w * h);
-    let (up, vp) = rest.split_at(cw * ch);
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
-    // Chunks of an even number of rows so chroma rows aren't split.
-    let rows_per = ((h + threads - 1) / threads + 1) & !1;
-    std::thread::scope(|s| {
-        for (i, chunk) in out.chunks_mut(rows_per * w * 4).enumerate() {
-            s.spawn(move || {
-                let y0 = i * rows_per;
-                for (dy, row) in chunk.chunks_mut(w * 4).enumerate() {
-                    let y = y0 + dy;
-                    let yr = &yp[y * w..y * w + w];
-                    let ur = &up[(y / 2) * cw..(y / 2) * cw + cw];
-                    let vr = &vp[(y / 2) * cw..(y / 2) * cw + cw];
-                    for x in 0..w {
-                        let c = (yr[x] as i32 - m.y_off) * m.cy;
-                        let u = ur[x / 2] as i32 - 128;
-                        let v = vr[x / 2] as i32 - 128;
-                        let px = &mut row[x * 4..x * 4 + 4];
-                        px[0] = ((c + m.bu * u + 512) >> 10).clamp(0, 255) as u8;
-                        px[1] = ((c - m.gu * u - m.gv * v + 512) >> 10).clamp(0, 255) as u8;
-                        px[2] = ((c + m.rv * v + 512) >> 10).clamp(0, 255) as u8;
-                        px[3] = 255;
-                    }
-                }
-            });
-        }
-    });
+    Ok(())
 }
 
 /// `shoulder watch --headless`: no window, prints statistics (for testing).
@@ -607,11 +667,14 @@ pub fn run_headless(p: WatchParams) -> Result<()> {
         let d = w.shared.decoded.swap(0, Relaxed);
         let b = w.shared.bytes.swap(0, Relaxed);
         println!(
-            "{:?} | {:.0} fps decoded, {:.1} Mbps, {} skipped",
+            "{:?} | {} | {:.0} fps decoded, {:.1} Mbps, {} skipped, {} ms late{}",
             w.shared.state(),
+            w.shared.decoder().unwrap_or_else(|| "no decoder yet".into()),
             d as f64 / 2.0,
             b as f64 * 8.0 / 2.0 / 1e6,
-            w.shared.skipped.swap(0, Relaxed)
+            w.shared.skipped.swap(0, Relaxed),
+            w.shared.jitter_ms.load(Relaxed),
+            w.shared.problem().map(|p| format!(" | {p}")).unwrap_or_default(),
         );
         if matches!(w.shared.state(), State::NeedPassword | State::WrongPassword) {
             std::process::exit(2);
@@ -624,12 +687,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn colors() {
-        // 2x2 limited-range BT.709 pure red: Y=63, U=102, V=240.
-        let yuv = [63, 63, 63, 63, 102, 240];
-        let mut out = [0u8; 16];
-        yuv420_to_bgra(&yuv, 2, 2, &Matrix::new(false, false), &mut out);
-        let (b, g, r) = (out[0], out[1], out[2]);
-        assert!(r > 250 && g < 5 && b < 5, "got r{r} g{g} b{b}");
+    fn lateness_triggers_once_then_backs_off() {
+        let shared = Shared::default();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert!(!arrived(&shared, 0, at(0)));
+        // On time for a second.
+        for i in 1..60 {
+            assert!(!arrived(&shared, i * 16, at(i as u64 * 16)));
+        }
+        // Then everything comes 600 ms late.
+        let mut asks = Vec::new();
+        for i in 60..900u32 {
+            if arrived(&shared, i * 16, at(i as u64 * 16 + 600)) {
+                asks.push(i as u64 * 16);
+            }
+        }
+        // Once after a second of lateness, again 3 s later, then after 6 s.
+        assert_eq!(asks.len(), 3, "{asks:?}");
+        assert!(asks[1] - asks[0] >= 3000 && asks[2] - asks[1] >= 6000, "{asks:?}");
+        assert!(shared.jitter_ms.load(Relaxed) >= 590);
     }
 }

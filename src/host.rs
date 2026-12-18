@@ -56,6 +56,10 @@ pub struct HostArgs {
     /// Video encoder: auto, nvenc, amf, qsv, vaapi or x264
     #[arg(long, default_value = "auto")]
     pub encoder: String,
+    /// Video codec: auto, av1, hevc or h264. Auto uses the best one your GPU can
+    /// encode and every friend watching can decode, and changes as people join and leave
+    #[arg(long, default_value = "auto")]
+    pub codec: String,
     /// Linux: how to capture the screen: auto, wayland (portal) or x11
     #[arg(long, default_value = "auto")]
     pub capture: String,
@@ -101,8 +105,17 @@ pub enum HostEvent {
         /// With --local and no --public: the port to forward for friends elsewhere.
         lan_only_port: Option<u16>,
     },
-    /// Capture started.
-    Capture { encoder: &'static str, fps: u32, mbps: f64, detail: Option<String> },
+    /// Capture started, or started again with another codec.
+    Capture {
+        encoder: &'static str,
+        codec: Codec,
+        /// The best codec this computer could send; `codec` is lower when a
+        /// friend watching can't decode that one.
+        best: Codec,
+        fps: u32,
+        mbps: f64,
+        detail: Option<String>,
+    },
     Audio(std::result::Result<String, String>),
     Viewers(usize),
     ViewerJoined(String),
@@ -143,11 +156,19 @@ fn print_event(e: HostEvent) {
                 );
             }
         }
-        HostEvent::Capture { encoder, fps, mbps, detail } => {
+        HostEvent::Capture { encoder, codec, best, fps, mbps, detail } => {
             if let Some(d) = detail {
                 println!("  capture: {d}");
             }
-            println!("  encoder: {encoder}  ·  {fps} fps  ·  {mbps:.1} Mbps  ·  Ctrl+C to stop\n");
+            let why = if codec != best {
+                format!(" (a friend watching can't play {})", best.label())
+            } else {
+                String::new()
+            };
+            println!(
+                "  encoder: {encoder} {}{why}  ·  {fps} fps  ·  {mbps:.1} Mbps  ·  Ctrl+C to stop\n",
+                codec.label()
+            );
         }
         HostEvent::Audio(Ok(name)) => println!("  audio: {name}"),
         HostEvent::Audio(Err(e)) => eprintln!("  audio disabled: {e}"),
@@ -226,6 +247,13 @@ impl CaptureProc {
             self.stop();
         }
     }
+    /// Stops the running ffmpeg so the capture thread starts the next one.
+    fn interrupt(&self) {
+        if let Some(mut c) = self.0.0.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
     fn stopped(&self) -> bool {
         self.0.1.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -234,6 +262,101 @@ impl CaptureProc {
         if let Some(mut c) = self.0.0.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+    }
+}
+
+/// The codec the capture should use. Changing it stops the running ffmpeg;
+/// the capture thread then starts one with the new codec.
+struct CodecChoice {
+    want: std::sync::Mutex<Codec>,
+    /// Set when ffmpeg was stopped on purpose, to change the codec.
+    switching: std::sync::atomic::AtomicBool,
+    /// `--codec`, unless auto.
+    forced: Option<Codec>,
+    /// What this computer can encode, best first. A codec that passed the
+    /// test at start but fails on the real screen is taken out.
+    encodable: std::sync::Mutex<Vec<Codec>>,
+    /// What every viewer can decode.
+    viewers: std::sync::Mutex<Vec<Codec>>,
+}
+
+impl CodecChoice {
+    /// The codec to send for the viewers there are now.
+    fn choose(&self) -> Codec {
+        let encodable = self.encodable.lock().unwrap();
+        if let Some(c) = self.forced.filter(|c| encodable.contains(c)) {
+            return c;
+        }
+        let viewers = self.viewers.lock().unwrap();
+        Codec::ALL
+            .into_iter()
+            .find(|c| encodable.contains(c) && viewers.contains(c))
+            .unwrap_or(Codec::H264)
+    }
+
+    fn best(&self) -> Codec {
+        let encodable = self.encodable.lock().unwrap();
+        self.forced
+            .filter(|c| encodable.contains(c))
+            .unwrap_or_else(|| encodable.first().copied().unwrap_or(Codec::H264))
+    }
+
+    /// `codec` doesn't work here after all (the encoder won't take this screen):
+    /// stop offering it, and use the next best.
+    fn give_up(&self, codec: Codec) {
+        self.encodable.lock().unwrap().retain(|c| *c != codec);
+        let next = self.choose();
+        *self.want.lock().unwrap() = next;
+    }
+
+    fn current(&self) -> Codec {
+        *self.want.lock().unwrap()
+    }
+
+    /// The codec for the next ffmpeg; clears a pending switch.
+    fn take(&self) -> Codec {
+        self.switching.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.current()
+    }
+
+    fn switch_to(&self, c: Codec, proc: &CaptureProc) {
+        *self.want.lock().unwrap() = c;
+        self.switching.store(true, std::sync::atomic::Ordering::SeqCst);
+        proc.interrupt();
+    }
+}
+
+/// Better codecs come first in [`Codec::ALL`].
+fn rank(c: Codec) -> usize {
+    Codec::ALL.iter().position(|x| *x == c).unwrap_or(usize::MAX)
+}
+
+/// What the viewers in the room can decode, from a `Viewers` message.
+fn viewer_codecs(codecs: &Option<Vec<String>>) -> Vec<Codec> {
+    match codecs {
+        Some(names) => Codec::list(names),
+        // An older relay doesn't say: H.264 is the one every viewer has.
+        None => vec![Codec::H264],
+    }
+}
+
+/// Where the frames come from. Starts the capture ffmpeg, and starts it again.
+enum Source {
+    Direct,
+    #[cfg(target_os = "linux")]
+    Portal(crate::wayland::PortalCapture),
+}
+
+impl Source {
+    async fn spawn(&mut self, encoder: capture::Encoder, opts: &Opts) -> Result<std::process::Child> {
+        match self {
+            Source::Direct => capture::spawn(encoder, opts, Stdio::null()),
+            #[cfg(target_os = "linux")]
+            Source::Portal(p) => {
+                let frames = p.frames().await?;
+                capture::spawn(encoder, opts, Stdio::from(frames))
+            }
         }
     }
 }
@@ -274,7 +397,16 @@ async fn session(
             c.host_tokens.insert(n, t);
         })?;
     }
-    let encoder = tokio::task::block_in_place(|| capture::pick(&a.encoder))?;
+    let forced = match a.codec.trim() {
+        "" | "auto" => None,
+        c => Some(Codec::parse(c).with_context(|| format!("--codec must be auto, av1, hevc or h264 (got {c:?})"))?),
+    };
+    let (encoder, encodable) = tokio::task::block_in_place(|| capture::pick(&a.encoder))?;
+    if let Some(c) = forced {
+        if !encodable.contains(&c) {
+            bail!("the {} encoder can't make {} on this computer (see `shoulder encoders`)", encoder.name(), c.label());
+        }
+    }
     let password = a.password.clone().filter(|p| !p.is_empty());
     let key = {
         let (n, p) = (nick.clone(), password.clone());
@@ -324,6 +456,7 @@ async fn session(
         password: a.server_password.clone().filter(|p| !p.is_empty()),
         protected: password.is_some(),
         viewer_nick: None,
+        codecs: None,
     })
     .await?;
     match read_msg::<ServerMsg>(&mut crecv).await? {
@@ -331,6 +464,27 @@ async fn session(
         Some(ServerMsg::Error { msg }) => bail!("the server refused: {msg}"),
         other => bail!("unexpected answer from the server: {other:?}"),
     }
+    // The server says right away who is watching and what they can decode, so
+    // the first codec already suits them. An older server says nothing of codecs.
+    let first = tokio::time::timeout(Duration::from_secs(1), read_msg::<ServerMsg>(&mut crecv)).await;
+    let mut early: Option<ServerMsg> = None;
+    let mut viewers_can = vec![Codec::H264];
+    if let Ok(m) = first {
+        if let Some(m @ ServerMsg::Viewers { .. }) = m? {
+            if let ServerMsg::Viewers { codecs, .. } = &m {
+                viewers_can = viewer_codecs(codecs);
+            }
+            early = Some(m);
+        }
+    }
+    let choice = Arc::new(CodecChoice {
+        want: std::sync::Mutex::new(Codec::H264),
+        switching: Default::default(),
+        forced,
+        encodable: std::sync::Mutex::new(encodable),
+        viewers: std::sync::Mutex::new(viewers_can.clone()),
+    });
+    *choice.want.lock().unwrap() = choice.choose();
     report(HostEvent::Live {
         nick: nick.clone(),
         server: friends_server,
@@ -350,6 +504,7 @@ async fn session(
         None => None,
     };
     let mut opts = Opts {
+        codec: choice.current(),
         fps: a.fps,
         bitrate,
         height: a.height,
@@ -358,36 +513,60 @@ async fn session(
         display: a.display.clone(),
         raw_input: None,
     };
-    let (mut child, mut detail, _portal) = start_capture(encoder, &mut opts, &a.capture).await?;
+    let (mut source, mut detail) = open_source(&mut opts, &a.capture).await?;
     if detail.is_none() {
         detail = window.map(|w| format!("window: {}", w.title));
     }
-    // The Wayland portal stream can't simply be reopened; a direct capture can.
-    let can_restart = detail.is_none();
+    opts.codec = choice.take();
+    let mut child = source.spawn(encoder, &opts).await?;
     let stdout = child.stdout.take().context("ffmpeg stdout")?;
     let proc = CaptureProc::default();
     proc.set(child);
     let _reap = Reap(proc.clone());
-    report(HostEvent::Capture {
-        encoder: encoder.name(),
-        fps: a.fps,
-        mbps: bitrate as f64 / 1e6,
-        detail,
-    });
+    let capture_event = {
+        let (choice, detail) = (choice.clone(), detail.clone());
+        let (fps, mbps) = (a.fps, bitrate as f64 / 1e6);
+        move |codec: Codec| HostEvent::Capture {
+            encoder: encoder.name(),
+            codec,
+            best: choice.best(),
+            fps,
+            mbps,
+            detail: detail.clone(),
+        }
+    };
+    report(capture_event(opts.codec));
     let (vtx, mut vrx) = mpsc::channel::<Vec<u8>>(16);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<String>();
     {
         let (sealer, report, paused) = (sealer.clone(), report.clone(), paused.clone());
+        let (choice, proc) = (choice.clone(), proc.clone());
+        let rt = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
             let mut stdout = stdout;
-            // (offset for this capture, last timestamp sent)
-            let mut clock = (0u32, 0u32);
+            // Timestamps go on from capture to capture, in step with the clock:
+            // (offset for this capture, last timestamp sent, when the session began)
+            let mut clock = Clock { offset: None, last: 0, epoch: Instant::now() };
             let mut recent: Vec<Instant> = Vec::new();
             let msg = loop {
                 let r = video_pump(stdout, &sealer, &vtx, &report, stats_every, &mut clock, &paused);
-                clock.0 = clock.1.wrapping_add(1000 / opts.fps.max(1));
+                let sent_any = clock.offset.is_some();
+                clock.offset = None;
                 if proc.stopped() || vtx.is_closed() {
                     break String::new();
+                }
+                if choice.switching.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Stopped on purpose: start again right away with the new codec.
+                    opts.codec = choice.take();
+                    match rt.block_on(source.spawn(encoder, &opts)) {
+                        Ok(mut c) => {
+                            stdout = c.stdout.take().expect("piped");
+                            proc.set(c);
+                            report(capture_event(opts.codec));
+                            continue;
+                        }
+                        Err(e) => break format!("could not change the video codec: {e:#}"),
+                    }
                 }
                 let why = match r {
                     Ok(()) => {
@@ -402,23 +581,70 @@ async fn session(
                 // Windows drops a desktop capture when the screen changes under it:
                 // a game going fullscreen, a resolution change, a UAC prompt. Start again.
                 recent.retain(|t| t.elapsed() < Duration::from_secs(60));
-                if !can_restart || recent.len() >= 5 {
+                if recent.len() >= 5 {
                     break format!("the screen capture stopped: {why}");
                 }
                 recent.push(Instant::now());
-                report(HostEvent::Restarted(why));
+                let encoder_failed = capture::ENCODER_FAILED.load(std::sync::atomic::Ordering::SeqCst);
+                if !sent_any && encoder_failed && opts.codec != Codec::H264 {
+                    // Not one frame: this encoder can't make this codec from this
+                    // screen (it passed the test at start on other frames).
+                    choice.give_up(opts.codec);
+                    report(HostEvent::Restarted(format!(
+                        "{} doesn't work with this screen here ({why}); using {} instead",
+                        opts.codec.label(),
+                        choice.current().label()
+                    )));
+                } else {
+                    report(HostEvent::Restarted(why));
+                }
                 std::thread::sleep(Duration::from_millis(500));
-                match capture::spawn(encoder, &opts, Stdio::null()) {
+                opts.codec = choice.take();
+                match rt.block_on(source.spawn(encoder, &opts)) {
                     Ok(mut c) => {
                         stdout = c.stdout.take().expect("piped");
                         proc.set(c);
+                        report(capture_event(opts.codec));
                     }
                     Err(e) => break format!("could not restart the screen capture: {e:#}"),
                 }
             };
+            drop(source); // ends the Wayland screen-cast, if any
             let _ = done_tx.send(msg);
         });
     }
+
+    // Follows what the viewers can decode. A friend who can't play the current
+    // codec gets a lower one at once; the better one comes back once things
+    // have stayed the same for a few seconds, so people coming and going
+    // don't restart the encoder over and over.
+    let (codecs_tx, mut codecs_rx) = tokio::sync::watch::channel(viewers_can);
+    let switcher = {
+        let (choice, proc) = (choice.clone(), proc.clone());
+        async move {
+            loop {
+                *choice.viewers.lock().unwrap() = codecs_rx.borrow_and_update().clone();
+                let best = choice.choose();
+                let current = choice.current();
+                if best != current {
+                    if rank(best) < rank(current) {
+                        match tokio::time::timeout(Duration::from_secs(5), codecs_rx.changed()).await {
+                            Ok(Ok(())) => continue, // changed meanwhile: decide again
+                            Ok(Err(_)) => break,
+                            Err(_) => choice.switch_to(best, &proc),
+                        }
+                    } else {
+                        choice.switch_to(best, &proc);
+                    }
+                }
+                if codecs_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+            anyhow::Ok(())
+        }
+    };
 
     let (atx, mut arx) = mpsc::channel::<audio::Chunk>(64);
     if !a.no_audio {
@@ -466,8 +692,8 @@ async fn session(
     let control = {
         let report = report.clone();
         async move {
-            while let Some(m) = read_msg::<ServerMsg>(&mut crecv).await? {
-                if let ServerMsg::Viewers { n, joined, left } = m {
+            let on_msg = |m: ServerMsg| {
+                if let ServerMsg::Viewers { n, joined, left, codecs } = m {
                     report(HostEvent::Viewers(n));
                     if let Some(nick) = joined {
                         report(HostEvent::ViewerJoined(nick));
@@ -475,7 +701,19 @@ async fn session(
                     if let Some(nick) = left {
                         report(HostEvent::ViewerLeft(nick));
                     }
+                    codecs_tx.send_if_modified(|c| {
+                        let new = viewer_codecs(&codecs);
+                        let changed = *c != new;
+                        *c = new;
+                        changed
+                    });
                 }
+            };
+            if let Some(m) = early {
+                on_msg(m);
+            }
+            while let Some(m) = read_msg::<ServerMsg>(&mut crecv).await? {
+                on_msg(m);
             }
             anyhow::Ok(())
         }
@@ -484,6 +722,7 @@ async fn session(
     let result = tokio::select! {
         r = video => r.and(Err(anyhow!("video stream closed"))),
         r = audio => r,
+        r = switcher => r,
         r = control => r.and(Err(anyhow!("the server closed the connection"))),
         m = done_rx => Err(anyhow!(m.unwrap_or_default())),
         _ = conn.closed() => Err(anyhow!("lost the connection to the server")),
@@ -496,13 +735,10 @@ async fn session(
     result
 }
 
-/// Starts ffmpeg; on a Linux Wayland session, behind the screen-cast portal.
-/// Returns a description of the capture, and a value that keeps the portal alive.
-async fn start_capture(
-    encoder: capture::Encoder,
-    opts: &mut Opts,
-    mode: &str,
-) -> Result<(std::process::Child, Option<String>, Option<Box<dyn std::any::Any + Send>>)> {
+/// Picks where frames come from: on a Linux Wayland session, the screen-cast
+/// portal (which may ask the user what to share); elsewhere ffmpeg captures
+/// directly. Also returns a description of the capture, if worth showing.
+async fn open_source(opts: &mut Opts, mode: &str) -> Result<(Source, Option<String>)> {
     #[cfg(target_os = "linux")]
     {
         let wayland = match mode {
@@ -512,19 +748,20 @@ async fn start_capture(
             other => bail!("--capture must be auto, wayland or x11 (got {other:?})"),
         };
         if wayland {
-            let mut cap = crate::wayland::start(opts.fps, opts.height).await?;
+            let cap = crate::wayland::start(opts.fps, opts.height).await?;
             opts.raw_input = Some((cap.width, cap.height));
-            let frames = cap.gst.stdout.take().context("gst stdout")?;
-            let child = capture::spawn(encoder, opts, Stdio::from(frames))?;
             let detail = format!("Wayland portal, {}x{}", cap.width, cap.height);
-            return Ok((child, Some(detail), Some(Box::new(cap))));
+            return Ok((Source::Portal(cap), Some(detail)));
         }
     }
     #[cfg(not(target_os = "linux"))]
-    if mode != "auto" {
-        eprintln!("  (--capture only matters on Linux)");
+    {
+        let _ = &opts;
+        if mode != "auto" {
+            eprintln!("  (--capture only matters on Linux)");
+        }
     }
-    Ok((capture::spawn(encoder, opts, Stdio::null())?, None, None))
+    Ok((Source::Direct, None))
 }
 
 pub fn default_nick() -> Option<String> {
@@ -536,6 +773,28 @@ pub fn default_nick() -> Option<String> {
     valid_nick(&n).then_some(n)
 }
 
+/// Turns each capture's timestamps (which start at 0) into the stream's.
+struct Clock {
+    /// For the current capture; set at its first frame.
+    offset: Option<u32>,
+    last: u32,
+    epoch: Instant,
+}
+
+impl Clock {
+    fn stamp(&mut self, ts: u32) -> u32 {
+        // A new capture starts where the clock is now, so a pause while it
+        // started (a codec change, a restart) doesn't look to viewers like
+        // video arriving late. Never backwards.
+        let offset = *self.offset.get_or_insert_with(|| {
+            let now = self.epoch.elapsed().as_millis() as u32;
+            now.saturating_sub(ts).max(self.last.saturating_add(1).saturating_sub(ts))
+        });
+        self.last = offset.wrapping_add(ts);
+        self.last
+    }
+}
+
 /// Reads ffmpeg's FLV output, seals each frame and queues it for sending.
 /// If the network falls behind, frames are dropped up to the next keyframe
 /// rather than letting delay build up.
@@ -545,7 +804,7 @@ fn video_pump(
     tx: &mpsc::Sender<Vec<u8>>,
     report: &Report,
     stats_every: Duration,
-    clock: &mut (u32, u32),
+    clock: &mut Clock,
     paused: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     let mut rd = flv::Reader::new(BufReader::with_capacity(1 << 20, stdout))?;
@@ -556,20 +815,18 @@ fn video_pump(
         if tag.kind != flv::TAG_VIDEO || tag.body.len() < 2 {
             continue;
         }
-        if tag.body[0] & 0x0f != 7 {
-            bail!("ffmpeg produced a codec other than H.264");
-        }
-        let key = tag.body[0] >> 4 == 1;
-        let flags = match tag.body[1] {
-            0 => F_CONFIG,
-            1 if key => F_KEY,
-            1 => 0,
-            _ => continue,
+        let Some((_, packet)) = flv::video_packet(&tag.body) else {
+            bail!("ffmpeg produced a codec this app doesn't know");
+        };
+        let (flags, key) = match packet {
+            flv::Packet::Config => (F_CONFIG, false),
+            flv::Packet::Frame { key: true } => (F_KEY, true),
+            flv::Packet::Frame { key: false } => (0, false),
+            flv::Packet::Other => continue,
         };
         let mut pt = Vec::with_capacity(4 + tag.body.len());
         // Continuous across capture restarts, which start again from 0.
-        let ts = clock.0.wrapping_add(tag.ts);
-        clock.1 = ts;
+        let ts = clock.stamp(tag.ts);
         pt.extend_from_slice(&ts.to_be_bytes());
         pt.extend_from_slice(&tag.body);
         if flags & F_CONFIG != 0 {

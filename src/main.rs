@@ -1,6 +1,13 @@
 // A server-only build leaves the client half of shared modules unused.
 #![cfg_attr(not(feature = "client"), allow(dead_code))]
 
+// Every decoded frame is a new 8 MB picture for the window (GPUI takes it
+// over). The system allocator gets those straight from the OS each time, and
+// touching fresh pages costs ~2.5 ms a frame; mimalloc reuses the memory.
+#[cfg(feature = "client")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod config;
 mod crypto;
 mod link;
@@ -12,6 +19,8 @@ mod tls;
 mod audio;
 #[cfg(feature = "client")]
 mod capture;
+#[cfg(feature = "client")]
+mod decode;
 #[cfg(feature = "client")]
 mod flv;
 #[cfg(feature = "client")]
@@ -84,8 +93,11 @@ struct WatchArgs {
     password: Option<String>,
     #[arg(long)]
     fullscreen: bool,
-    /// Decode video on the GPU (ffmpeg -hwaccel auto)
+    /// Decode video on the CPU, even where the GPU could (it does by default)
     #[arg(long)]
+    swdec: bool,
+    /// Decode on the GPU: the default now; kept so older commands still work
+    #[arg(long, hide = true)]
     hwdec: bool,
     #[arg(long)]
     no_audio: bool,
@@ -181,7 +193,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "client")]
         None => {
             hide_own_console();
-            ui::run(ui::Launch { watch: None, fullscreen: false, hwdec: false, audio: true, bt601: false })
+            ui::run(ui::Launch { watch: None, fullscreen: false, swdec: false, audio: true, bt601: false })
         }
         #[cfg(not(feature = "client"))]
         None => {
@@ -226,12 +238,13 @@ fn watch(a: WatchArgs) -> Result<()> {
     if a.server.is_some() {
         config::Config::update(|c| c.server = Some(server_text.clone()))?;
     }
+    let _ = a.hwdec; // the default now
     let p = viewer::WatchParams {
         server,
         nick,
         viewer_nick: cfg.viewer_nick.clone().or(cfg.host_nick.clone()).or_else(host::default_nick),
         password: a.password.clone(),
-        hwdec: a.hwdec,
+        swdec: a.swdec,
         audio: !a.no_audio,
         bt601: a.bt601,
     };
@@ -241,7 +254,7 @@ fn watch(a: WatchArgs) -> Result<()> {
     ui::run(ui::Launch {
         watch: Some(p),
         fullscreen: a.fullscreen,
-        hwdec: a.hwdec,
+        swdec: a.swdec,
         audio: !a.no_audio,
         bt601: a.bt601,
     })
