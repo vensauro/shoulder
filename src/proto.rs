@@ -1,0 +1,100 @@
+//! Wire protocol.
+//!
+//! Every QUIC connection opens one bidirectional *control* stream carrying
+//! length-prefixed JSON messages. Media travels on unidirectional streams whose
+//! first byte says what they carry (video or audio), followed by length-prefixed
+//! records: `[flags u8][nonce 24][ciphertext]`. The relay only sees `flags`
+//! (keyframe / codec config), which it needs to let late or slow viewers resync.
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+
+pub const ALPN: &[u8] = b"shoulder/1";
+pub const PROTO_VERSION: u32 = 1;
+
+pub const KIND_VIDEO: u8 = 1;
+pub const KIND_AUDIO: u8 = 2;
+
+/// Record is a keyframe: a viewer can start decoding here.
+pub const F_KEY: u8 = 1;
+/// Record is the H.264 decoder configuration (SPS/PPS).
+pub const F_CONFIG: u8 = 2;
+
+const MAX_RECORD: usize = 16 << 20;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Host,
+    Viewer,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Hello {
+        v: u32,
+        room: String,
+        role: Role,
+        #[serde(default)]
+        host_token: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Welcome,
+    Error { msg: String },
+    HostOnline,
+    HostOffline,
+    Viewers { n: usize },
+}
+
+pub async fn write_record(s: &mut quinn::SendStream, body: &[u8]) -> Result<()> {
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(body);
+    s.write_all(&buf).await?;
+    Ok(())
+}
+
+/// Reads one record; `None` when the peer finished the stream cleanly.
+pub async fn read_record(r: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_RECORD {
+        bail!("record too large ({len} bytes)");
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).await?;
+    Ok(Some(body))
+}
+
+pub async fn write_msg<T: Serialize>(s: &mut quinn::SendStream, m: &T) -> Result<()> {
+    write_record(s, &serde_json::to_vec(m)?).await
+}
+
+pub async fn read_msg<T: for<'de> Deserialize<'de>>(
+    r: &mut quinn::RecvStream,
+) -> Result<Option<T>> {
+    match read_record(r).await? {
+        Some(b) => Ok(Some(serde_json::from_slice(&b)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn valid_room(r: &str) -> bool {
+    !r.is_empty()
+        && r.len() <= 64
+        && r
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}

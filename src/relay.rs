@@ -1,0 +1,369 @@
+//! The relay: receives one encrypted copy from the host and fans it out.
+//!
+//! Each viewer has small bounded queues. When a viewer can't keep up, its
+//! video queue fills and the relay drops that viewer's frames until the next
+//! keyframe: the other viewers and the host never slow down, and nobody
+//! accumulates seconds of delay.
+
+use crate::proto::*;
+use crate::tls;
+use anyhow::{bail, Result};
+use clap::Args;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+type Rec = Arc<Vec<u8>>;
+
+const VIDEO_QUEUE: usize = 24;
+const AUDIO_QUEUE: usize = 64;
+
+#[derive(Args, Debug)]
+pub struct ServeArgs {
+    /// UDP address to listen on
+    #[arg(long, default_value = "0.0.0.0:4433")]
+    pub listen: SocketAddr,
+    /// Address people use to reach this server (domain or IP, optional :port), for the printed link
+    #[arg(long)]
+    pub public: Option<String>,
+    /// Password hosts need to create rooms (strongly recommended on a public server)
+    #[arg(long, env = "SHOULDER_PASSWORD")]
+    pub password: Option<String>,
+    /// Folder for the server certificate (keeps the link fingerprint stable)
+    #[arg(long)]
+    pub data: Option<PathBuf>,
+}
+
+pub async fn serve(a: ServeArgs) -> Result<()> {
+    let dir = a.data.unwrap_or_else(|| tls::data_dir().join("server"));
+    let id = tls::load_or_create(&dir)?;
+    let ep = tls::server_endpoint(&id, a.listen)?;
+    let port = a.listen.port();
+    let public = a
+        .public
+        .map(|p| crate::link::with_port(&p, port))
+        .unwrap_or_else(|| {
+            let ip = tls::lan_ip().map(|i| i.to_string()).unwrap_or("YOUR-SERVER".into());
+            format!("{ip}:{port}")
+        });
+    let server_link = crate::link::Link::server(&public, &id.fp);
+    println!("shoulder relay listening on UDP {}", a.listen);
+    println!("\nHosts use it with:\n\n  shoulder host --server \"{server_link}\"{}\n",
+        if a.password.is_some() { " --password <password>" } else { "" });
+    if a.password.is_none() {
+        eprintln!("warning: no --password, so anyone who can reach this server can create rooms");
+    }
+    let relay = Relay::new(a.password, None);
+    tokio::select! {
+        _ = relay.run(ep) => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    Ok(())
+}
+
+pub struct Relay {
+    rooms: Mutex<HashMap<String, Arc<Mutex<Room>>>>,
+    password: Option<String>,
+    /// Set when the relay runs inside `shoulder host`: only that room exists.
+    only_room: Option<String>,
+    next_id: AtomicU64,
+}
+
+#[derive(Default)]
+struct Room {
+    token_hash: Option<[u8; 32]>,
+    host: Option<HostSlot>,
+    viewers: HashMap<u64, ViewerSlot>,
+    /// Latest codec config, sent to each viewer before its first keyframe.
+    config: Option<Rec>,
+}
+
+struct HostSlot {
+    id: u64,
+    ctrl: mpsc::UnboundedSender<ServerMsg>,
+    conn: quinn::Connection,
+}
+
+struct ViewerSlot {
+    video: mpsc::Sender<Rec>,
+    audio: mpsc::Sender<Rec>,
+    ctrl: mpsc::UnboundedSender<ServerMsg>,
+    need_key: bool,
+}
+
+impl Room {
+    fn broadcast(&self, m: ServerMsg) {
+        for v in self.viewers.values() {
+            let _ = v.ctrl.send(m.clone());
+        }
+    }
+
+    fn tell_host_count(&self) {
+        if let Some(h) = &self.host {
+            let _ = h.ctrl.send(ServerMsg::Viewers { n: self.viewers.len() });
+        }
+    }
+
+    /// Forwards one record from the host. Returns false if `host_id` is no longer the host.
+    fn dispatch(&mut self, host_id: u64, kind: u8, rec: Rec) -> bool {
+        if self.host.as_ref().map(|h| h.id) != Some(host_id) {
+            return false;
+        }
+        let flags = rec[0];
+        match kind {
+            KIND_VIDEO => {
+                if flags & F_CONFIG != 0 {
+                    self.config = Some(rec);
+                    for v in self.viewers.values_mut() {
+                        v.need_key = true;
+                    }
+                    return true;
+                }
+                let key = flags & F_KEY != 0;
+                for v in self.viewers.values_mut() {
+                    if v.need_key {
+                        if !key {
+                            continue;
+                        }
+                        if let Some(c) = &self.config {
+                            if v.video.try_send(c.clone()).is_err() {
+                                continue;
+                            }
+                        }
+                        v.need_key = false;
+                    }
+                    if v.video.try_send(rec.clone()).is_err() {
+                        v.need_key = true;
+                    }
+                }
+            }
+            KIND_AUDIO => {
+                for v in self.viewers.values() {
+                    let _ = v.audio.try_send(rec.clone());
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+impl Relay {
+    pub fn new(password: Option<String>, only_room: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            rooms: Mutex::default(),
+            password,
+            only_room,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    pub async fn run(self: Arc<Self>, ep: quinn::Endpoint) {
+        while let Some(inc) = ep.accept().await {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let remote = inc.remote_address();
+                if let Err(e) = me.handle(inc).await {
+                    let msg = format!("{e:#}");
+                    if !msg.contains("closed") && !msg.contains("timed out") {
+                        eprintln!("relay: connection from {remote}: {msg}");
+                    }
+                }
+            });
+        }
+    }
+
+    fn room(&self, name: &str) -> Arc<Mutex<Room>> {
+        self.rooms
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_default()
+            .clone()
+    }
+
+    fn gc(&self, name: &str) {
+        let mut rooms = self.rooms.lock().unwrap();
+        let empty = rooms
+            .get(name)
+            .map(|r| {
+                let r = r.lock().unwrap();
+                r.host.is_none() && r.viewers.is_empty()
+            })
+            .unwrap_or(false);
+        if empty {
+            rooms.remove(name);
+        }
+    }
+
+    async fn handle(self: Arc<Self>, inc: quinn::Incoming) -> Result<()> {
+        let conn = inc.await?;
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let Some(ClientMsg::Hello { v, room, role, host_token, password }) =
+            read_msg::<ClientMsg>(&mut recv).await?
+        else {
+            bail!("no hello");
+        };
+        let refuse = if v != PROTO_VERSION {
+            Some(format!("version mismatch: server speaks v{PROTO_VERSION}, you speak v{v}; update shoulder"))
+        } else if !valid_room(&room) {
+            Some("invalid room name".to_string())
+        } else if self.only_room.as_ref().is_some_and(|o| *o != room) {
+            Some("no such room".to_string())
+        } else {
+            None
+        };
+        if let Some(msg) = refuse {
+            return reject(&conn, &mut send, msg).await;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (ctx, mut crx) = mpsc::unbounded_channel::<ServerMsg>();
+        let room_arc = self.room(&room);
+
+        // Viewer-only state, set up before registering.
+        let mut viewer_rx = None;
+
+        let registered: Result<(), String> = {
+            let mut r = room_arc.lock().unwrap();
+            match role {
+                Role::Host => {
+                    let token = host_token.unwrap_or_default();
+                    let th: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+                    let current = r.token_hash;
+                    match current {
+                        Some(h) if h != th => Err("this room belongs to another host".into()),
+                        Some(_) => Ok(()),
+                        None if self.password.is_some() && password != self.password => {
+                            Err("wrong server password".into())
+                        }
+                        None => {
+                            r.token_hash = Some(th);
+                            Ok(())
+                        }
+                    }
+                    .map(|()| {
+                        if let Some(old) = r.host.take() {
+                            old.conn.close(1u32.into(), b"another host connection replaced this one");
+                        }
+                        let _ = ctx.send(ServerMsg::Welcome);
+                        r.host = Some(HostSlot { id, ctrl: ctx.clone(), conn: conn.clone() });
+                        r.broadcast(ServerMsg::HostOnline);
+                        r.tell_host_count();
+                    })
+                }
+                Role::Viewer => {
+                    let (vtx, vrx) = mpsc::channel::<Rec>(VIDEO_QUEUE);
+                    let (atx, arx) = mpsc::channel::<Rec>(AUDIO_QUEUE);
+                    viewer_rx = Some((vrx, arx));
+                    let _ = ctx.send(ServerMsg::Welcome);
+                    let _ = ctx.send(if r.host.is_some() {
+                        ServerMsg::HostOnline
+                    } else {
+                        ServerMsg::HostOffline
+                    });
+                    r.viewers.insert(
+                        id,
+                        ViewerSlot { video: vtx, audio: atx, ctrl: ctx.clone(), need_key: true },
+                    );
+                    r.tell_host_count();
+                    Ok(())
+                }
+            }
+        };
+        if let Err(msg) = registered {
+            self.gc(&room);
+            return reject(&conn, &mut send, msg).await;
+        }
+
+        tokio::spawn(async move {
+            while let Some(m) = crx.recv().await {
+                if write_msg(&mut send, &m).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        match viewer_rx {
+            None => {
+                let media = {
+                    let (conn, room_arc) = (conn.clone(), room_arc.clone());
+                    async move {
+                        loop {
+                            let mut r = conn.accept_uni().await?;
+                            let mut k = [0u8; 1];
+                            r.read_exact(&mut k).await?;
+                            tokio::spawn(host_media(room_arc.clone(), id, k[0], r));
+                        }
+                        #[allow(unreachable_code)]
+                        anyhow::Ok(())
+                    }
+                };
+                tokio::select! {
+                    _ = media => {}
+                    _ = conn.closed() => {}
+                }
+                let mut r = room_arc.lock().unwrap();
+                if r.host.as_ref().map(|h| h.id) == Some(id) {
+                    r.host = None;
+                    r.broadcast(ServerMsg::HostOffline);
+                }
+            }
+            Some((mut vrx, mut arx)) => {
+                let fwd = async {
+                    let mut vs = conn.open_uni().await?;
+                    vs.write_all(&[KIND_VIDEO]).await?;
+                    let mut aus = conn.open_uni().await?;
+                    aus.write_all(&[KIND_AUDIO]).await?;
+                    let _ = aus.set_priority(10);
+                    let video = async {
+                        while let Some(r) = vrx.recv().await {
+                            write_record(&mut vs, &r).await?;
+                        }
+                        anyhow::Ok(())
+                    };
+                    let audio = async {
+                        while let Some(r) = arx.recv().await {
+                            write_record(&mut aus, &r).await?;
+                        }
+                        anyhow::Ok(())
+                    };
+                    tokio::try_join!(video, audio)?;
+                    anyhow::Ok(())
+                };
+                tokio::select! {
+                    _ = fwd => {}
+                    _ = conn.closed() => {}
+                }
+                let mut r = room_arc.lock().unwrap();
+                r.viewers.remove(&id);
+                r.tell_host_count();
+            }
+        }
+        drop(recv);
+        self.gc(&room);
+        Ok(())
+    }
+}
+
+async fn host_media(room: Arc<Mutex<Room>>, host_id: u64, kind: u8, mut r: quinn::RecvStream) {
+    while let Ok(Some(rec)) = read_record(&mut r).await {
+        if rec.is_empty() {
+            continue;
+        }
+        if !room.lock().unwrap().dispatch(host_id, kind, Arc::new(rec)) {
+            break;
+        }
+    }
+}
+
+async fn reject(conn: &quinn::Connection, send: &mut quinn::SendStream, msg: String) -> Result<()> {
+    write_msg(send, &ServerMsg::Error { msg: msg.clone() }).await?;
+    let _ = send.finish();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    conn.close(2u32.into(), msg.as_bytes());
+    Ok(())
+}
