@@ -460,7 +460,9 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
 
     let b = o.bitrate.to_string();
     let buf = (o.bitrate / fps as u64 * 2).to_string();
-    let gop = (fps * 2).to_string();
+    // A keyframe a second: a viewer that has to skip ahead (slow link, busy
+    // GPU) waits at most this long for the picture to come back.
+    let gop = fps.to_string();
     // `pick` only offers codecs this encoder has; H.264 is the safe answer otherwise.
     let codec = e.ffmpeg_codec(o.codec).or(e.ffmpeg_codec(Codec::H264)).unwrap_or("libx264");
     push(&mut a, &["-c:v", codec]);
