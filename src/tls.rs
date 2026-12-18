@@ -72,6 +72,14 @@ fn transport() -> Arc<quinn::TransportConfig> {
     // keyframe instead of piling up seconds of delay here.
     t.send_window(1 << 20);
     t.max_concurrent_uni_streams(16u32.into());
+    // Home links lose a packet now and then without being full. Cubic, QUIC's
+    // usual congestion control, takes every loss for a full link and slows
+    // down: at 50 ms and ~1% loss it can't carry 6 Mbps, so video fell behind
+    // and skipped every few seconds. BBR measures the link's bandwidth and
+    // round trip instead. SHOULDER_CC=cubic goes back, for comparing.
+    if std::env::var("SHOULDER_CC").as_deref() != Ok("cubic") {
+        t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
     Arc::new(t)
 }
 

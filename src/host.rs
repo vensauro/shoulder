@@ -733,8 +733,20 @@ async fn session(
         }
     };
 
+    // Our side of the link to the server, every 2 s.
+    let net = {
+        let conn = conn.clone();
+        async move {
+            let mut n = crate::diag::Net::default();
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                crate::diag!("host", "to the server: {}", n.line(&conn));
+            }
+        }
+    };
     let result = tokio::select! {
         r = video => r.and(Err(anyhow!("video stream closed"))),
+        _ = net => Ok(()),
         r = audio => r,
         r = switcher => r,
         r = control => r.and(Err(anyhow!("the server closed the connection"))),

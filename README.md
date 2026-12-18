@@ -19,7 +19,7 @@ game audio (WASAPI loopback / PipeWire monitor) ──────────�
 |---|---|
 | Capture | Windows: Desktop Duplication (`ddagrab`), frames stay on the GPU. Linux X11: `x11grab`. Linux Wayland: the xdg-desktop-portal ScreenCast dialog + PipeWire (via GStreamer `pipewiresrc`). |
 | Encoding | ffmpeg with the GPU encoder: NVENC (NVIDIA), AMF (AMD), Quick Sync (Intel), VAAPI (Linux); x264 as fallback. **AV1**, else **HEVC**, else **H.264**: the best one the host's GPU encodes *and* everyone watching can play on their GPU (see [Codecs](#codecs)). Ultra-low-latency settings, no B-frames, keyframe every 2 s. |
-| Transport | QUIC (the `quinn` crate) over UDP: video and audio on separate streams so neither blocks the other; TLS 1.3. |
+| Transport | QUIC (the `quinn` crate) over UDP: video and audio on separate streams so neither blocks the other; TLS 1.3. BBR congestion control: home links lose the odd packet, and QUIC's usual Cubic takes each loss for a full link (at 50 ms and 1% loss it carried only ~3 Mbps, so video stalled every few seconds). |
 | Server | A small relay in the same program (`shoulder serve`): the host uploads once, it copies to every viewer. A viewer on a slow link, or whose PC stalls, skips to the next keyframe instead of falling behind, without slowing anyone else. |
 | Encryption | TLS on every hop. With a stream password, also end-to-end: XChaCha20-Poly1305 with a key stretched from the password by Argon2id; the server can't watch. |
 | Decoding | ffmpeg on the GPU: D3D11VA on Windows (any vendor); NVDEC, VA-API or Vulkan on Linux. Checked at start with a tiny clip per codec; the CPU (dav1d for AV1) when the GPU can't. Frames are shrunk to the window's size before they go to the screen. |
@@ -237,6 +237,7 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
   moderation, recording. Use Discord or similar for voice alongside it.
 - The video still passes through the CPU once on its way to the window (GPUI can't show a GPU
   texture directly on Windows and Linux); it is shrunk to the window's size first.
+- If a friend's connection is slower than the bitrate, their video skips every few seconds: lower the bitrate for now (it doesn't adapt by itself yet).
 - Codec choice and lag recovery need the server to run this version; with an older server
   everything still works, in H.264.
 - If the picture stutters, look at the diagnostic log (**Settings → Open logs folder**; the files are

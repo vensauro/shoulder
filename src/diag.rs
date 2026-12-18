@@ -106,6 +106,33 @@ fn now_utc() -> (String, String) {
     )
 }
 
+/// A QUIC connection's sending side since the last call: round trip,
+/// congestion window, packets sent and lost.
+#[derive(Default)]
+pub struct Net(Option<quinn::ConnectionStats>);
+
+impl Net {
+    pub fn line(&mut self, conn: &quinn::Connection) -> String {
+        let s = conn.stats();
+        let p = s.path;
+        let (sent0, lost0, ev0) = self
+            .0
+            .map(|o| (o.path.sent_packets, o.path.lost_packets, o.path.congestion_events))
+            .unwrap_or_default();
+        self.0 = Some(s);
+        let (sent, lost) = (p.sent_packets - sent0, p.lost_packets - lost0);
+        format!(
+            "rtt {} ms (min {}), window {} KB, sent {sent} packets, lost {lost} ({:.1}%), {} congestion events, mtu {}",
+            p.rtt.as_millis(),
+            p.min_rtt.as_millis(),
+            p.cwnd / 1024,
+            if sent > 0 { lost as f64 * 100.0 / sent as f64 } else { 0.0 },
+            p.congestion_events - ev0,
+            p.current_mtu,
+        )
+    }
+}
+
 /// Durations seen during the current second: how many, the average, the worst.
 #[derive(Default)]
 pub struct Timer(Mutex<(u32, Duration, Duration)>);
