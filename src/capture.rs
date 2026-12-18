@@ -158,12 +158,104 @@ pub fn screens() -> Vec<Screen> {
     Vec::new()
 }
 
+/// A window that can be captured instead of the whole screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowTarget {
+    /// Platform handle passed to ffmpeg (`hwnd=0x...` on Windows, `0x...` on X11).
+    pub id: String,
+    pub title: String,
+    pub app: String,
+}
+
+/// Capturable top-level windows (Windows, or Linux X11; empty on Wayland where the portal picks).
+pub fn windows() -> Vec<WindowTarget> {
+    #[cfg(windows)]
+    return crate::win::windows()
+        .into_iter()
+        .map(|(id, title, app)| WindowTarget { id, title, app })
+        .collect();
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return Vec::new();
+        }
+        let Ok(out) = Command::new("xwininfo").args(["-root", "-tree"]).output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        return parse_xwininfo(&String::from_utf8_lossy(&out.stdout));
+    }
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xwininfo(text: &str) -> Vec<WindowTarget> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let s = line.trim();
+        let Some(rest) = s.strip_prefix("0x") else { continue };
+        let Some((hex, after_id)) = rest.split_once(' ') else { continue };
+        if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let after_id = after_id.trim_start();
+        let Some(after_q) = after_id.strip_prefix('"') else { continue };
+        let Some((title, tail)) = after_q.split_once("\":") else { continue };
+        if title.is_empty() {
+            continue;
+        }
+        let app = tail
+            .split_once('(')
+            .and_then(|(_, p)| p.split_once(')'))
+            .and_then(|(inner, _)| inner.rsplit('"').nth(1))
+            .unwrap_or("")
+            .to_string();
+        // Skip tiny helper/dummy 1x1 windows.
+        let size_ok = tail
+            .split_whitespace()
+            .find(|tok| tok.contains('x') && tok.contains('+'))
+            .and_then(|tok| tok.split_once('+'))
+            .and_then(|(wh, _)| wh.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+            .is_some_and(|(w, h)| w > 1 && h > 1);
+        if !size_ok {
+            continue;
+        }
+        out.push(WindowTarget {
+            id: format!("0x{hex}"),
+            title: title.to_string(),
+            app,
+        });
+    }
+    out
+}
+
+/// Resolves a `--window` argument (an id like `hwnd=0x...`/`0x...`, or a title/app substring).
+pub fn resolve_window(query: &str) -> Result<WindowTarget> {
+    let q = query.trim();
+    if q.starts_with("hwnd=") || q.starts_with("0x") {
+        if let Some(w) = windows().into_iter().find(|w| w.id.eq_ignore_ascii_case(q)) {
+            return Ok(w);
+        }
+        return Ok(WindowTarget { id: q.to_string(), title: q.to_string(), app: String::new() });
+    }
+    let ql = q.to_lowercase();
+    windows()
+        .into_iter()
+        .find(|w| w.title.to_lowercase().contains(&ql) || w.app.to_lowercase().contains(&ql))
+        .ok_or_else(|| anyhow::anyhow!("no open window matching {query:?} (see `shoulder devices`)"))
+}
+
 #[allow(dead_code)] // some fields are only used on one platform
 pub struct Opts {
     pub fps: u32,
     pub bitrate: u64,
     pub height: Option<u32>,
     pub monitor: u32,
+    pub window: Option<String>,
     pub display: Option<String>,
     /// Linux/Wayland: frames arrive on stdin as raw BGRx of this size.
     pub raw_input: Option<(u32, u32)>,
@@ -194,7 +286,29 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
     let scale = o.height.map(|h| format!("scale=-2:{h},"));
 
     #[cfg(windows)]
-    let vf: Option<String> = {
+    let vf: Option<String> = if let Some(win) = &o.window {
+        push(&mut a, &[
+            "-f",
+            "gdigrab",
+            "-framerate",
+            &fps.to_string(),
+            "-draw_mouse",
+            "1",
+            "-i",
+            win,
+        ]);
+        // Window dimensions can be odd; H.264 requires even width and height.
+        let even_scale = match o.height {
+            Some(h) => format!("scale=-2:{h}"),
+            None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
+        };
+        match e {
+            Encoder::Nvenc | Encoder::Amf | Encoder::Qsv => Some(format!("{even_scale},format=nv12")),
+            Encoder::X264 | Encoder::Vaapi => {
+                Some(format!("{even_scale}:out_color_matrix=bt709:out_range=tv,format=yuv420p"))
+            }
+        }
+    } else {
         push(&mut a, &[
             "-f",
             "lavfi",
@@ -240,10 +354,21 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
                 None
             }
             None => {
-                push(&mut a, &[
-                    "-f", "x11grab", "-framerate", &fps.to_string(), "-draw_mouse", "1", "-i", &display,
-                ]);
-                scale
+                if let Some(win) = &o.window {
+                    push(&mut a, &[
+                        "-f", "x11grab", "-window_id", win, "-framerate", &fps.to_string(),
+                        "-draw_mouse", "1", "-i", &display,
+                    ]);
+                    Some(match o.height {
+                        Some(h) => format!("scale=-2:{h},"),
+                        None => "scale=trunc(iw/2)*2:trunc(ih/2)*2,".to_string(),
+                    })
+                } else {
+                    push(&mut a, &[
+                        "-f", "x11grab", "-framerate", &fps.to_string(), "-draw_mouse", "1", "-i", &display,
+                    ]);
+                    scale
+                }
             }
         };
         let to_yuv = if o.raw_input.is_some() {
@@ -307,4 +432,27 @@ pub fn spawn(e: Encoder, o: &Opts, stdin: Stdio) -> Result<Child> {
         }
     });
     Ok(child)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_xwininfo_windows() {
+        let sample = r#"
+xwininfo: Window id: 0x1e0 (the root window) (has no name)
+  Root window id: 0x1e0 (the root window) (has no name)
+     0x2400003 "Mozilla Firefox": ("Navigator" "firefox")  1920x1080+0+0  +0+0
+     0x2400004 (has no name): ("firefox" "firefox")  1x1+0+0  +0+0
+     0x3800007 "Terminal - bash": ("gnome-terminal-server" "Gnome-terminal")  800x600+100+50  +100+50
+"#;
+        let wins = parse_xwininfo(sample);
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].id, "0x2400003");
+        assert_eq!(wins[0].title, "Mozilla Firefox");
+        assert_eq!(wins[0].app, "firefox");
+        assert_eq!(wins[1].id, "0x3800007");
+        assert_eq!(wins[1].title, "Terminal - bash");
+    }
 }

@@ -533,3 +533,82 @@ pub fn register_pause_hotkey(on_press: impl Fn() + Send + 'static) -> Option<Glo
         }
     }
 }
+
+/// Visible top-level windows on Windows: `(hwnd=0x..., title, exe_name)`.
+pub fn windows() -> Vec<(String, String, String)> {
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, GW_OWNER,
+    };
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return true.into();
+            }
+            if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
+                return true.into();
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return true.into();
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err()
+                || rect.right - rect.left <= 0
+                || rect.bottom - rect.top <= 0
+            {
+                return true.into();
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n <= 0 {
+                return true.into();
+            }
+            let title = String::from_utf16_lossy(&buf[..n as usize]);
+            if title == "Program Manager" || title == "Windows Input Experience" {
+                return true.into();
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let exe = if pid != 0 {
+                if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let mut pbuf = vec![0u16; 260];
+                    let mut plen = pbuf.len() as u32;
+                    let name = if QueryFullProcessImageNameW(
+                        proc,
+                        PROCESS_NAME_FORMAT(0),
+                        windows::core::PWSTR(pbuf.as_mut_ptr()),
+                        &mut plen,
+                    )
+                    .is_ok()
+                    {
+                        let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                        full.rsplit('\\').next().unwrap_or("").to_string()
+                    } else {
+                        String::new()
+                    };
+                    let _ = CloseHandle(proc);
+                    name
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let list = &mut *(lparam.0 as *mut Vec<(String, String, String)>);
+            list.push((format!("hwnd=0x{:x}", hwnd.0 as usize), title, exe));
+            true.into()
+        }
+    }
+
+    let mut list: Vec<(String, String, String)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut list as *mut _ as isize));
+    }
+    list
+}

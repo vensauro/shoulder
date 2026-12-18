@@ -62,6 +62,9 @@ pub struct HostArgs {
     /// X11 display to capture (Linux). Default: $DISPLAY
     #[arg(long)]
     pub display: Option<String>,
+    /// Capture a specific window instead of the whole screen (title, app name, or id)
+    #[arg(long)]
+    pub window: Option<String>,
     /// Don't send the computer's sound
     #[arg(long)]
     pub no_audio: bool,
@@ -337,15 +340,23 @@ async fn session(
     astream.write_all(&[KIND_AUDIO]).await?;
     let _ = astream.set_priority(10);
 
+    let window = match &a.window {
+        Some(q) => Some(capture::resolve_window(q)?),
+        None => None,
+    };
     let mut opts = Opts {
         fps: a.fps,
         bitrate,
         height: a.height,
         monitor: a.monitor,
+        window: window.as_ref().map(|w| w.id.clone()),
         display: a.display.clone(),
         raw_input: None,
     };
-    let (mut child, detail, _portal) = start_capture(encoder, &mut opts, &a.capture).await?;
+    let (mut child, mut detail, _portal) = start_capture(encoder, &mut opts, &a.capture).await?;
+    if detail.is_none() {
+        detail = window.map(|w| format!("window: {}", w.title));
+    }
     // The Wayland portal stream can't simply be reopened; a direct capture can.
     let can_restart = detail.is_none();
     let stdout = child.stdout.take().context("ffmpeg stdout")?;

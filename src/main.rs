@@ -129,6 +129,17 @@ fn main() -> Result<()> {
             for a in apps {
                 println!("  {}{}", a.exe, if a.active { "   (playing)" } else { "" });
             }
+            let wins = capture::windows();
+            if !wins.is_empty() {
+                println!("\nwindows:");
+                for w in wins {
+                    if w.app.is_empty() {
+                        println!("  {}  {}", w.id, w.title);
+                    } else {
+                        println!("  {}  [{}] {}", w.id, w.app, w.title);
+                    }
+                }
+            }
             Ok(())
         }
         #[cfg(feature = "client")]
