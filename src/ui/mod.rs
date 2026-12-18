@@ -175,6 +175,7 @@ struct Shell {
     tab: Tab,
     // Watch tab
     nick: Entity<TextInput>,
+    v_nick: Entity<TextInput>,
     password: Entity<TextInput>,
     error: Option<SharedString>,
     watching: Option<Watching>,
@@ -224,6 +225,12 @@ impl Shell {
         let server = launch.watch.as_ref().map(|w| w.server.display()).unwrap_or(saved_server.clone());
         let nick = cfg.last_watched.clone().unwrap_or_default();
         let h_nick = cfg.host_nick.clone().or_else(crate::host::default_nick).unwrap_or_default();
+        let v_nick = cfg
+            .viewer_nick
+            .clone()
+            .or_else(|| cfg.host_nick.clone())
+            .or_else(crate::host::default_nick)
+            .unwrap_or_default();
         let h_password = cfg.host_password.clone().unwrap_or_default();
         let server_password = cfg.server_passwords.get(&server).cloned().unwrap_or_default();
         let start_fullscreen = launch.fullscreen;
@@ -240,6 +247,7 @@ impl Shell {
             focus: cx.focus_handle(),
             tab: Tab::Watch,
             nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens", &nick, false)),
+            v_nick: cx.new(|cx| TextInput::new(cx, "shown to host", &v_nick, false)),
             password: cx.new(|cx| TextInput::new(cx, "only if the host set one", "", true)),
             server: cx.new(|cx| TextInput::new(cx, "e.g. play.example.com:4433", &server, false)),
             error: None,
@@ -288,7 +296,7 @@ impl Shell {
 
     fn fields(&self) -> Vec<&Entity<TextInput>> {
         match self.tab {
-            Tab::Watch => vec![&self.nick, &self.password],
+            Tab::Watch => vec![&self.nick, &self.v_nick, &self.password],
             Tab::Host => vec![&self.h_nick, &self.h_password],
             Tab::Settings => vec![&self.server, &self.server_password],
         }
@@ -394,8 +402,11 @@ impl Shell {
             }
         };
         let n = nick.clone();
-        let _ = Config::update(|c| c.last_watched = Some(n));
-        let my_nick = normalize_nick(&self.h_nick.read(cx).text());
+        let my_nick = normalize_nick(&self.v_nick.read(cx).text());
+        let _ = Config::update(|c| {
+            c.last_watched = Some(n);
+            c.viewer_nick = (!my_nick.is_empty()).then_some(my_nick.clone());
+        });
         let p = WatchParams {
             server,
             nick,
@@ -873,37 +884,46 @@ impl Shell {
             ),
         };
         div()
+            .id("home-scroll")
             .key_context("Home")
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::focus_next))
             .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
+            .overflow_y_scroll()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .child(
                 div()
-                    .w(px(if self.tab == Tab::Host { 560. } else { 460. }))
+                    .w_full()
+                    .min_h_full()
+                    .py(px(32.))
+                    .px(px(24.))
                     .flex()
-                    .flex_col()
-                    .gap(px(18.))
+                    .items_center()
+                    .justify_center()
                     .child(
                         div()
+                            .w(px(if self.tab == Tab::Host { 560. } else { 460. }))
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .gap(px(18.))
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child("shoulder"))
-                                    .child(tabs),
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child("shoulder"))
+                                            .child(tabs),
+                                    )
+                                    .child(div().text_size(px(15.)).text_color(rgb(MUTED)).child(subtitle)),
                             )
-                            .child(div().text_size(px(15.)).text_color(rgb(MUTED)).child(subtitle)),
-                    )
-                    .child(body),
+                            .child(body),
+                    ),
             )
     }
 
@@ -912,7 +932,13 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(field("Host's nick", &self.nick))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(14.))
+                    .child(field("Host's nick", &self.nick).flex_1())
+                    .child(field("Your nick", &self.v_nick).flex_1()),
+            )
             .child(field("Password", &self.password))
             .child(self.server_line(cx))
             .children(self.error.clone().map(error_line))
