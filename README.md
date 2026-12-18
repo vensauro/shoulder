@@ -69,7 +69,8 @@ Run `shoulder` (double-click it on Windows). It has three tabs:
   (pick Discord so friends don't hear themselves), **Only…** the apps you pick (your game), or **Off**
   (picking apps needs Windows 10 2004 or later, or Linux with PipeWire; apps that start after you go
   live are picked up too). Press **Go live**. The live screen shows what friends type,
-  how many are watching, the fps and Mbps being sent, and warns if your upload can't keep up.
+  how many are watching, the fps and Mbps being sent, and says when the bitrate was lowered
+  because a friend's connection (or your upload) can't keep up.
   **Show preview** watches your own stream back through the server, so you see what friends see
   (with the real delay); it counts as one more viewer for the server. **Pause** (**P**, or optional
   **Ctrl+Shift+P** global shortcut on Windows) freezes the picture and mutes sound; **Stop** ends the stream.
@@ -106,7 +107,7 @@ The server and nick are remembered, so next time `shoulder host` is enough. Opti
 | `--password` | none | Stream password. Makes the video end-to-end encrypted. |
 | `--server` | saved | Server address. `--local` makes this PC the server instead. |
 | `--server-password` | | Needed if the server's owner set one. |
-| `--bitrate` | `10M` | `6M`, `15M`, `8000k`… Each friend downloads this much. |
+| `--bitrate` | `10M` | `6M`, `15M`, `8000k`… Each friend downloads this much. Lowered by itself while someone's connection can't carry it. |
 | `--fps` | `60` | |
 | `--height` | native | Downscale, e.g. `720` or `1080` (on the GPU on Windows). |
 | `--encoder` | `auto` | `nvenc`, `amf`, `qsv`, `vaapi`, `x264`. `shoulder encoders` lists what works, and with which codecs. |
@@ -237,7 +238,10 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
   moderation, recording. Use Discord or similar for voice alongside it.
 - The video still passes through the CPU once on its way to the window (GPUI can't show a GPU
   texture directly on Windows and Linux); it is shrunk to the window's size first.
-- If a friend's connection is slower than the bitrate, their video skips every few seconds: lower the bitrate for now (it doesn't adapt by itself yet).
+- If a friend's connection (or your upload) is slower than the bitrate, the server tells the host,
+  which lowers the bitrate by itself (down to a quarter of the chosen one) and raises it again
+  after a while without trouble. Each change restarts the encoder: friends see a short hiccup.
+  Everyone gets the lower bitrate while one friend needs it. Needs the server to run this version.
 - Codec choice and lag recovery need the server to run this version; with an older server
   everything still works, in H.264.
 - If the picture stutters, look at the diagnostic log (**Settings → Open logs folder**; the files are

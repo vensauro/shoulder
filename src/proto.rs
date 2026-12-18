@@ -52,6 +52,10 @@ pub enum ClientMsg {
         /// leave it out; they only know H.264.
         #[serde(default)]
         codecs: Option<Vec<String>>,
+        /// Host only: it understands [`ServerMsg::Struggling`] and lowers its
+        /// bitrate. Older hosts leave it out, and are never sent one.
+        #[serde(default)]
+        adapts: bool,
     },
     /// Viewer: the video arrives late because data is piling up on the way.
     /// The relay throws away what it has queued for this viewer and starts
@@ -76,6 +80,16 @@ pub enum ServerMsg {
         /// out, and then only H.264 is safe.
         #[serde(default)]
         codecs: Option<Vec<String>>,
+    },
+    /// To a host that said it `adapts`: the relay had to skip video for a
+    /// viewer whose connection can't carry the bitrate. At most every few
+    /// seconds per viewer.
+    Struggling {
+        nick: String,
+        /// About what got through to them lately, in kbit/s (video, sound and
+        /// overhead together), when the relay knows.
+        #[serde(default)]
+        kbps: Option<u32>,
     },
 }
 

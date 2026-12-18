@@ -425,6 +425,7 @@ async fn session(
         protected: false,
         viewer_nick: p.viewer_nick.clone(),
         codecs: Some(Codec::names(&codecs)),
+        adapts: false,
     })
     .await?;
     match read_msg::<ServerMsg>(&mut r).await? {
