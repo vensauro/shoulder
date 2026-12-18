@@ -229,6 +229,7 @@ fn watch(a: WatchArgs) -> Result<()> {
     let p = viewer::WatchParams {
         server,
         nick,
+        viewer_nick: cfg.host_nick.clone().or_else(host::default_nick),
         password: a.password.clone(),
         hwdec: a.hwdec,
         audio: !a.no_audio,

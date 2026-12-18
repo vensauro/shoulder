@@ -105,6 +105,8 @@ pub enum HostEvent {
     Capture { encoder: &'static str, fps: u32, mbps: f64, detail: Option<String> },
     Audio(std::result::Result<String, String>),
     Viewers(usize),
+    ViewerJoined(String),
+    ViewerLeft(String),
     Sending { fps: f64, mbps: f64, skipped: u32 },
     /// The upload can't keep up with the bitrate.
     Slow,
@@ -150,6 +152,8 @@ fn print_event(e: HostEvent) {
         HostEvent::Audio(Ok(name)) => println!("  audio: {name}"),
         HostEvent::Audio(Err(e)) => eprintln!("  audio disabled: {e}"),
         HostEvent::Viewers(n) => println!("  {n} watching"),
+        HostEvent::ViewerJoined(nick) => println!("  + {nick} joined"),
+        HostEvent::ViewerLeft(nick) => println!("  - {nick} left"),
         HostEvent::Sending { fps, mbps, skipped } => println!(
             "  sending {fps:.0} fps, {mbps:.1} Mbps{}",
             if skipped > 0 { format!(", {skipped} frames skipped") } else { String::new() }
@@ -319,6 +323,7 @@ async fn session(
         host_token: Some(token),
         password: a.server_password.clone().filter(|p| !p.is_empty()),
         protected: password.is_some(),
+        viewer_nick: None,
     })
     .await?;
     match read_msg::<ServerMsg>(&mut crecv).await? {
@@ -462,8 +467,14 @@ async fn session(
         let report = report.clone();
         async move {
             while let Some(m) = read_msg::<ServerMsg>(&mut crecv).await? {
-                if let ServerMsg::Viewers { n } = m {
+                if let ServerMsg::Viewers { n, joined, left } = m {
                     report(HostEvent::Viewers(n));
+                    if let Some(nick) = joined {
+                        report(HostEvent::ViewerJoined(nick));
+                    }
+                    if let Some(nick) = left {
+                        report(HostEvent::ViewerLeft(nick));
+                    }
                 }
             }
             anyhow::Ok(())

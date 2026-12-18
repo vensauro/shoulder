@@ -25,6 +25,7 @@ use tokio::sync::watch;
 pub struct WatchParams {
     pub server: Server,
     pub nick: String,
+    pub viewer_nick: Option<String>,
     pub password: Option<String>,
     pub hwdec: bool,
     pub audio: bool,
@@ -196,6 +197,7 @@ async fn session(
         host_token: None,
         password: None,
         protected: false,
+        viewer_nick: p.viewer_nick.clone(),
     })
     .await?;
     match read_msg::<ServerMsg>(&mut r).await? {
