@@ -24,8 +24,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
-/// Encoded frames waiting for the decoder; more means it can't keep up.
-const DECODE_QUEUE: usize = 8;
+/// Encoded frames waiting for the decoder, at most (1.5 s at 60 fps). Before
+/// its first frame it may take ~0.7 s to start, and this holds that.
+const DECODE_QUEUE: usize = 90;
+/// Once running, a decoder this far behind is skipped ahead to the next
+/// keyframe. Less than that, as when a game hogs the GPU for a moment, it
+/// catches up by itself in a few frames: a short hitch instead of up to a
+/// keyframe interval of lost video.
+const DECODER_BEHIND: Duration = Duration::from_millis(500);
+/// Still "behind" after this long without being fed: the frames it seems to
+/// hold were dropped inside it, so stop waiting for them.
+const STALE_IN_FLIGHT: Duration = Duration::from_secs(2);
 /// Video arriving this much later than it should (beyond the usual jitter)…
 const LATE_MS: u64 = 400;
 /// …for this long means data is piling up on the way.
@@ -187,7 +196,7 @@ impl ViewDiag {
             self.tag(),
             "recv {recv} fr {:.1} Mbps, every {} ms (sent ≤{} ms apart), late {} ms (max {}), rtt {} ms \
              | {}: fed {} (write {} ms), out {}, arrival→decoded {} ms, to BGRA {} ms \
-             | window took {} (every {} ms), {} replaced unseen | lost: {} decoder full, {} waiting keyframe",
+             | window took {} (every {} ms), {} replaced unseen | lost: {} decoder behind, {} waiting keyframe",
             bytes as f64 * 8.0 / 1e6,
             self.arrival.take(),
             self.sent_gap_ms.swap(0, Relaxed),
@@ -569,6 +578,16 @@ fn arrived(shared: &Shared, ts: u32, now: Instant) -> bool {
     false
 }
 
+/// How far behind a running decoder is, when that's more than `DECODER_BEHIND`:
+/// the age of the oldest frame it was given and hasn't returned.
+fn decoder_behind(shared: &Shared, now: Instant) -> Option<Duration> {
+    if shared.from_decoder.load(Relaxed) == 0 {
+        return None; // starting: only the queue's size limits it
+    }
+    let oldest = *shared.in_flight.lock().unwrap().front()?;
+    Some(now.duration_since(oldest)).filter(|d| *d > DECODER_BEHIND)
+}
+
 async fn video_reader(
     mut u: quinn::RecvStream,
     mut keys: watch::Receiver<Option<Arc<Sealer>>>,
@@ -577,6 +596,8 @@ async fn video_reader(
     shared: &Shared,
 ) -> Result<()> {
     let mut need_key = false;
+    // Since when the decoder has been too far behind to give it more.
+    let mut behind_since: Option<Instant> = None;
     while let Some(rec) = read_record(&mut u).await? {
         let now = Instant::now();
         shared.bytes.fetch_add(rec.len() as u64, Relaxed);
@@ -607,6 +628,24 @@ async fn video_reader(
             shared.diag.lost("", false);
             continue;
         }
+        if let Some(behind) = decoder_behind(shared, now) {
+            let since = *behind_since.get_or_insert(now);
+            if now.duration_since(since) < STALE_IN_FLIGHT {
+                shared.diag.lost(&format!("the decoder is {} ms behind", behind.as_millis()), true);
+                need_key = true;
+                shared.skipped.fetch_add(1, Relaxed);
+                continue;
+            }
+            // Behind for this long with nothing new given to it: what we think
+            // it holds are frames it threw away (bad data), not real work.
+            crate::diag!(shared.diag.tag(), "forgetting frames the decoder never returned");
+            shared.in_flight.lock().unwrap().clear();
+            if !key {
+                need_key = true;
+                continue;
+            }
+        }
+        behind_since = None;
         match dtx.try_send(DecMsg::Frame { key, ts, body, received_at: now }) {
             Ok(()) => {
                 if need_key {
@@ -753,7 +792,7 @@ fn decode_loop(
                 waiting_key = false;
                 {
                     let mut q = shared.in_flight.lock().unwrap();
-                    if q.len() >= 32 {
+                    if q.len() >= DECODE_QUEUE + 8 {
                         q.pop_front();
                     }
                     q.push_back(received_at);

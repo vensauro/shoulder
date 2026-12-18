@@ -18,7 +18,7 @@ game audio (WASAPI loopback / PipeWire monitor) ──────────�
 | Part | Technology |
 |---|---|
 | Capture | Windows: Desktop Duplication (`ddagrab`), frames stay on the GPU. Linux X11: `x11grab`. Linux Wayland: the xdg-desktop-portal ScreenCast dialog + PipeWire (via GStreamer `pipewiresrc`). |
-| Encoding | ffmpeg with the GPU encoder: NVENC (NVIDIA), AMF (AMD), Quick Sync (Intel), VAAPI (Linux); x264 as fallback. **AV1**, else **HEVC**, else **H.264**: the best one the host's GPU encodes *and* everyone watching can play on their GPU (see [Codecs](#codecs)). Ultra-low-latency settings, no B-frames, keyframe every 2 s. |
+| Encoding | ffmpeg with the GPU encoder: NVENC (NVIDIA), AMF (AMD), Quick Sync (Intel), VAAPI (Linux); x264 as fallback. **AV1**, else **HEVC**, else **H.264**: the best one the host's GPU encodes *and* everyone watching can play on their GPU (see [Codecs](#codecs)). Ultra-low-latency settings, no B-frames, keyframe every second. |
 | Transport | QUIC (the `quinn` crate) over UDP: video and audio on separate streams so neither blocks the other; TLS 1.3. BBR congestion control: home links lose the odd packet, and QUIC's usual Cubic takes each loss for a full link (at 50 ms and 1% loss it carried only ~3 Mbps, so video stalled every few seconds). |
 | Server | A small relay in the same program (`shoulder serve`): the host uploads once, it copies to every viewer. A viewer on a slow link, or whose PC stalls, skips to the next keyframe instead of falling behind, without slowing anyone else. |
 | Encryption | TLS on every hop. With a stream password, also end-to-end: XChaCha20-Poly1305 with a key stretched from the password by Argon2id; the server can't watch. |
