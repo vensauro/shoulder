@@ -2294,7 +2294,11 @@ fn titlebar(chrome: Chrome, window: &Window) -> Stateful<Div> {
             .items_center()
             .justify_center()
             .text_color(rgb(MUTED))
-            .hover(|s| s.bg(rgb(PANEL)).text_color(rgb(TEXT)))
+            // Close turns red; the others light up.
+            .hover(move |s| {
+                let bg = if area == WindowControlArea::Close { LIVE } else { PANEL };
+                s.bg(rgb(bg)).text_color(rgb(TEXT))
+            })
             .child(icon);
         if windows {
             // Windows works these itself, so they get its snap layouts
@@ -2375,8 +2379,7 @@ fn titlebar(chrome: Chrome, window: &Window) -> Stateful<Div> {
                     ))
                     .child(button("win-max", WindowControlArea::Max, max_icon))
                     .child(
-                        button("win-close", WindowControlArea::Close, div().text_size(px(14.)).child("✕"))
-                            .hover(|s| s.bg(rgb(LIVE)).text_color(rgb(TEXT))),
+                        button("win-close", WindowControlArea::Close, div().text_size(px(14.)).child("✕")),
                     ),
             )
         })
