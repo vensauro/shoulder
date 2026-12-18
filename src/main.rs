@@ -95,12 +95,32 @@ fn main() -> Result<()> {
         #[cfg(feature = "client")]
         Some(Cmd::Watch(a)) => watch(a),
         #[cfg(feature = "client")]
-        None => ui::run(ui::Launch { watch: None, fullscreen: false, hwdec: false, audio: true, bt601: false }),
+        None => {
+            hide_own_console();
+            ui::run(ui::Launch { watch: None, fullscreen: false, hwdec: false, audio: true, bt601: false })
+        }
         #[cfg(not(feature = "client"))]
         None => {
             use clap::CommandFactory;
             Cli::command().print_help()?;
             Ok(())
+        }
+    }
+}
+
+/// Started by double-click, Windows gives the app a console window of its own: close it.
+/// Started from a terminal, the terminal stays.
+#[cfg(feature = "client")]
+fn hide_own_console() {
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "system" {
+            fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+            fn FreeConsole() -> i32;
+        }
+        let mut pids = [0u32; 4];
+        if GetConsoleProcessList(pids.as_mut_ptr(), 4) == 1 {
+            FreeConsole();
         }
     }
 }

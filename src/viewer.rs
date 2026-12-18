@@ -227,6 +227,12 @@ async fn session(
                 KIND_AUDIO => {
                     if let Some(pl) = player.clone() {
                         tokio::spawn(audio_reader(u, keys, pl, shared));
+                    } else {
+                        // Sound off: still drain the stream, or the server sees it refused.
+                        tokio::spawn(async move {
+                            let mut u = u;
+                            while let Ok(Some(_)) = read_record(&mut u).await {}
+                        });
                     }
                 }
                 _ => {}

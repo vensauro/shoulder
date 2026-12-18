@@ -51,15 +51,16 @@ fn linux_parec(source: Option<String>, tx: mpsc::Sender<Chunk>) -> Result<String
         .context("could not run parec (install pulseaudio-utils)")?;
     let mut out = child.stdout.take().unwrap();
     std::thread::spawn(move || {
-        let _child = child;
         let mut buf = [0u8; 48000 / 100 * 4];
-        while out.read_exact(&mut buf).is_ok() {
+        while !tx.is_closed() && out.read_exact(&mut buf).is_ok() {
             let pcm = buf
                 .chunks_exact(2)
                 .map(|b| i16::from_le_bytes([b[0], b[1]]))
                 .collect();
             let _ = tx.try_send(Chunk { rate: 48000, pcm });
         }
+        let _ = child.kill();
+        let _ = child.wait();
     });
     Ok(format!("pulse/pipewire source {dev}"))
 }
@@ -67,6 +68,7 @@ fn linux_parec(source: Option<String>, tx: mpsc::Sender<Chunk>) -> Result<String
 #[cfg(not(target_os = "linux"))]
 fn cpal_capture(tx: mpsc::Sender<Chunk>) -> Result<String> {
     let (rtx, rrx) = std::sync::mpsc::channel::<Result<String>>();
+    let watch = tx.clone();
     std::thread::spawn(move || {
         let setup = || -> Result<(cpal::Stream, String)> {
             let host = cpal::default_host();
@@ -100,10 +102,11 @@ fn cpal_capture(tx: mpsc::Sender<Chunk>) -> Result<String> {
         match setup() {
             Ok((stream, name)) => {
                 let _ = rtx.send(Ok(name));
-                let _keep = stream;
-                loop {
-                    std::thread::park();
+                // Runs until the session that reads the audio ends.
+                while !watch.is_closed() {
+                    std::thread::park_timeout(std::time::Duration::from_millis(250));
                 }
+                drop(stream);
             }
             Err(e) => {
                 let _ = rtx.send(Err(e));

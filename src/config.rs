@@ -30,6 +30,28 @@ pub struct Config {
     /// Lets the Wayland portal skip its dialog next time.
     #[serde(default)]
     pub portal_restore_token: Option<String>,
+    /// The app's Host screen: stream password, server passwords (server -> password)
+    /// and the quality picked last time.
+    #[serde(default)]
+    pub host_password: Option<String>,
+    #[serde(default)]
+    pub server_passwords: BTreeMap<String, String>,
+    #[serde(default)]
+    pub host_quality: Option<Quality>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Quality {
+    /// None: the screen's own resolution.
+    pub height: Option<u32>,
+    pub fps: u32,
+    pub mbps: u32,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Quality { height: Some(1080), fps: 60, mbps: 10 }
+    }
 }
 
 fn path() -> PathBuf {

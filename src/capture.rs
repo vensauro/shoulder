@@ -54,8 +54,23 @@ pub fn ffmpeg_bin() -> String {
     std::env::var("SHOULDER_FFMPEG").unwrap_or_else(|_| "ffmpeg".into())
 }
 
+/// An ffmpeg command that opens no console window (the app has none).
+pub fn ffmpeg() -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(ffmpeg_bin());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
+/// The last lines the capture ffmpeg printed, to explain why it stopped.
+pub static LAST_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 pub fn check_ffmpeg() -> Result<()> {
-    let ok = Command::new(ffmpeg_bin())
+    let ok = ffmpeg()
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -84,7 +99,7 @@ fn works(e: Encoder) -> bool {
         a.extend(["-vf", "format=nv12,hwupload"]);
     }
     a.extend(["-c:v", e.codec(), "-f", "null", "-"]);
-    Command::new(ffmpeg_bin())
+    ffmpeg()
         .args(&a)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -135,7 +150,7 @@ pub struct Opts {
 
 #[cfg(windows)]
 fn has_filter(name: &str) -> bool {
-    Command::new(ffmpeg_bin())
+    ffmpeg()
         .args(["-hide_banner", "-h", &format!("filter={name}")])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -252,11 +267,23 @@ pub fn spawn(e: Encoder, o: &Opts, stdin: Stdio) -> Result<Child> {
     if std::env::var_os("SHOULDER_DEBUG").is_some() {
         eprintln!("ffmpeg {}", args.join(" "));
     }
-    Command::new(ffmpeg_bin())
+    LAST_ERROR.lock().unwrap().clear();
+    let mut child = ffmpeg()
         .args(&args)
         .stdin(stdin)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
-        .context("starting ffmpeg")
+        .context("starting ffmpeg")?;
+    let err = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+            eprintln!("{line}");
+            if !line.trim().is_empty() {
+                *LAST_ERROR.lock().unwrap() = line;
+            }
+        }
+    });
+    Ok(child)
 }

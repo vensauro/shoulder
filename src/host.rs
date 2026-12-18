@@ -70,7 +70,159 @@ pub struct HostArgs {
     pub audio_source: Option<String>,
 }
 
+/// What a host session reports as it goes: printed by the CLI, shown by the app.
+#[derive(Debug, Clone)]
+pub enum HostEvent {
+    /// Connected and accepted by the server.
+    Live {
+        nick: String,
+        /// Address friends type.
+        server: String,
+        protected: bool,
+        /// With --local and no --public: the port to forward for friends elsewhere.
+        lan_only_port: Option<u16>,
+    },
+    /// Capture started.
+    Capture { encoder: &'static str, fps: u32, mbps: f64, detail: Option<String> },
+    Audio(std::result::Result<String, String>),
+    Viewers(usize),
+    Sending { fps: f64, mbps: f64, skipped: u32 },
+    /// The upload can't keep up with the bitrate.
+    Slow,
+    /// The screen capture stopped (why) and was started again.
+    Restarted(String),
+}
+
+pub type Report = Arc<dyn Fn(HostEvent) + Send + Sync>;
+
+/// `shoulder host` from the command line.
 pub async fn run(a: HostArgs) -> Result<()> {
+    let report: Report = Arc::new(print_event);
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    session(a, report, stop, Duration::from_secs(10)).await
+}
+
+fn print_event(e: HostEvent) {
+    match e {
+        HostEvent::Live { nick, server, protected, lan_only_port } => {
+            println!("\n  You're live as \"{nick}\".\n");
+            println!("  Friends open shoulder and type:  {nick}");
+            println!("  Server (first time only):        {server}");
+            if protected {
+                println!("  Password:                        the one you chose (video is end-to-end encrypted)");
+            }
+            println!("\n  Or from a terminal:  shoulder watch {nick} --server {server}\n");
+            if let Some(port) = lan_only_port {
+                println!(
+                    "  {server} only works on your local network. For friends elsewhere, forward UDP\n  \
+                     port {port} to this PC and use --public <your public IP>, use Tailscale/ZeroTier and\n  \
+                     --public <that IP>, or run `shoulder serve` on a VPS.\n"
+                );
+            }
+        }
+        HostEvent::Capture { encoder, fps, mbps, detail } => {
+            if let Some(d) = detail {
+                println!("  capture: {d}");
+            }
+            println!("  encoder: {encoder}  ·  {fps} fps  ·  {mbps:.1} Mbps  ·  Ctrl+C to stop\n");
+        }
+        HostEvent::Audio(Ok(name)) => println!("  audio: {name}"),
+        HostEvent::Audio(Err(e)) => eprintln!("  audio disabled: {e}"),
+        HostEvent::Viewers(n) => println!("  {n} watching"),
+        HostEvent::Sending { fps, mbps, skipped } => println!(
+            "  sending {fps:.0} fps, {mbps:.1} Mbps{}",
+            if skipped > 0 { format!(", {skipped} frames skipped") } else { String::new() }
+        ),
+        HostEvent::Slow => eprintln!("  upload can't keep up: skipping to the next keyframe (try a lower --bitrate)"),
+        HostEvent::Restarted(why) => eprintln!("  screen capture restarted ({why})"),
+    }
+}
+
+/// A host session running in the background, for the app. Dropping it stops
+/// the capture and leaves the server.
+pub struct Hosting {
+    rt: Option<tokio::runtime::Runtime>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Hosting {
+    /// `ended` runs once the session is over: `None` when stopped, else why it failed.
+    pub fn start(
+        a: HostArgs,
+        report: Report,
+        ended: impl FnOnce(Option<String>) + Send + 'static,
+    ) -> Result<Self> {
+        let rt = crate::runtime()?;
+        let (stx, srx) = tokio::sync::oneshot::channel::<()>();
+        let task = rt.spawn(async move {
+            let stop = async {
+                let _ = srx.await;
+            };
+            let r = session(a, report, stop, Duration::from_secs(1)).await;
+            ended(r.err().map(|e| format!("{e:#}")));
+        });
+        Ok(Hosting { rt: Some(rt), stop: Some(stx), task: Some(task) })
+    }
+}
+
+impl Drop for Hosting {
+    fn drop(&mut self) {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        if let (Some(rt), Some(task)) = (self.rt.take(), self.task.take()) {
+            // Let it kill ffmpeg and say goodbye to the server.
+            let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), task).await });
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// The capture ffmpeg, which may be restarted; killed for good however the session ends.
+#[derive(Clone, Default)]
+struct CaptureProc(Arc<(std::sync::Mutex<Option<std::process::Child>>, std::sync::atomic::AtomicBool)>);
+
+impl CaptureProc {
+    fn set(&self, c: std::process::Child) {
+        let old = self.0.0.lock().unwrap().replace(c);
+        if let Some(mut old) = old {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        if self.stopped() {
+            self.stop();
+        }
+    }
+    fn stopped(&self) -> bool {
+        self.0.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn stop(&self) {
+        self.0.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(mut c) = self.0.0.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Stops the capture when the session ends.
+struct Reap(CaptureProc);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+async fn session(
+    a: HostArgs,
+    report: Report,
+    stop: impl std::future::Future<Output = ()>,
+    stats_every: Duration,
+) -> Result<()> {
     let bitrate = parse_bitrate(&a.bitrate)?;
     let cfg = Config::load();
     let nick = a
@@ -138,7 +290,7 @@ pub async fn run(a: HostArgs) -> Result<()> {
         room: nick.clone(),
         role: Role::Host,
         host_token: Some(token),
-        password: a.server_password.clone(),
+        password: a.server_password.clone().filter(|p| !p.is_empty()),
         protected: password.is_some(),
     })
     .await?;
@@ -147,22 +299,12 @@ pub async fn run(a: HostArgs) -> Result<()> {
         Some(ServerMsg::Error { msg }) => bail!("the server refused: {msg}"),
         other => bail!("unexpected answer from the server: {other:?}"),
     }
-
-    println!("\n  You're live as \"{nick}\".\n");
-    println!("  Friends open shoulder and type:  {nick}");
-    println!("  Server (first time only):        {friends_server}");
-    if password.is_some() {
-        println!("  Password:                        the one you chose (video is end-to-end encrypted)");
-    }
-    println!("\n  Or from a terminal:  shoulder watch {nick} --server {friends_server}\n");
-    if a.local && a.public.is_none() {
-        println!(
-            "  {friends_server} only works on your local network. For friends elsewhere, forward UDP\n  \
-             port {} to this PC and use --public <your public IP>, use Tailscale/ZeroTier and\n  \
-             --public <that IP>, or run `shoulder serve` on a VPS.\n",
-            a.listen.port()
-        );
-    }
+    report(HostEvent::Live {
+        nick: nick.clone(),
+        server: friends_server,
+        protected: password.is_some(),
+        lan_only_port: (a.local && a.public.is_none()).then_some(a.listen.port()),
+    });
 
     let sealer = Arc::new(Sealer::new(&key, &nick));
     let mut vstream = conn.open_uni().await?;
@@ -179,22 +321,60 @@ pub async fn run(a: HostArgs) -> Result<()> {
         display: a.display.clone(),
         raw_input: None,
     };
-    let (mut child, _portal) = start_capture(encoder, &mut opts, &a.capture).await?;
-    println!(
-        "  encoder: {}  ·  {} fps  ·  {:.1} Mbps  ·  Ctrl+C to stop\n",
-        encoder.name(),
-        a.fps,
-        bitrate as f64 / 1e6
-    );
+    let (mut child, detail, _portal) = start_capture(encoder, &mut opts, &a.capture).await?;
+    // The Wayland portal stream can't simply be reopened; a direct capture can.
+    let can_restart = detail.is_none();
     let stdout = child.stdout.take().context("ffmpeg stdout")?;
+    let proc = CaptureProc::default();
+    proc.set(child);
+    let _reap = Reap(proc.clone());
+    report(HostEvent::Capture {
+        encoder: encoder.name(),
+        fps: a.fps,
+        mbps: bitrate as f64 / 1e6,
+        detail,
+    });
     let (vtx, mut vrx) = mpsc::channel::<Vec<u8>>(16);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<String>();
     {
-        let sealer = sealer.clone();
+        let (sealer, report) = (sealer.clone(), report.clone());
         std::thread::spawn(move || {
-            let msg = match video_pump(stdout, &sealer, vtx) {
-                Ok(()) => "the screen capture (ffmpeg) stopped".to_string(),
-                Err(e) => format!("screen capture failed: {e:#}"),
+            let mut stdout = stdout;
+            // (offset for this capture, last timestamp sent)
+            let mut clock = (0u32, 0u32);
+            let mut recent: Vec<Instant> = Vec::new();
+            let msg = loop {
+                let r = video_pump(stdout, &sealer, &vtx, &report, stats_every, &mut clock);
+                clock.0 = clock.1.wrapping_add(1000 / opts.fps.max(1));
+                if proc.stopped() || vtx.is_closed() {
+                    break String::new();
+                }
+                let why = match r {
+                    Ok(()) => {
+                        std::thread::sleep(Duration::from_millis(200)); // let its last words arrive
+                        match capture::LAST_ERROR.lock().unwrap().clone() {
+                            e if e.is_empty() => "ffmpeg stopped".to_string(),
+                            e => e,
+                        }
+                    }
+                    Err(e) => format!("{e:#}"),
+                };
+                // Windows drops a desktop capture when the screen changes under it:
+                // a game going fullscreen, a resolution change, a UAC prompt. Start again.
+                recent.retain(|t| t.elapsed() < Duration::from_secs(60));
+                if !can_restart || recent.len() >= 5 {
+                    break format!("the screen capture stopped: {why}");
+                }
+                recent.push(Instant::now());
+                report(HostEvent::Restarted(why));
+                std::thread::sleep(Duration::from_millis(500));
+                match capture::spawn(encoder, &opts, Stdio::null()) {
+                    Ok(mut c) => {
+                        stdout = c.stdout.take().expect("piped");
+                        proc.set(c);
+                    }
+                    Err(e) => break format!("could not restart the screen capture: {e:#}"),
+                }
             };
             let _ = done_tx.send(msg);
         });
@@ -202,10 +382,9 @@ pub async fn run(a: HostArgs) -> Result<()> {
 
     let (atx, mut arx) = mpsc::channel::<audio::Chunk>(64);
     if !a.no_audio {
-        match audio::start_capture(a.audio_source.clone(), atx) {
-            Ok(name) => println!("  audio: {name}"),
-            Err(e) => eprintln!("  audio disabled: {e:#}"),
-        }
+        report(HostEvent::Audio(
+            audio::start_capture(a.audio_source.clone(), atx).map_err(|e| format!("{e:#}")),
+        ));
     } else {
         drop(atx);
     }
@@ -234,13 +413,16 @@ pub async fn run(a: HostArgs) -> Result<()> {
             anyhow::Ok(())
         }
     };
-    let control = async move {
-        while let Some(m) = read_msg::<ServerMsg>(&mut crecv).await? {
-            if let ServerMsg::Viewers { n } = m {
-                println!("  {n} watching");
+    let control = {
+        let report = report.clone();
+        async move {
+            while let Some(m) = read_msg::<ServerMsg>(&mut crecv).await? {
+                if let ServerMsg::Viewers { n } = m {
+                    report(HostEvent::Viewers(n));
+                }
             }
+            anyhow::Ok(())
         }
-        anyhow::Ok(())
     };
 
     let result = tokio::select! {
@@ -249,22 +431,21 @@ pub async fn run(a: HostArgs) -> Result<()> {
         r = control => r.and(Err(anyhow!("the server closed the connection"))),
         m = done_rx => Err(anyhow!(m.unwrap_or_default())),
         _ = conn.closed() => Err(anyhow!("lost the connection to the server")),
-        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = stop => Ok(()),
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(_reap);
     conn.close(0u32.into(), b"host stopped");
     tokio::time::sleep(Duration::from_millis(100)).await;
     result
 }
 
 /// Starts ffmpeg; on a Linux Wayland session, behind the screen-cast portal.
-/// The second value keeps the portal capture alive.
+/// Returns a description of the capture, and a value that keeps the portal alive.
 async fn start_capture(
     encoder: capture::Encoder,
     opts: &mut Opts,
     mode: &str,
-) -> Result<(std::process::Child, Option<Box<dyn std::any::Any + Send>>)> {
+) -> Result<(std::process::Child, Option<String>, Option<Box<dyn std::any::Any + Send>>)> {
     #[cfg(target_os = "linux")]
     {
         let wayland = match mode {
@@ -278,18 +459,18 @@ async fn start_capture(
             opts.raw_input = Some((cap.width, cap.height));
             let frames = cap.gst.stdout.take().context("gst stdout")?;
             let child = capture::spawn(encoder, opts, Stdio::from(frames))?;
-            println!("  capture: Wayland portal, {}x{}", cap.width, cap.height);
-            return Ok((child, Some(Box::new(cap))));
+            let detail = format!("Wayland portal, {}x{}", cap.width, cap.height);
+            return Ok((child, Some(detail), Some(Box::new(cap))));
         }
     }
     #[cfg(not(target_os = "linux"))]
     if mode != "auto" {
         eprintln!("  (--capture only matters on Linux)");
     }
-    Ok((capture::spawn(encoder, opts, Stdio::null())?, None))
+    Ok((capture::spawn(encoder, opts, Stdio::null())?, None, None))
 }
 
-fn default_nick() -> Option<String> {
+pub fn default_nick() -> Option<String> {
     let u = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).ok()?;
     let n: String = normalize_nick(&u)
         .chars()
@@ -304,7 +485,10 @@ fn default_nick() -> Option<String> {
 fn video_pump(
     stdout: std::process::ChildStdout,
     sealer: &Sealer,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: &mpsc::Sender<Vec<u8>>,
+    report: &Report,
+    stats_every: Duration,
+    clock: &mut (u32, u32),
 ) -> Result<()> {
     let mut rd = flv::Reader::new(BufReader::with_capacity(1 << 20, stdout))?;
     let mut need_key = false;
@@ -325,7 +509,10 @@ fn video_pump(
             _ => continue,
         };
         let mut pt = Vec::with_capacity(4 + tag.body.len());
-        pt.extend_from_slice(&tag.ts.to_be_bytes());
+        // Continuous across capture restarts, which start again from 0.
+        let ts = clock.0.wrapping_add(tag.ts);
+        clock.1 = ts;
+        pt.extend_from_slice(&ts.to_be_bytes());
         pt.extend_from_slice(&tag.body);
         let rec = sealer.seal(flags, &pt);
         if flags & F_CONFIG != 0 {
@@ -348,20 +535,19 @@ fn video_pump(
                 drops += 1;
                 if last_warn.elapsed() > Duration::from_secs(5) {
                     last_warn = Instant::now();
-                    eprintln!("  upload can't keep up: skipping to the next keyframe (try a lower --bitrate)");
+                    report(HostEvent::Slow);
                 }
             }
             Err(TrySendError::Closed(_)) => bail!("network closed"),
         }
         let dt = t0.elapsed();
-        if dt >= Duration::from_secs(10) {
+        if dt >= stats_every {
             let s = dt.as_secs_f64();
-            println!(
-                "  sending {:.0} fps, {:.1} Mbps{}",
-                frames as f64 / s,
-                bytes as f64 * 8.0 / s / 1e6,
-                if drops > 0 { format!(", {drops} frames skipped") } else { String::new() }
-            );
+            report(HostEvent::Sending {
+                fps: frames as f64 / s,
+                mbps: bytes as f64 * 8.0 / s / 1e6,
+                skipped: drops,
+            });
             (t0, frames, bytes, drops) = (Instant::now(), 0, 0, 0);
         }
     }

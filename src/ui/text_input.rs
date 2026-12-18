@@ -153,8 +153,14 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.is_selecting = true;
         window.request_virtual_keyboard();
+        // Double or triple click: these fields are short, so take the whole text.
+        if event.click_count >= 2 {
+            self.is_selecting = false;
+            self.select_all(&SelectAll, window, cx);
+            return;
+        }
+        self.is_selecting = true;
 
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);

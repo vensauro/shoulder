@@ -331,7 +331,10 @@ impl Relay {
                     };
                     let audio = async {
                         while let Some(r) = arx.recv().await {
-                            write_record(&mut aus, &r).await?;
+                            // A viewer that refuses sound still gets the video.
+                            if write_record(&mut aus, &r).await.is_err() {
+                                break;
+                            }
                         }
                         anyhow::Ok(())
                     };

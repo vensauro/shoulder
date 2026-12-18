@@ -1,4 +1,4 @@
-//! The shoulder app (GPUI): type a nick, watch.
+//! The shoulder app (GPUI): watch a friend by typing their nick, or go live.
 
 /// The platform's main shortcut modifier.
 #[cfg(target_os = "macos")]
@@ -16,14 +16,15 @@ macro_rules! MOD {
 
 mod text_input;
 
-use crate::config::{Config, Server};
+use crate::config::{Config, Quality, Server};
+use crate::host::{HostArgs, HostEvent, Hosting};
 use crate::proto::{normalize_nick, valid_nick};
 use crate::viewer::{Event, State, Watch, WatchParams};
 use anyhow::Result;
 use gpui::{
-    actions, div, img, prelude::*, px, rgb, size, App, Bounds, Context, Entity, FocusHandle,
-    Focusable, KeyBinding, MouseButton, MouseDownEvent, ObjectFit, RenderImage, SharedString,
-    Task, Window, WindowBounds, WindowOptions,
+    actions, div, img, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, Div, Entity,
+    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, ObjectFit, RenderImage,
+    SharedString, Stateful, Task, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use std::sync::atomic::Ordering::Relaxed;
@@ -32,6 +33,17 @@ use std::time::{Duration, Instant};
 use text_input::TextInput;
 
 actions!(shoulder, [Submit, Back, ToggleFullscreen, FocusNext, Quit]);
+
+const BG: u32 = 0x141418;
+const TEXT: u32 = 0xf2f2f2;
+const MUTED: u32 = 0x9a9aa6;
+const FAINT: u32 = 0x6c6c78;
+const ACCENT: u32 = 0x6c5cff;
+const ACCENT_HOVER: u32 = 0x7f71ff;
+const LIVE: u32 = 0xe5484d;
+const LIVE_HOVER: u32 = 0xf05a5f;
+const PANEL: u32 = 0x1c1c22;
+const ERROR: u32 = 0xff7a7a;
 
 /// What the app starts with.
 pub struct Launch {
@@ -54,7 +66,7 @@ pub fn run(launch: Launch) -> Result<()> {
             KeyBinding::new(concat!(MOD!(), "-q"), Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(760.)), cx);
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -74,6 +86,14 @@ pub fn run(launch: Launch) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Watch,
+    Host,
+    /// Server address and password, set once.
+    Settings,
+}
+
 struct Watching {
     watch: Watch,
     nick: String,
@@ -87,13 +107,66 @@ struct Watching {
     _events: Task<()>,
 }
 
+/// Your own stream, watched back through the server.
+struct Preview {
+    watch: Watch,
+    image: Option<Arc<RenderImage>>,
+    stale: Vec<Arc<RenderImage>>,
+    _events: Task<()>,
+}
+
+enum HostMsg {
+    Event(HostEvent),
+    Ended(Option<String>),
+}
+
+/// A live session started from the Host tab.
+struct Live {
+    _hosting: Hosting,
+    nick: String,
+    /// Set once the server accepted us.
+    server: Option<String>,
+    protected: bool,
+    lan_only_port: Option<u16>,
+    encoder: Option<String>,
+    audio: Option<Result<String, String>>,
+    viewers: usize,
+    fps: f64,
+    mbps: f64,
+    slow_at: Option<Instant>,
+    /// When the capture last had to be restarted, and why.
+    restarted: Option<(Instant, String)>,
+    started: Instant,
+    /// How to watch this stream, for the preview.
+    preview_params: WatchParams,
+    preview: Option<Preview>,
+    _events: Task<()>,
+    /// Redraws now and then, so the status text and warnings stay current.
+    _tick: Task<()>,
+}
+
 struct Shell {
     focus: FocusHandle,
+    tab: Tab,
+    // Watch tab
     nick: Entity<TextInput>,
     password: Entity<TextInput>,
-    server: Entity<TextInput>,
     error: Option<SharedString>,
     watching: Option<Watching>,
+    // Shared, edited in Settings
+    server: Entity<TextInput>,
+    // Host tab
+    h_nick: Entity<TextInput>,
+    h_password: Entity<TextInput>,
+    // Settings
+    server_password: Entity<TextInput>,
+    /// Where Settings goes back to.
+    back_to: Tab,
+    s_error: Option<SharedString>,
+    quality: Quality,
+    sound: bool,
+    h_error: Option<SharedString>,
+    live: Option<Live>,
     launch: Launch,
     start_fullscreen: bool,
 }
@@ -101,22 +174,43 @@ struct Shell {
 impl Shell {
     fn new(mut launch: Launch, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = Config::load();
-        let server = launch
-            .watch
-            .as_ref()
-            .map(|w| w.server.display())
-            .or_else(|| cfg.default_server().and_then(|s| Server::parse(&s).ok()).map(|s| s.display()))
+        let saved_server = cfg
+            .default_server()
+            .and_then(|s| Server::parse(&s).ok())
+            .map(|s| s.display())
             .unwrap_or_default();
+        let server = launch.watch.as_ref().map(|w| w.server.display()).unwrap_or(saved_server.clone());
         let nick = cfg.last_watched.clone().unwrap_or_default();
+        let h_nick = cfg.host_nick.clone().or_else(crate::host::default_nick).unwrap_or_default();
+        let h_password = cfg.host_password.clone().unwrap_or_default();
+        let server_password = cfg.server_passwords.get(&server).cloned().unwrap_or_default();
         let start_fullscreen = launch.fullscreen;
         launch.fullscreen = false;
+        cx.on_app_quit(|this: &mut Shell, _| {
+            this.live = None; // stops ffmpeg and leaves the server
+            this.watching = None;
+            async {}
+        })
+        .detach();
         Shell {
             focus: cx.focus_handle(),
+            tab: Tab::Watch,
             nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens", &nick, false)),
             password: cx.new(|cx| TextInput::new(cx, "only if the host set one", "", true)),
-            server: cx.new(|cx| TextInput::new(cx, "e.g. play.example.com", &server, false)),
+            server: cx.new(|cx| TextInput::new(cx, "e.g. play.example.com:4433", &server, false)),
             error: None,
             watching: None,
+            h_nick: cx.new(|cx| TextInput::new(cx, "what friends type", &h_nick, false)),
+            h_password: cx.new(|cx| TextInput::new(cx, "optional", &h_password, true)),
+            server_password: cx.new(|cx| {
+                TextInput::new(cx, "only to host, if the server has one", &server_password, true)
+            }),
+            back_to: Tab::Watch,
+            s_error: None,
+            quality: cfg.host_quality.unwrap_or_default(),
+            sound: true,
+            h_error: None,
+            live: None,
             launch,
             start_fullscreen,
         }
@@ -124,19 +218,91 @@ impl Shell {
 
     fn after_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.launch.watch.take() {
-            self.start(p, window, cx);
+            self.start_watch(p, window, cx);
             if self.start_fullscreen {
                 window.toggle_fullscreen();
             }
         } else {
-            let target = if self.server.read(cx).text().is_empty() { &self.server } else { &self.nick };
-            window.focus(&target.focus_handle(cx), cx);
+            self.focus_first(window, cx);
         }
         window.set_window_title("shoulder");
         cx.activate(true);
     }
 
+    fn fields(&self) -> Vec<&Entity<TextInput>> {
+        match self.tab {
+            Tab::Watch => vec![&self.nick, &self.password],
+            Tab::Host => vec![&self.h_nick, &self.h_password],
+            Tab::Settings => vec![&self.server, &self.server_password],
+        }
+    }
+
+    fn focus_first(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match self.tab {
+            Tab::Watch => &self.nick,
+            Tab::Host if self.h_nick.read(cx).text().is_empty() => &self.h_nick,
+            Tab::Host => &self.h_password,
+            Tab::Settings => &self.server,
+        };
+        window.focus(&target.focus_handle(cx), cx);
+    }
+
+    fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            if tab == Tab::Settings {
+                self.back_to = self.tab;
+                self.s_error = None;
+            }
+            self.tab = tab;
+            self.focus_first(window, cx);
+            cx.notify();
+        }
+    }
+
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tab {
+            Tab::Watch => self.submit_watch(window, cx),
+            Tab::Host => self.go_live(window, cx),
+            Tab::Settings => self.save_settings(window, cx),
+        }
+    }
+
+    /// Sends the user to Settings with a reason, e.g. no server yet.
+    fn need_settings(&mut self, why: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Settings, window, cx);
+        self.s_error = Some(why.into());
+        cx.notify();
+    }
+
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let server = self.server.read(cx).text().trim().to_string();
+        let password = self.server_password.read(cx).text();
+        if !server.is_empty() {
+            if let Err(e) = Server::parse(&server) {
+                self.s_error = Some(format!("{e}").into());
+                cx.notify();
+                return;
+            }
+        }
+        let _ = Config::update(|c| {
+            if crate::config::BUILT_IN_SERVER != Some(server.as_str()) {
+                c.server = (!server.is_empty()).then(|| server.clone());
+            }
+            if !server.is_empty() {
+                if password.is_empty() {
+                    c.server_passwords.remove(&server);
+                } else {
+                    c.server_passwords.insert(server, password);
+                }
+            }
+        });
+        let back = self.back_to;
+        self.set_tab(back, window, cx);
+    }
+
+    // ---- Watching ----
+
+    fn submit_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let nick = normalize_nick(&self.nick.read(cx).text());
         let password = self.password.read(cx).text();
         let server_text = self.server.read(cx).text();
@@ -146,22 +312,19 @@ impl Shell {
             cx.notify();
             return;
         }
+        if server_text.trim().is_empty() {
+            self.need_settings("First, the server your friends use.".into(), window, cx);
+            return;
+        }
         let server = match Server::parse(&server_text) {
             Ok(s) => s,
             Err(e) => {
-                self.error = Some(format!("{e}").into());
-                window.focus(&self.server.focus_handle(cx), cx);
-                cx.notify();
+                self.need_settings(format!("{e}"), window, cx);
                 return;
             }
         };
-        let (n, s) = (nick.clone(), server_text.trim().to_string());
-        let _ = Config::update(|c| {
-            c.last_watched = Some(n);
-            if crate::config::BUILT_IN_SERVER != Some(s.as_str()) {
-                c.server = Some(s);
-            }
-        });
+        let n = nick.clone();
+        let _ = Config::update(|c| c.last_watched = Some(n));
         let p = WatchParams {
             server,
             nick,
@@ -170,10 +333,10 @@ impl Shell {
             audio: self.launch.audio,
             bt601: self.launch.bt601,
         };
-        self.start(p, window, cx);
+        self.start_watch(p, window, cx);
     }
 
-    fn start(&mut self, p: WatchParams, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_watch(&mut self, p: WatchParams, window: &mut Window, cx: &mut Context<Self>) {
         let (tx, rx) = async_channel::bounded::<Event>(8);
         let nick = p.nick.clone();
         let notify = Arc::new(move |e: Event| {
@@ -189,7 +352,7 @@ impl Shell {
         };
         let events = cx.spawn(async move |this, cx| {
             while let Ok(ev) = rx.recv().await {
-                if this.update(cx, |s, cx| s.on_event(ev, cx)).is_err() {
+                if this.update(cx, |s, cx| s.on_watch_event(ev, cx)).is_err() {
                     break;
                 }
             }
@@ -210,7 +373,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+    fn on_watch_event(&mut self, ev: Event, cx: &mut Context<Self>) {
         let Some(w) = self.watching.as_mut() else { return };
         match ev {
             Event::Frame => {
@@ -226,12 +389,8 @@ impl Shell {
             }
             Event::State => {
                 match w.watch.shared.state() {
-                    State::NeedPassword => {
-                        self.stop("This stream has a password. Type it below.");
-                    }
-                    State::WrongPassword => {
-                        self.stop("Wrong password.");
-                    }
+                    State::NeedPassword => self.stop_watch("This stream has a password. Type it below."),
+                    State::WrongPassword => self.stop_watch("Wrong password."),
                     _ => {}
                 }
                 cx.notify();
@@ -239,7 +398,7 @@ impl Shell {
         }
     }
 
-    fn stop(&mut self, error: &str) {
+    fn stop_watch(&mut self, error: &str) {
         self.watching = None; // drops the Watch: network, decoder and audio stop
         self.error = (!error.is_empty()).then(|| SharedString::from(error.to_string()));
     }
@@ -250,10 +409,205 @@ impl Shell {
             return;
         }
         let password_error = self.error.is_some();
-        self.stop("");
+        self.stop_watch("");
         let target = if password_error { &self.password } else { &self.nick };
         window.focus(&target.focus_handle(cx), cx);
         window.set_window_title("shoulder");
+        cx.notify();
+    }
+
+    // ---- Hosting ----
+
+    fn go_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.is_some() {
+            return;
+        }
+        let nick = normalize_nick(&self.h_nick.read(cx).text());
+        let password = self.h_password.read(cx).text();
+        let server_text = self.server.read(cx).text().trim().to_string();
+        let server_password = self.server_password.read(cx).text();
+        if !valid_nick(&nick) {
+            self.h_error = Some("Pick a nick: 2-32 letters, digits, - or _.".into());
+            window.focus(&self.h_nick.focus_handle(cx), cx);
+            cx.notify();
+            return;
+        }
+        if !server_text.is_empty() {
+            if let Err(e) = Server::parse(&server_text) {
+                self.need_settings(format!("{e}"), window, cx);
+                return;
+            }
+        }
+        let preview_params = WatchParams {
+            server: Server::parse(if server_text.is_empty() { "127.0.0.1:4433" } else { &server_text })
+                .expect("checked above"),
+            nick: nick.clone(),
+            password: (!password.is_empty()).then(|| password.clone()),
+            hwdec: false,
+            audio: false,
+            bt601: false,
+        };
+        let q = self.quality;
+        {
+            let pw = password.clone();
+            let _ = Config::update(|c| {
+                c.host_password = (!pw.is_empty()).then_some(pw);
+                c.host_quality = Some(q);
+            });
+        }
+        let args = HostArgs {
+            nick: Some(nick.clone()),
+            password: (!password.is_empty()).then_some(password),
+            local: server_text.is_empty(),
+            server: (!server_text.is_empty()).then_some(server_text),
+            server_password: (!server_password.is_empty()).then_some(server_password),
+            listen: "0.0.0.0:4433".parse().unwrap(),
+            public: None,
+            fps: q.fps,
+            bitrate: format!("{}M", q.mbps),
+            height: q.height,
+            monitor: 0,
+            encoder: "auto".into(),
+            capture: "auto".into(),
+            display: None,
+            no_audio: !self.sound,
+            audio_source: None,
+        };
+        let (tx, rx) = async_channel::unbounded::<HostMsg>();
+        let report = {
+            let tx = tx.clone();
+            Arc::new(move |e: HostEvent| {
+                let _ = tx.try_send(HostMsg::Event(e));
+            })
+        };
+        let ended = move |r: Option<String>| {
+            let _ = tx.try_send(HostMsg::Ended(r));
+        };
+        let hosting = match Hosting::start(args, report, ended) {
+            Ok(h) => h,
+            Err(e) => {
+                self.h_error = Some(format!("{e:#}").into());
+                cx.notify();
+                return;
+            }
+        };
+        let events = cx.spawn(async move |this, cx| {
+            while let Ok(m) = rx.recv().await {
+                if this.update(cx, |s, cx| s.on_host_msg(m, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.h_error = None;
+        self.live = Some(Live {
+            _hosting: hosting,
+            nick,
+            server: None,
+            protected: false,
+            lan_only_port: None,
+            encoder: None,
+            audio: None,
+            viewers: 0,
+            fps: 0.0,
+            mbps: 0.0,
+            slow_at: None,
+            restarted: None,
+            started: Instant::now(),
+            preview_params,
+            preview: None,
+            _events: events,
+            _tick: cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }),
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn on_host_msg(&mut self, m: HostMsg, cx: &mut Context<Self>) {
+        let Some(l) = self.live.as_mut() else { return };
+        match m {
+            HostMsg::Event(e) => match e {
+                HostEvent::Live { server, protected, lan_only_port, .. } => {
+                    l.server = Some(server);
+                    l.protected = protected;
+                    l.lan_only_port = lan_only_port;
+                }
+                HostEvent::Capture { encoder, fps, mbps, detail } => {
+                    let res = match self.quality.height {
+                        Some(h) => format!("{h}p"),
+                        None => "native".into(),
+                    };
+                    let mut s = format!("{} · {res} · {fps} fps · {mbps:.0} Mbps", encoder_label(encoder));
+                    if let Some(d) = detail {
+                        s.push_str(&format!(" · {d}"));
+                    }
+                    l.encoder = Some(s);
+                }
+                HostEvent::Audio(a) => l.audio = Some(a),
+                HostEvent::Viewers(n) => l.viewers = n,
+                HostEvent::Sending { fps, mbps, .. } => {
+                    l.fps = fps;
+                    l.mbps = mbps;
+                }
+                HostEvent::Slow => l.slow_at = Some(Instant::now()),
+                HostEvent::Restarted(why) => l.restarted = Some((Instant::now(), why)),
+            },
+            HostMsg::Ended(why) => {
+                self.live = None;
+                self.h_error = why.map(SharedString::from);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(l) = self.live.as_mut() else { return };
+        if l.preview.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let (tx, rx) = async_channel::bounded::<Event>(8);
+        let notify = Arc::new(move |e: Event| {
+            let _ = tx.try_send(e);
+        });
+        match Watch::start(l.preview_params.clone(), notify) {
+            Ok(watch) => {
+                let events = cx.spawn(async move |this, cx| {
+                    while let Ok(ev) = rx.recv().await {
+                        if this.update(cx, |s, cx| s.on_preview_event(ev, cx)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                l.preview = Some(Preview { watch, image: None, stale: Vec::new(), _events: events });
+            }
+            Err(e) => l.restarted = Some((Instant::now(), format!("preview failed: {e:#}"))),
+        }
+        cx.notify();
+    }
+
+    fn on_preview_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+        let Some(p) = self.live.as_mut().and_then(|l| l.preview.as_mut()) else { return };
+        if let Event::Frame = ev {
+            if let Some(f) = p.watch.shared.take_frame() {
+                let Some(buf) = image::RgbaImage::from_raw(f.w, f.h, f.bgra) else { return };
+                let img = Arc::new(RenderImage::new([image::Frame::new(buf)]));
+                if let Some(old) = p.image.replace(img) {
+                    p.stale.push(old);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live = None; // waits for ffmpeg to stop and the server to hear goodbye
+        window.set_window_title("shoulder");
+        self.focus_first(window, cx);
         cx.notify();
     }
 
@@ -262,27 +616,47 @@ impl Shell {
     }
 
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
-        let order = [&self.nick, &self.password, &self.server];
+        let order = self.fields();
         let i = order.iter().position(|e| e.focus_handle(cx).is_focused(window)).map_or(0, |i| i + 1);
         window.focus(&order[i % order.len()].focus_handle(cx), cx);
     }
 
+    // ---- Drawing ----
+
     fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_window_title("shoulder");
         // A password problem sends us back here: point at the password field.
-        if self.error.as_deref().is_some_and(|e| e.contains("assword"))
-            && !self.password.focus_handle(cx).is_focused(window)
-            && !self.nick.focus_handle(cx).is_focused(window)
-            && !self.server.focus_handle(cx).is_focused(window)
+        if self.tab == Tab::Watch
+            && self.error.as_deref().is_some_and(|e| e.contains("assword"))
+            && !self.fields().iter().any(|f| f.focus_handle(cx).is_focused(window))
         {
             window.focus(&self.password.focus_handle(cx), cx);
         }
-        let field = |label: &'static str, input: &Entity<TextInput>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(div().text_size(px(13.)).text_color(rgb(0x9a9aa6)).child(label))
-                .child(input.clone())
+        let tabs = div()
+            .flex()
+            .gap(px(6.))
+            .p(px(4.))
+            .rounded(px(10.))
+            .bg(rgb(PANEL))
+            .child(tab_button("tab-watch", "Watch", self.tab == Tab::Watch).on_click(
+                cx.listener(|this, _, window, cx| this.set_tab(Tab::Watch, window, cx)),
+            ))
+            .child(tab_button("tab-host", "Host", self.tab == Tab::Host).on_click(
+                cx.listener(|this, _, window, cx| this.set_tab(Tab::Host, window, cx)),
+            ))
+            .child(tab_button("tab-settings", "Settings", self.tab == Tab::Settings).on_click(
+                cx.listener(|this, _, window, cx| this.set_tab(Tab::Settings, window, cx)),
+            ));
+        let (subtitle, body): (&str, AnyElement) = match self.tab {
+            Tab::Watch => ("Watch a friend play. Type their nick.", self.render_watch_form(cx).into_any_element()),
+            Tab::Host => (
+                "Stream your screen. Friends watch by typing your nick.",
+                self.render_host_form(cx).into_any_element(),
+            ),
+            Tab::Settings => (
+                "The server you and your friends use. Set it once.",
+                self.render_settings(cx).into_any_element(),
+            ),
         };
         div()
             .key_context("Home")
@@ -292,11 +666,11 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(0x141418))
-            .text_color(rgb(0xf2f2f2))
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
             .child(
                 div()
-                    .w(px(420.))
+                    .w(px(if self.tab == Tab::Host { 560. } else { 460. }))
                     .flex()
                     .flex_col()
                     .gap(px(18.))
@@ -305,44 +679,320 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .child(div().text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child("shoulder"))
                             .child(
                                 div()
-                                    .text_size(px(15.))
-                                    .text_color(rgb(0x9a9aa6))
-                                    .child("Watch a friend play. Type their nick."),
-                            ),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child("shoulder"))
+                                    .child(tabs),
+                            )
+                            .child(div().text_size(px(15.)).text_color(rgb(MUTED)).child(subtitle)),
                     )
-                    .child(field("Host's nick", &self.nick))
-                    .child(field("Password", &self.password))
-                    .child(field("Server", &self.server))
-                    .children(self.error.clone().map(|e| {
-                        div().text_size(px(14.)).text_color(rgb(0xff7a7a)).child(e)
-                    }))
+                    .child(body),
+            )
+    }
+
+    fn render_watch_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(field("Host's nick", &self.nick))
+            .child(field("Password", &self.password))
+            .child(self.server_line(cx))
+            .children(self.error.clone().map(error_line))
+            .child(
+                big_button("watch", "Watch", ACCENT, ACCENT_HOVER)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_watch(window, cx))),
+            )
+            .child(hint("Enter to watch · Tab to move · F11 fullscreen · Esc to come back"))
+    }
+
+    /// "Server: … · Change", leading to Settings.
+    fn server_line(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.server.read(cx).text();
+        let shown = if !s.trim().is_empty() {
+            s.trim().to_string()
+        } else if self.tab == Tab::Host {
+            "none: this PC will be the server".into()
+        } else {
+            "not set yet".into()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(13.))
+            .child(div().text_color(rgb(MUTED)).child("Server:"))
+            .child(div().child(shown))
+            .child(
+                div()
+                    .id("change-server")
+                    .text_color(rgb(ACCENT_HOVER))
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child("Change")
+                    .on_click(cx.listener(|this, _, window, cx| this.set_tab(Tab::Settings, window, cx))),
+            )
+    }
+
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(field("Server address", &self.server))
+            .child(field("Server password", &self.server_password))
+            .child(hint(
+                "The address is what the server's owner gave you, like play.example.com:4433. \
+                 The server password is only needed to host on it, not to watch. \
+                 To host without a server, leave the address empty: this PC becomes the server.",
+            ))
+            .children(self.s_error.clone().map(error_line))
+            .child(
+                big_button("save", "Save", ACCENT, ACCENT_HOVER)
+                    .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
+            )
+            .child(hint("Enter to save"))
+    }
+
+    fn render_host_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let q = self.quality;
+        let res = [("Native", None), ("1080p", Some(1080)), ("720p", Some(720))].map(|(label, h)| {
+            chip(SharedString::from(format!("res-{label}")), label, q.height == h).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.quality.height = h;
+                    cx.notify();
+                },
+            ))
+        });
+        let fps = [60u32, 30].map(|f| {
+            chip(SharedString::from(format!("fps-{f}")), format!("{f}"), q.fps == f).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.quality.fps = f;
+                    cx.notify();
+                },
+            ))
+        });
+        let rate = [6u32, 10, 15, 20].map(|m| {
+            chip(SharedString::from(format!("mbps-{m}")), format!("{m}"), q.mbps == m).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.quality.mbps = m;
+                    cx.notify();
+                },
+            ))
+        });
+        let sound = [("On", true), ("Off", false)].map(|(label, on)| {
+            chip(SharedString::from(format!("sound-{label}")), label, self.sound == on).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.sound = on;
+                    cx.notify();
+                },
+            ))
+        });
+        let upload = q.mbps as f64 * 1.0;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(14.))
+                    .child(field("Your nick", &self.h_nick).flex_1())
+                    .child(field("Stream password", &self.h_password).flex_1()),
+            )
+            .child(self.server_line(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(18.))
+                    .child(group("Resolution", res))
+                    .child(group("FPS", fps))
+                    .child(group("Mbps", rate))
+                    .child(group("Sound", sound)),
+            )
+            .child(hint(format!(
+                "Each friend watching uses about {upload:.0} Mbps of the server's upload. \
+                 With a stream password, not even the server can see the video."
+            )))
+            .children(self.h_error.clone().map(error_line))
+            .child(
+                big_button("go-live", "Go live", LIVE, LIVE_HOVER)
+                    .on_click(cx.listener(|this, _, window, cx| this.go_live(window, cx))),
+            )
+            .child(hint("Enter to go live · Tab to move between fields"))
+    }
+
+    fn render_live(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(p) = self.live.as_mut().and_then(|l| l.preview.as_mut()) {
+            for old in p.stale.drain(..) {
+                let _ = window.drop_image(old);
+            }
+        }
+        let l = self.live.as_ref().unwrap();
+        // The preview is a viewer too; count friends only.
+        let friends = l.viewers.saturating_sub(l.preview.is_some() as usize);
+        let title = match friends {
+            _ if l.server.is_none() => "Going live… — shoulder".to_string(),
+            1 => "● Live · 1 watching — shoulder".to_string(),
+            n => format!("● Live · {n} watching — shoulder"),
+        };
+        window.set_window_title(&title);
+        let header: AnyElement = match &l.server {
+            None => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_size(px(26.)).font_weight(gpui::FontWeight::BOLD).child("Going live…"))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .text_color(rgb(MUTED))
+                        .child(if l.started.elapsed() > Duration::from_secs(3) {
+                            "Connecting to the server and starting the capture. On Linux/Wayland, pick the screen to share in the dialog."
+                        } else {
+                            "Connecting to the server…"
+                        }),
+                )
+                .into_any_element(),
+            Some(server) => {
+                let mut tell = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(18.))
+                    .rounded(px(12.))
+                    .bg(rgb(PANEL))
+                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Friends open shoulder and type"))
+                    .child(div().text_size(px(34.)).font_weight(gpui::FontWeight::BOLD).child(l.nick.clone()))
+                    .child(kv("Server (first time only)", server.clone()))
+                    .child(kv(
+                        "Password",
+                        if l.protected {
+                            "the one you set · video is end-to-end encrypted".to_string()
+                        } else {
+                            "none".to_string()
+                        },
+                    ));
+                if let Some(port) = l.lan_only_port {
+                    tell = tell.child(
+                        div().text_size(px(13.)).text_color(rgb(0xffc46b)).child(format!(
+                            "This PC is the server, reachable on your local network only. For friends \
+                             elsewhere, forward UDP port {port} on your router, or use a server."
+                        )),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
                     .child(
                         div()
-                            .id("watch")
-                            .mt(px(4.))
-                            .h(px(44.))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .bg(rgb(0x6c5cff))
-                            .hover(|s| s.bg(rgb(0x7f71ff)))
-                            .cursor_pointer()
-                            .text_size(px(16.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Watch")
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(&Submit, window, cx))),
+                            .gap(px(10.))
+                            .child(div().size(px(12.)).rounded_full().bg(rgb(LIVE)))
+                            .child(
+                                div()
+                                    .text_size(px(26.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(format!("You're live as {}", l.nick)),
+                            ),
                     )
-                    .child(
+                    .child(tell)
+                    .into_any_element()
+            }
+        };
+        let stats = div()
+            .flex()
+            .gap(px(12.))
+            .child(stat("watching", format!("{friends}")))
+            .child(stat("fps sent", if l.fps > 0.0 { format!("{:.0}", l.fps) } else { "–".into() }))
+            .child(stat("Mbps up", if l.mbps > 0.0 { format!("{:.1}", l.mbps) } else { "–".into() }));
+        let slow = l.slow_at.is_some_and(|t| t.elapsed() < Duration::from_secs(8));
+        let restarted = l
+            .restarted
+            .as_ref()
+            .filter(|(t, _)| t.elapsed() < Duration::from_secs(10))
+            .map(|(_, why)| format!("The screen capture was interrupted and restarted ({why})."));
+        let audio_line = match &l.audio {
+            Some(Ok(name)) => Some(format!("Sound: {name}")),
+            Some(Err(e)) => Some(format!("No sound: {e}")),
+            None if !self.sound => Some("Sound: off".into()),
+            None => None,
+        };
+        let preview_box = {
+            let screen = div()
+                .w(px(480.))
+                .h(px(270.))
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(gpui::black())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(14.))
+                .text_color(rgb(FAINT));
+            let screen = match &l.preview {
+                None => screen.child("Preview off"),
+                Some(p) => match &p.image {
+                    Some(i) => screen.child(img(i.clone()).size_full().object_fit(ObjectFit::Contain)),
+                    None => screen.child("Starting the preview…"),
+                },
+            };
+            let label = if l.preview.is_some() { "Hide preview" } else { "Show preview" };
+            div()
+                .w(px(480.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("What your friends see"))
+                .child(screen)
+                .child(
+                    big_button("preview", label, 0x2a2a32, 0x34343e)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
+                )
+                .child(hint(
+                    "The preview watches your stream through the server, like a friend would, so you \
+                     see the real delay and quality. It costs the server one more viewer.",
+                ))
+        };
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(48.))
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .child(
+                div()
+                    .w(px(500.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.))
+                    .child(header)
+                    .child(stats)
+                    .children(l.encoder.clone().map(|e| hint(e)))
+                    .children(audio_line.map(hint))
+                    .children(restarted.map(hint))
+                    .children(slow.then(|| {
                         div()
-                            .text_size(px(12.))
-                            .text_color(rgb(0x6c6c78))
-                            .child("Enter to watch · Tab to move · F11 fullscreen · Esc to come back"),
-                    ),
+                            .text_size(px(14.))
+                            .text_color(rgb(0xffc46b))
+                            .child("Your upload can't keep up: friends may see skips. Stop and pick fewer Mbps.")
+                    }))
+                    .child(
+                        big_button("stop", "Stop", 0x2a2a32, 0x34343e)
+                            .on_click(cx.listener(|this, _, window, cx| this.stop_live(window, cx))),
+                    )
+                    .child(hint("You can minimize this window and play. Closing it stops the stream.")),
             )
+            .child(preview_box)
     }
 
     fn render_watching(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -388,7 +1038,7 @@ impl Shell {
             .size_full()
             .relative()
             .bg(gpui::black())
-            .text_color(rgb(0xf2f2f2))
+            .text_color(rgb(TEXT))
             .children(
                 w.image
                     .clone()
@@ -411,6 +1061,114 @@ impl Shell {
     }
 }
 
+fn encoder_label(e: &str) -> &str {
+    match e {
+        "nvenc" => "NVIDIA NVENC",
+        "amf" => "AMD AMF",
+        "qsv" => "Intel Quick Sync",
+        "vaapi" => "VAAPI",
+        "x264" => "x264 (CPU)",
+        other => other,
+    }
+}
+
+fn field(label: &'static str, input: &Entity<TextInput>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(label))
+        .child(input.clone())
+}
+
+fn hint(s: impl Into<SharedString>) -> Div {
+    div().text_size(px(12.)).text_color(rgb(FAINT)).child(s.into())
+}
+
+fn error_line(e: SharedString) -> Div {
+    div().text_size(px(14.)).text_color(rgb(ERROR)).child(e)
+}
+
+fn kv(k: &'static str, v: String) -> Div {
+    div()
+        .flex()
+        .gap(px(8.))
+        .text_size(px(14.))
+        .child(div().text_color(rgb(MUTED)).child(k))
+        .child(div().child(v))
+}
+
+fn stat(label: &'static str, value: String) -> Div {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .p(px(14.))
+        .rounded(px(10.))
+        .bg(rgb(PANEL))
+        .child(div().text_size(px(24.)).font_weight(gpui::FontWeight::BOLD).child(value))
+        .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(label))
+}
+
+fn big_button(id: &'static str, label: &'static str, bg: u32, hover: u32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .mt(px(4.))
+        .h(px(44.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(rgb(bg))
+        .hover(move |s| s.bg(rgb(hover)))
+        .cursor_pointer()
+        .text_size(px(16.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(label)
+}
+
+fn tab_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(16.))
+        .py(px(6.))
+        .rounded(px(7.))
+        .text_size(px(14.))
+        .cursor_pointer()
+        .when(on, |d| d.bg(rgb(0x2e2e38)).text_color(rgb(TEXT)))
+        .when(!on, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
+        .child(label)
+}
+
+fn chip(id: SharedString, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(12.))
+        .py(px(6.))
+        .rounded(px(7.))
+        .text_size(px(14.))
+        .cursor_pointer()
+        .border_1()
+        .when(on, |d| d.bg(rgb(0x2a2550)).border_color(rgb(ACCENT)).text_color(rgb(TEXT)))
+        .when(!on, |d| {
+            d.bg(rgb(PANEL))
+                .border_color(rgb(0x2a2a32))
+                .text_color(rgb(MUTED))
+                .hover(|s| s.text_color(rgb(TEXT)))
+        })
+        .child(label.into())
+}
+
+fn group<const N: usize>(label: &'static str, chips: [Stateful<Div>; N]) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(label))
+        .child(div().flex().gap(px(6.)).children(chips))
+}
+
 impl Focusable for Shell {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -425,6 +1183,8 @@ impl Render for Shell {
             .on_action(cx.listener(Self::toggle_fullscreen));
         if self.watching.is_some() {
             root.child(self.render_watching(window, cx).into_any_element())
+        } else if self.live.is_some() {
+            root.child(self.render_live(window, cx).into_any_element())
         } else {
             root.child(self.render_home(window, cx).into_any_element())
         }

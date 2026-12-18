@@ -52,16 +52,35 @@ Linux build dependencies: `sudo apt install build-essential pkg-config libasound
 only links to ALSA and glibc; GPUI loads Wayland, X11 and Vulkan at run time, so it needs a working
 Vulkan driver (Mesa or the GPU vendor's, as on any normal desktop).
 
+## The app
+
+Run `shoulder` (double-click it on Windows). It has three tabs:
+
+- **Settings**: the server address (and its password, only needed to host). Set once; the
+  Watch and Host tabs show it with a **Change** link.
+- **Watch**: type the host's **nick**, and the stream **password** if they set one. Press Enter.
+- **Host**: your nick, an optional stream password, resolution (native, 1080p, 720p), 30 or 60 fps,
+  6 to 20 Mbps and sound on or off. Press **Go live**. The live screen shows what friends type,
+  how many are watching, the fps and Mbps being sent, and warns if your upload can't keep up.
+  **Show preview** watches your own stream back through the server, so you see what friends see
+  (with the real delay); it counts as one more viewer for the server. **Stop** ends the stream.
+  You can minimize the window while you play.
+
+Everything you type is remembered in the settings file (passwords included, in plain text).
+If Windows interrupts the screen capture (a game switching to fullscreen, a resolution change,
+a UAC prompt), the capture restarts by itself and friends keep watching.
+
 ## Watch (friends)
 
-Run `shoulder` with no arguments. Type the host's **nick**, the **password** if they set one, and
-the **server** (only the first time; it is remembered). Press Enter.
+In the app's **Watch** tab, type the host's nick (and the stream password, if any).
 
 - **F11**, **F** or **double-click**: fullscreen. **Esc**: leave fullscreen, then go back.
 - If the host isn't live yet, the app waits and starts by itself when they are.
 - From a terminal: `shoulder watch ivens --server play.example.com`.
 
 ## Host (you)
+
+Use the app's **Host** tab, or the command line:
 
 ```sh
 shoulder host --nick ivens --server play.example.com --server-password <server's password>
