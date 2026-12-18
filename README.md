@@ -41,7 +41,9 @@ Every computer needs **ffmpeg**:
   `sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base`
   (Fedora: `gstreamer1-plugins-base-tools pipewire-gstreamer`; Arch: `gstreamer gst-plugin-pipewire`)
 
-Ready-made binaries are in `dist/`. Or build with Rust 1.100+:
+Download the app from [Releases](https://github.com/vensauro/shoulder/releases/latest):
+`shoulder-windows-x86_64.exe`, `shoulder-linux-x86_64` (`chmod +x` it), and `shoulder-server-linux-x86_64`
+for a VPS. They are built by GitHub Actions when a `v*` tag is pushed. Or build with Rust 1.100+:
 
 ```sh
 cargo build --release

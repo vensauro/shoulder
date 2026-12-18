@@ -1,0 +1,83 @@
+# Builds the binaries. Push a tag like v0.3.0 to publish them as a GitHub Release;
+# run it by hand (Actions > release > Run workflow) to only build and keep them as artifacts.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - run: Copy-Item target/release/shoulder.exe shoulder-windows-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shoulder-windows-x86_64
+          path: shoulder-windows-x86_64.exe
+
+  linux:
+    # An older Ubuntu, so the binary runs on older distributions too (glibc 2.35+).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libfontconfig-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libssl-dev libzstd-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - run: strip -o shoulder-linux-x86_64 target/release/shoulder
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shoulder-linux-x86_64
+          path: shoulder-linux-x86_64
+
+  server:
+    # The relay alone, statically linked: runs on any x86_64 Linux.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --no-default-features --target x86_64-unknown-linux-musl
+      - run: strip -o shoulder-server-linux-x86_64 target/x86_64-unknown-linux-musl/release/shoulder
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shoulder-server-linux-x86_64
+          path: shoulder-server-linux-x86_64
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, server]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            **Windows:** download `shoulder-windows-x86_64.exe` and double-click it. Needs ffmpeg: `winget install Gyan.FFmpeg`.
+            **Linux:** download `shoulder-linux-x86_64`, `chmod +x` it and run it. Needs ffmpeg (and, to host on Wayland, GStreamer's PipeWire plugin; see the README).
+            **Server:** `shoulder-server-linux-x86_64` is the relay alone (`shoulder serve`), for a VPS. Or use the Dockerfile in `deploy/`.
