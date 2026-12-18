@@ -29,6 +29,18 @@ pub struct Monitor {
     pub width: u32,
     pub height: u32,
     pub primary: bool,
+    /// Its `HMONITOR`, for gfxcapture's `hmonitor` option.
+    pub handle: u64,
+}
+
+/// The size of a window's picture (its client area), while it's showing.
+pub fn window_size(hwnd: u64) -> Option<(u32, u32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut r = RECT::default();
+    unsafe { GetClientRect(HWND(hwnd as usize as *mut _), &mut r) }.ok()?;
+    let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+    (w > 1 && h > 1).then_some((w, h))
 }
 
 /// The outputs of the first graphics adapter, the one ddagrab opens.
@@ -47,6 +59,7 @@ pub fn monitors() -> Vec<Monitor> {
                     width: (r.right - r.left).unsigned_abs(),
                     height: (r.bottom - r.top).unsigned_abs(),
                     primary: r.left == 0 && r.top == 0,
+                    handle: d.Monitor.0 as usize as u64,
                 });
                 i += 1;
             }

@@ -152,7 +152,7 @@ fn probe_clip(codec: Codec) -> Vec<u8> {
         Codec::H264 => include_bytes!("../assets/probe/h264.flv"),
     };
     let mut out = flv::HEADER_VIDEO_ONLY.to_vec();
-    let Ok(mut r) = flv::Reader::new(file) else { return out };
+    let Ok(Some(mut r)) = flv::Reader::new(file) else { return out };
     while let Ok(Some(tag)) = r.next_tag() {
         let keep = tag.kind == flv::TAG_VIDEO
             && matches!(flv::video_packet(&tag.body), Some((_, flv::Packet::Config | flv::Packet::Frame { .. })));
