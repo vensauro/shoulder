@@ -1099,7 +1099,8 @@ fn video_pump(
     paused: &std::sync::atomic::AtomicBool,
     writes: &crate::diag::Timer,
 ) -> Result<()> {
-    let mut rd = flv::Reader::new(BufReader::with_capacity(1 << 20, stdout))?;
+    // Ended before its header: ffmpeg stopped at once, and the caller reports why.
+    let Some(mut rd) = flv::Reader::new(BufReader::with_capacity(1 << 20, stdout))? else { return Ok(()) };
     let mut need_key = false;
     let (mut t0, mut frames, mut bytes, mut drops) = (Instant::now(), 0u32, 0usize, 0u32);
     let mut last_warn = Instant::now() - Duration::from_secs(60);

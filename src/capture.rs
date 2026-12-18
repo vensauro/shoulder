@@ -351,6 +351,57 @@ fn has_filter(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Asks `f` once per ffmpeg binary (the app may download one while it runs).
+#[cfg(windows)]
+fn cached(cache: &std::sync::Mutex<Option<(String, bool)>>, f: impl FnOnce() -> bool) -> bool {
+    let bin = ffmpeg_bin();
+    let mut c = cache.lock().unwrap();
+    match &*c {
+        Some((b, v)) if *b == bin => *v,
+        _ => {
+            let v = f();
+            *c = Some((bin, v));
+            v
+        }
+    }
+}
+
+/// Whether ffmpeg can scale screen frames on the GPU. Being there isn't
+/// enough: ffmpeg 9.1's `scale_d3d11` can't create its output texture, and
+/// every capture through it stops before the first frame.
+#[cfg(windows)]
+fn gpu_scale_works() -> bool {
+    static C: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+    cached(&C, || {
+        has_filter("scale_d3d11")
+            && ffmpeg()
+                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+                .arg("ddagrab=framerate=10,scale_d3d11=width=64:height=64:format=nv12")
+                .args(["-frames:v", "1", "-f", "null", "-"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+    })
+}
+
+/// Whether ffmpeg has Windows Graphics Capture (`gfxcapture`, ffmpeg 9+),
+/// which captures a window itself, even behind others, rather than the
+/// part of the screen where it is.
+#[cfg(windows)]
+fn has_gfxcapture() -> bool {
+    static C: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+    cached(&C, || has_filter("gfxcapture"))
+}
+
+/// `hwnd=0x1234` → `4660`, as gfxcapture's `hwnd` option takes it.
+#[cfg(windows)]
+fn hwnd_number(id: &str) -> Option<u64> {
+    let hex = id.trim().trim_start_matches("hwnd=");
+    u64::from_str_radix(hex.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
+}
+
 pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostdin"]
         .map(String::from)
@@ -373,7 +424,9 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
             Encoder::Nvenc | Encoder::Amf | Encoder::Qsv => Some("scale=out_color_matrix=bt709:out_range=tv,format=nv12".into()),
             Encoder::X264 | Encoder::Vaapi => Some(to_yuv.clone()),
         }
-    } else if let Some(win) = &o.window {
+    } else if let Some(win) = o.window.as_ref().filter(|w| hwnd_number(w).is_none() || !has_gfxcapture()) {
+        // An older ffmpeg: GDI copies the part of the screen where the window
+        // is, so whatever covers it shows, and games often freeze on one frame.
         push(&mut a, &[
             "-f",
             "gdigrab",
@@ -400,12 +453,43 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
             }
         }
     } else {
-        push(&mut a, &[
-            "-f",
-            "lavfi",
-            "-i",
-            &format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse=1", o.monitor),
-        ]);
+        // Frames on the GPU: a window through Windows Graphics Capture (it
+        // keeps sending the last picture while the window is minimized), or
+        // a whole screen through Desktop Duplication.
+        //
+        // To make the picture smaller, `scale_d3d11` (ffmpeg 8) is best, but
+        // ffmpeg 9 broke it (see `gpu_scale_works`). There gfxcapture scales
+        // on the GPU itself, to a size fixed when it starts.
+        let d3d11_scale = || matches!(e, Encoder::Nvenc | Encoder::Amf) && gpu_scale_works();
+        // `w`×`h` shrunk to `to` lines tall, keeping its shape, in even sizes.
+        let fit = |w: u32, h: u32, to: u32| {
+            let w = (w as u64 * to as u64 / h.max(1) as u64 / 2 * 2).max(2);
+            format!("width={w}:height={}:resize_mode=scale_aspect", to / 2 * 2)
+        };
+        let (source, scale) = match o.window.as_deref().and_then(hwnd_number) {
+            Some(hwnd) => {
+                let gfx = format!("gfxcapture=hwnd={hwnd}:max_framerate={fps}");
+                match (o.height, crate::win::window_size(hwnd)) {
+                    (Some(to), Some((w, h))) if !d3d11_scale() => (format!("{gfx}:{}", fit(w, h, to)), None),
+                    // Even sizes, which the encoders need; a window can be any size.
+                    _ => (format!("{gfx}:width=-2:height=-2"), scale.clone()),
+                }
+            }
+            None => {
+                let ddagrab = format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse=1", o.monitor);
+                let mon = crate::win::monitors().into_iter().find(|m| m.index == o.monitor);
+                match (o.height, mon) {
+                    // Already that tall: no scaling to do.
+                    (Some(to), Some(m)) if m.height == to => (ddagrab, None),
+                    (Some(to), Some(m)) if !d3d11_scale() && has_gfxcapture() => (
+                        format!("gfxcapture=hmonitor={}:max_framerate={fps}:{}", m.handle, fit(m.width, m.height, to)),
+                        None,
+                    ),
+                    _ => (ddagrab, scale.clone()),
+                }
+            }
+        };
+        push(&mut a, &["-f", "lavfi", "-i", &source]);
         match (e, &scale) {
             // GPU frames go straight into the hardware encoder.
             (Encoder::Nvenc | Encoder::Amf, None) => None,
@@ -413,7 +497,7 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
             // to scale them costs ~10 fps at 1080p.
             // The scaled frames keep the screen's RGB color tags, which AV1
             // encoders refuse for YUV: say what they are now.
-            (Encoder::Nvenc | Encoder::Amf, Some(_)) if has_filter("scale_d3d11") => Some(format!(
+            (Encoder::Nvenc | Encoder::Amf, Some(_)) if gpu_scale_works() => Some(format!(
                 "scale_d3d11=width=trunc(iw*{h}/ih/2)*2:height={h}:format=nv12,\
                  setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv",
                 h = o.height.unwrap()

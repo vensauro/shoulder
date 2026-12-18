@@ -21,15 +21,21 @@ pub struct Reader<R> {
 }
 
 impl<R: Read> Reader<R> {
-    pub fn new(mut r: R) -> Result<Self> {
+    /// `None` when the stream ends before the header: ffmpeg stopped before
+    /// it wrote anything (its own message says why).
+    pub fn new(mut r: R) -> Result<Option<Self>> {
         let mut h = [0u8; 9];
-        r.read_exact(&mut h)?;
+        match r.read_exact(&mut h) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
         if &h[0..3] != b"FLV" {
             bail!("ffmpeg did not produce FLV output");
         }
         let skip = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as u64 - 9 + 4;
         io::copy(&mut (&mut r).take(skip), &mut io::sink())?;
-        Ok(Self { r })
+        Ok(Some(Self { r }))
     }
 
     pub fn next_tag(&mut self) -> Result<Option<Tag>> {
@@ -122,7 +128,7 @@ mod tests {
     fn roundtrip() {
         let mut buf = HEADER_VIDEO_ONLY.to_vec();
         write_tag(&mut buf, TAG_VIDEO, 0x0102_0304, b"abc").unwrap();
-        let mut r = Reader::new(&buf[..]).unwrap();
+        let mut r = Reader::new(&buf[..]).unwrap().unwrap();
         let t = r.next_tag().unwrap().unwrap();
         assert_eq!((t.kind, t.ts, &t.body[..]), (TAG_VIDEO, 0x0102_0304, &b"abc"[..]));
         assert!(r.next_tag().unwrap().is_none());
