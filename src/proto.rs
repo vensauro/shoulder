@@ -19,6 +19,8 @@ pub const KIND_AUDIO: u8 = 2;
 pub const F_KEY: u8 = 1;
 /// Record is the H.264 decoder configuration (SPS/PPS).
 pub const F_CONFIG: u8 = 2;
+/// Audio record is Opus-compressed (48 kHz stereo); unset means legacy raw PCM.
+pub const F_OPUS: u8 = 4;
 
 const MAX_RECORD: usize = 16 << 20;
 

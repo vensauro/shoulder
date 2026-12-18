@@ -345,10 +345,20 @@ async fn audio_reader(
     player: Arc<Player>,
     shared: Arc<Shared>,
 ) {
+    let Ok(mut dec) = crate::audio::OpusDecoder::new() else { return };
     while let Ok(Some(rec)) = read_record(&mut u).await {
         shared.bytes.fetch_add(rec.len() as u64, Relaxed);
         let Ok(k) = current_key(&mut keys).await else { break };
-        let Ok((_, pt)) = k.open(&rec) else { continue };
+        let Ok((flags, pt)) = k.open(&rec) else { continue };
+        if flags & F_OPUS != 0 {
+            if pt.len() < 5 {
+                continue;
+            }
+            if let Ok(pcm) = dec.decode(&pt[4..]) {
+                player.push(crate::audio::OPUS_RATE, pcm);
+            }
+            continue;
+        }
         if pt.len() < 8 {
             continue;
         }

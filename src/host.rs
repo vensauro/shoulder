@@ -424,17 +424,23 @@ async fn session(
         let paused = paused.clone();
         let start = Instant::now();
         async move {
+            let mut enc = audio::OpusEncoder::new()?;
             while let Some(c) = arx.recv().await {
                 if paused.load(std::sync::atomic::Ordering::Relaxed) {
+                    enc.reset();
                     continue;
                 }
-                let mut pt = Vec::with_capacity(8 + c.pcm.len() * 2);
-                pt.extend_from_slice(&(start.elapsed().as_millis() as u32).to_be_bytes());
-                pt.extend_from_slice(&c.rate.to_be_bytes());
-                for s in &c.pcm {
-                    pt.extend_from_slice(&s.to_le_bytes());
+                let ts = start.elapsed().as_millis() as u32;
+                let mut records = Vec::new();
+                enc.push(c.rate, &c.pcm, |pkt| {
+                    let mut pt = Vec::with_capacity(4 + pkt.len());
+                    pt.extend_from_slice(&ts.to_be_bytes());
+                    pt.extend_from_slice(pkt);
+                    records.push(sealer.seal(F_OPUS, &pt));
+                })?;
+                for rec in records {
+                    write_record(&mut astream, &rec).await?;
                 }
-                write_record(&mut astream, &sealer.seal(0, &pt)).await?;
             }
             // No audio: never end the session because of it.
             std::future::pending::<()>().await;
