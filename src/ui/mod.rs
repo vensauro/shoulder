@@ -157,6 +157,8 @@ struct Live {
     encoder: Option<String>,
     /// Why the codec is not the best this PC could send, when it isn't.
     codec_note: Option<String>,
+    /// Why the bitrate is below the chosen one, when it is.
+    bitrate_note: Option<String>,
     audio: Option<Result<String, String>>,
     viewers: usize,
     fps: f64,
@@ -725,6 +727,7 @@ impl Shell {
             lan_only_port: None,
             encoder: None,
             codec_note: None,
+            bitrate_note: None,
             audio: None,
             viewers: 0,
             fps: 0.0,
@@ -758,16 +761,21 @@ impl Shell {
                     l.protected = protected;
                     l.lan_only_port = lan_only_port;
                 }
-                HostEvent::Capture { encoder, codec, best, fps, mbps, detail } => {
+                HostEvent::Capture { encoder, codec, best, fps, mbps, chosen_mbps, lowered, detail } => {
                     let res = match self.quality.height {
                         Some(h) => format!("{h}p"),
                         None => "native".into(),
                     };
                     let mut s = format!(
-                        "{} {} · {res} · {fps} fps · {mbps:.0} Mbps",
+                        "{} {} · {res} · {fps} fps · {chosen_mbps:.0} Mbps",
                         encoder_label(encoder),
                         codec.label()
                     );
+                    l.bitrate_note = lowered.map(|why| {
+                        format!(
+                            "Sending {mbps:.1} Mbps for now ({why}). It goes back up to {chosen_mbps:.0} by itself when things get better."
+                        )
+                    });
                     if self.screens.len() > 1 && !self.pick_window {
                         s.push_str(&format!(" · screen {}", self.monitor + 1));
                     }
@@ -1540,13 +1548,14 @@ impl Shell {
                     }))
                     .children(l.encoder.clone().map(|e| hint(e)))
                     .children(l.codec_note.clone().map(|e| hint(e)))
+                    .children(l.bitrate_note.clone().map(|e| hint(e)))
                     .children(audio_line.map(hint))
                     .children(restarted.map(hint))
                     .children(slow.then(|| {
                         div()
                             .text_size(px(14.))
                             .text_color(rgb(0xffc46b))
-                            .child("Your upload can't keep up: friends may see skips. Stop and pick fewer Mbps.")
+                            .child("Your upload can't keep up: friends may see skips until the bitrate comes down.")
                     }))
                     .child(
                         div()

@@ -29,6 +29,8 @@ const AUDIO_QUEUE: usize = 64;
 const MAX_AGE: Duration = Duration::from_millis(300);
 /// A viewer can ask for a fresh stream at most this often.
 const BEHIND_EVERY: Duration = Duration::from_secs(3);
+/// The host hears that a viewer struggles at most this often per viewer.
+const TELL_HOST_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
@@ -99,6 +101,8 @@ struct HostSlot {
     id: u64,
     ctrl: mpsc::UnboundedSender<ServerMsg>,
     conn: quinn::Connection,
+    /// Understands [`ServerMsg::Struggling`].
+    adapts: bool,
 }
 
 struct ViewerSlot {
@@ -110,6 +114,10 @@ struct ViewerSlot {
     audio: mpsc::Sender<Rec>,
     ctrl: mpsc::UnboundedSender<ServerMsg>,
     need_key: bool,
+    /// What got through to it lately, kbit/s (0: not known yet).
+    kbps: Arc<AtomicU64>,
+    /// When the host was last told this viewer is struggling.
+    told_host: Option<Instant>,
 }
 
 impl Room {
@@ -128,6 +136,28 @@ impl Room {
                 codecs: Some(self.common_codecs()),
             });
         }
+    }
+
+    /// The relay is skipping video for viewer `id`: tells the host, so it can
+    /// lower the bitrate (if it knows how, and not too often).
+    fn struggling(&mut self, id: u64) {
+        let Some(h) = self.host.as_ref().filter(|h| h.adapts) else { return };
+        let Some(v) = self.viewers.get_mut(&id) else { return };
+        if v.told_host.is_some_and(|t| t.elapsed() < TELL_HOST_EVERY) {
+            return;
+        }
+        v.told_host = Some(Instant::now());
+        let kbps = v.kbps.load(Ordering::Relaxed);
+        crate::diag!(
+            "relay",
+            "telling the host {} struggles ({})",
+            v.nick,
+            if kbps > 0 { format!("about {kbps} kbit/s get through") } else { "rate not known yet".into() }
+        );
+        let _ = h.ctrl.send(ServerMsg::Struggling {
+            nick: v.nick.clone(),
+            kbps: (kbps > 0).then_some(kbps.min(u32::MAX as u64) as u32),
+        });
     }
 
     /// The codecs every viewer can decode, best first (all of them when nobody watches).
@@ -153,7 +183,8 @@ impl Room {
                     return true;
                 }
                 let key = flags & F_KEY != 0;
-                for v in self.viewers.values_mut() {
+                let mut full = Vec::new();
+                for (id, v) in self.viewers.iter_mut() {
                     if v.need_key {
                         if !key {
                             continue;
@@ -168,7 +199,11 @@ impl Room {
                     if v.video.try_send((now, rec.clone())).is_err() {
                         v.need_key = true;
                         crate::diag!("relay", "{}: queue full (network too slow for them): skipping to the next keyframe", v.nick);
+                        full.push(*id);
                     }
+                }
+                for id in full {
+                    self.struggling(id);
                 }
             }
             KIND_AUDIO => {
@@ -233,7 +268,7 @@ impl Relay {
     async fn handle(self: Arc<Self>, inc: quinn::Incoming) -> Result<()> {
         let conn = inc.await?;
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let Some(ClientMsg::Hello { v, room, role, host_token, password, protected, viewer_nick, codecs }) =
+        let Some(ClientMsg::Hello { v, room, role, host_token, password, protected, viewer_nick, codecs, adapts }) =
             read_msg::<ClientMsg>(&mut recv).await?
         else {
             bail!("no hello");
@@ -281,7 +316,7 @@ impl Relay {
                         }
                         let _ = ctx.send(ServerMsg::Welcome);
                         r.protected = protected;
-                        r.host = Some(HostSlot { id, ctrl: ctx.clone(), conn: conn.clone() });
+                        r.host = Some(HostSlot { id, ctrl: ctx.clone(), conn: conn.clone(), adapts });
                         r.broadcast(ServerMsg::HostOnline { protected });
                         r.tell_host_viewers(None, None);
                     })
@@ -293,7 +328,8 @@ impl Relay {
                         .unwrap_or_else(|| "a friend".into());
                     let (vtx, vrx) = mpsc::channel::<(Instant, Rec)>(VIDEO_QUEUE);
                     let (atx, arx) = mpsc::channel::<Rec>(AUDIO_QUEUE);
-                    viewer_rx = Some((vrx, arx, vnick.clone()));
+                    let kbps = Arc::new(AtomicU64::new(0));
+                    viewer_rx = Some((vrx, arx, vnick.clone(), kbps.clone()));
                     let _ = ctx.send(ServerMsg::Welcome);
                     let _ = ctx.send(if r.host.is_some() {
                         ServerMsg::HostOnline { protected: r.protected }
@@ -310,6 +346,8 @@ impl Relay {
                             audio: atx,
                             ctrl: ctx.clone(),
                             need_key: true,
+                            kbps,
+                            told_host: None,
                         },
                     );
                     r.tell_host_viewers(Some(vnick), None);
@@ -355,7 +393,8 @@ impl Relay {
                     r.broadcast(ServerMsg::HostOffline);
                 }
             }
-            Some((mut vrx, mut arx, vnick)) => {
+            Some((mut vrx, mut arx, vnick, kbps)) => {
+                let struggling = || room_arc.lock().unwrap().struggling(id);
                 let behind = Notify::new();
                 // The viewer's side of the control stream: it may say it's behind.
                 let listen = async {
@@ -392,6 +431,7 @@ impl Relay {
                                     while vrx.try_recv().is_ok() {}
                                     vs = open_video(&conn).await?;
                                     skipping = true;
+                                    struggling();
                                 }
                                 r = vrx.recv() => {
                                     let Some((at, rec)) = r else { break };
@@ -408,6 +448,7 @@ impl Relay {
                                                 at.elapsed().as_millis()
                                             );
                                             old = Some((Instant::now(), 0));
+                                            struggling();
                                         }
                                         if let Some((_, n)) = &mut old {
                                             *n += 1;
@@ -443,12 +484,17 @@ impl Relay {
                     tokio::try_join!(video, audio)?;
                     anyhow::Ok(())
                 };
-                // How sending to this viewer goes, every 5 s.
+                // How sending to this viewer goes: in the log every 5 s, and
+                // what gets through each second, for the host to aim under.
                 let net = async {
                     let mut n = crate::diag::Net::default();
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                        crate::diag!("relay", "to {vnick}: {}", n.line(&conn));
+                    let mut rate = Throughput::default();
+                    for i in 1u64.. {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        kbps.store(rate.sample(&conn), Ordering::Relaxed);
+                        if i % 5 == 0 {
+                            crate::diag!("relay", "to {vnick}: {}", n.line(&conn));
+                        }
                     }
                 };
                 tokio::select! {
@@ -465,6 +511,30 @@ impl Relay {
         drop(recv);
         self.gc(&room);
         Ok(())
+    }
+}
+
+/// What gets through to a viewer: bytes sent minus bytes lost, a sample a
+/// second. The best second of the last five, since while the relay skips
+/// video it sends less than the link could carry.
+#[derive(Default)]
+struct Throughput {
+    last: Option<u64>,
+    secs: std::collections::VecDeque<u64>,
+}
+
+impl Throughput {
+    /// Call once a second; returns kbit/s (0 until there are two samples).
+    fn sample(&mut self, conn: &quinn::Connection) -> u64 {
+        let s = conn.stats();
+        let delivered = s.udp_tx.bytes.saturating_sub(s.path.lost_bytes);
+        if let Some(prev) = self.last.replace(delivered) {
+            self.secs.push_back(delivered.saturating_sub(prev) * 8 / 1000);
+            if self.secs.len() > 5 {
+                self.secs.pop_front();
+            }
+        }
+        self.secs.iter().copied().max().unwrap_or(0)
     }
 }
 

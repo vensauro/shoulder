@@ -113,7 +113,12 @@ pub enum HostEvent {
         /// friend watching can't decode that one.
         best: Codec,
         fps: u32,
+        /// The bitrate it encodes at now.
         mbps: f64,
+        /// The bitrate chosen. `mbps` is lower while a friend's connection (or
+        /// the upload) can't carry it, and `lowered` says why.
+        chosen_mbps: f64,
+        lowered: Option<String>,
         detail: Option<String>,
     },
     Audio(std::result::Result<String, String>),
@@ -156,7 +161,7 @@ fn print_event(e: HostEvent) {
                 );
             }
         }
-        HostEvent::Capture { encoder, codec, best, fps, mbps, detail } => {
+        HostEvent::Capture { encoder, codec, best, fps, mbps, chosen_mbps, lowered, detail } => {
             if let Some(d) = detail {
                 println!("  capture: {d}");
             }
@@ -165,8 +170,12 @@ fn print_event(e: HostEvent) {
             } else {
                 String::new()
             };
+            let lowered = match lowered {
+                Some(w) => format!(" (of {chosen_mbps:.1}: {w})"),
+                None => String::new(),
+            };
             println!(
-                "  encoder: {encoder} {}{why}  ·  {fps} fps  ·  {mbps:.1} Mbps  ·  Ctrl+C to stop\n",
+                "  encoder: {encoder} {}{why}  ·  {fps} fps  ·  {mbps:.1} Mbps{lowered}  ·  Ctrl+C to stop\n",
                 codec.label()
             );
         }
@@ -266,11 +275,15 @@ impl CaptureProc {
     }
 }
 
-/// The codec the capture should use. Changing it stops the running ffmpeg;
-/// the capture thread then starts one with the new codec.
+/// The codec and bitrate the capture should use. Changing either stops the
+/// running ffmpeg; the capture thread then starts one with the new settings.
 struct CodecChoice {
     want: std::sync::Mutex<Codec>,
-    /// Set when ffmpeg was stopped on purpose, to change the codec.
+    /// Bits per second to encode at now (see [`Adapt`]).
+    bitrate: std::sync::atomic::AtomicU64,
+    /// Why `bitrate` is below the chosen one, when it is.
+    lowered: std::sync::Mutex<Option<String>>,
+    /// Set when ffmpeg was stopped on purpose, to change the codec or bitrate.
     switching: std::sync::atomic::AtomicBool,
     /// `--codec`, unless auto.
     forced: Option<Codec>,
@@ -325,6 +338,181 @@ impl CodecChoice {
         self.switching.store(true, std::sync::atomic::Ordering::SeqCst);
         proc.interrupt();
     }
+
+    fn bitrate(&self) -> u64 {
+        self.bitrate.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set_bitrate(&self, bps: u64, lowered: Option<String>, proc: &CaptureProc) {
+        *self.lowered.lock().unwrap() = lowered;
+        self.bitrate.store(bps, std::sync::atomic::Ordering::SeqCst);
+        self.switching.store(true, std::sync::atomic::Ordering::SeqCst);
+        proc.interrupt();
+    }
+
+    /// The settings for the next ffmpeg; clears a pending switch.
+    fn apply(&self, opts: &mut Opts) {
+        opts.codec = self.take();
+        opts.bitrate = self.bitrate();
+    }
+}
+
+/// Keeps the bitrate within what everyone watching can receive.
+///
+/// When a viewer's link is narrower than the bitrate, the relay keeps skipping
+/// video for them (a few seconds of smooth video, then a jump), and no
+/// congestion control can fix that: only sending less can. The relay says
+/// when it skips for someone; a couple of such notices step the bitrate down,
+/// and a while without any steps it back up toward the chosen one. Each change
+/// restarts the encoder, so changes are spaced out, and a step up that brings
+/// the trouble straight back makes the next one wait longer.
+struct Adapt {
+    chosen: u64,
+    floor: u64,
+    target: u64,
+    last_change: Option<Instant>,
+    /// Recent notices, since the last change settled.
+    notices: Vec<Instant>,
+    last_notice: Option<Instant>,
+    /// The last step up, while it is still on probation.
+    raised_at: Option<Instant>,
+    /// How long things must stay fine before a step up.
+    up_wait: Duration,
+    /// The bitrate that last proved too much, and when: steps up stop short
+    /// of it for a while.
+    ceiling: Option<(u64, Instant)>,
+}
+
+impl Adapt {
+    const DOWN: f64 = 0.7;
+    const UP: f64 = 1.15;
+    /// At least this between two changes.
+    const SPACING: Duration = Duration::from_secs(10);
+    /// Notices this soon after a change are the restart itself settling.
+    const SETTLE: Duration = Duration::from_secs(3);
+    /// Notices that count together.
+    const WINDOW: Duration = Duration::from_secs(20);
+    const UP_WAIT: Duration = Duration::from_secs(20);
+    const UP_WAIT_MAX: Duration = Duration::from_secs(160);
+    /// A step up followed by trouble within this was one step too far.
+    const PROBATION: Duration = Duration::from_secs(30);
+    /// A step up that held this long resets the wait.
+    const HELD: Duration = Duration::from_secs(60);
+    /// How long a bitrate that was too much stays out of reach.
+    const CEILING: Duration = Duration::from_secs(300);
+
+    fn new(chosen: u64) -> Self {
+        Adapt {
+            chosen,
+            floor: (chosen / 4).max(250_000).min(chosen),
+            target: chosen,
+            last_change: None,
+            notices: Vec::new(),
+            last_notice: None,
+            raised_at: None,
+            up_wait: Self::UP_WAIT,
+            ceiling: None,
+        }
+    }
+
+    fn spaced(&self, now: Instant) -> bool {
+        self.last_change.is_none_or(|t| now.duration_since(t) >= Self::SPACING)
+    }
+
+    fn set(&mut self, now: Instant, bps: u64) -> Option<u64> {
+        // Round to 100 kbit/s, and stay in range.
+        let bps = ((bps + 50_000) / 100_000 * 100_000).clamp(self.floor, self.chosen);
+        if bps == self.target {
+            return None;
+        }
+        self.target = bps;
+        self.last_change = Some(now);
+        self.notices.clear();
+        Some(bps)
+    }
+
+    /// Video had to be skipped for someone; `kbps` is about what gets through
+    /// to them. Returns the new bitrate if it changes.
+    fn notice(&mut self, now: Instant, kbps: Option<u32>) -> Option<u64> {
+        self.last_notice = Some(now);
+        let settled = self.last_change.map(|t| t + Self::SETTLE);
+        if settled.is_some_and(|s| now < s) {
+            return None;
+        }
+        if self.raised_at.take().is_some_and(|t| now.duration_since(t) < Self::PROBATION) {
+            self.up_wait = (self.up_wait * 2).min(Self::UP_WAIT_MAX);
+        }
+        self.notices.retain(|t| now.duration_since(*t) < Self::WINDOW && settled.is_none_or(|s| *t >= s));
+        self.notices.push(now);
+        if self.notices.len() < 2 || !self.spaced(now) || self.target <= self.floor {
+            return None;
+        }
+        let mut down = self.target as f64 * Self::DOWN;
+        if let Some(k) = kbps.filter(|k| *k > 0) {
+            // Aim under what gets through (sound and overhead ride along too),
+            // but no more than halve at once: the measure may be low.
+            down = down.min(k as f64 * 1000.0 * 0.85).max(self.target as f64 * 0.5);
+        }
+        let too_much = self.target;
+        let r = self.set(now, down as u64);
+        if r.is_some() {
+            self.ceiling = Some((too_much, now));
+        }
+        r
+    }
+
+    /// Called every second or so: a step up after a quiet while.
+    fn tick(&mut self, now: Instant) -> Option<u64> {
+        if self.raised_at.is_some_and(|t| now.duration_since(t) >= Self::HELD) {
+            self.raised_at = None;
+            self.up_wait = Self::UP_WAIT;
+        }
+        let quiet = |t: Option<Instant>| t.is_none_or(|t| now.duration_since(t) >= self.up_wait);
+        if self.target >= self.chosen || !quiet(self.last_notice) || !quiet(self.last_change) || !self.spaced(now) {
+            return None;
+        }
+        let mut up = (self.target as f64 * Self::UP) as u64;
+        if let Some((c, at)) = self.ceiling {
+            if now.duration_since(at) < Self::CEILING {
+                up = up.min(c * 95 / 100 / 100_000 * 100_000);
+            } else {
+                self.ceiling = None;
+            }
+        }
+        if up <= self.target {
+            return None;
+        }
+        let r = self.set(now, up);
+        if r.is_some() {
+            self.raised_at = Some(now);
+        }
+        r
+    }
+
+    /// Nobody is watching: back to the chosen bitrate (no one sees the restart).
+    fn nobody(&mut self, now: Instant) -> Option<u64> {
+        self.raised_at = None;
+        self.up_wait = Self::UP_WAIT;
+        self.last_notice = None;
+        self.ceiling = None;
+        if self.target == self.chosen {
+            return None;
+        }
+        self.target = self.chosen;
+        self.last_change = Some(now);
+        self.notices.clear();
+        Some(self.chosen)
+    }
+}
+
+/// Something the bitrate should follow.
+enum Notice {
+    /// The relay skipped video for this viewer.
+    Struggling { nick: String, kbps: Option<u32> },
+    /// Our own upload can't keep up.
+    Upload,
+    /// How many are watching.
+    Viewers(usize),
 }
 
 /// Better codecs come first in [`Codec::ALL`].
@@ -377,12 +565,17 @@ async fn session(
     stats_every: Duration,
     paused: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
+    // What the bitrate should follow (see `Adapt`).
+    let (notice_tx, mut notice_rx) = mpsc::unbounded_channel::<Notice>();
     // Everything but the regular statistics goes to the diagnostic log too.
     let report: Report = {
-        let inner = report;
+        let (inner, notice_tx) = (report, notice_tx.clone());
         Arc::new(move |e: HostEvent| {
             if !matches!(e, HostEvent::Sending { .. }) {
                 crate::diag!("host", "{e:?}");
+            }
+            if matches!(e, HostEvent::Slow) {
+                let _ = notice_tx.send(Notice::Upload);
             }
             inner(e)
         })
@@ -467,6 +660,7 @@ async fn session(
         protected: password.is_some(),
         viewer_nick: None,
         codecs: None,
+        adapts: true,
     })
     .await?;
     match read_msg::<ServerMsg>(&mut crecv).await? {
@@ -489,6 +683,8 @@ async fn session(
     }
     let choice = Arc::new(CodecChoice {
         want: std::sync::Mutex::new(Codec::H264),
+        bitrate: bitrate.into(),
+        lowered: Default::default(),
         switching: Default::default(),
         forced,
         encodable: std::sync::Mutex::new(encodable),
@@ -527,7 +723,7 @@ async fn session(
     if detail.is_none() {
         detail = window.map(|w| format!("window: {}", w.title));
     }
-    opts.codec = choice.take();
+    choice.apply(&mut opts);
     let mut child = source.spawn(encoder, &opts).await?;
     let stdout = child.stdout.take().context("ffmpeg stdout")?;
     let proc = CaptureProc::default();
@@ -535,17 +731,19 @@ async fn session(
     let _reap = Reap(proc.clone());
     let capture_event = {
         let (choice, detail) = (choice.clone(), detail.clone());
-        let (fps, mbps) = (a.fps, bitrate as f64 / 1e6);
-        move |codec: Codec| HostEvent::Capture {
+        let fps = a.fps;
+        move |o: &Opts| HostEvent::Capture {
             encoder: encoder.name(),
-            codec,
+            codec: o.codec,
             best: choice.best(),
             fps,
-            mbps,
+            mbps: o.bitrate as f64 / 1e6,
+            chosen_mbps: bitrate as f64 / 1e6,
+            lowered: (o.bitrate < bitrate).then(|| choice.lowered.lock().unwrap().clone()).flatten(),
             detail: detail.clone(),
         }
     };
-    report(capture_event(opts.codec));
+    report(capture_event(&opts));
     let (vtx, mut vrx) = mpsc::channel::<Vec<u8>>(SEND_QUEUE);
     // How long each network write of a video frame takes (for the log).
     let writes = Arc::new(crate::diag::Timer::default());
@@ -568,16 +766,20 @@ async fn session(
                     break String::new();
                 }
                 if choice.switching.load(std::sync::atomic::Ordering::SeqCst) {
-                    // Stopped on purpose: start again right away with the new codec.
-                    opts.codec = choice.take();
+                    // Stopped on purpose: start again right away with the new codec or bitrate.
+                    choice.apply(&mut opts);
                     match rt.block_on(source.spawn(encoder, &opts)) {
                         Ok(mut c) => {
                             stdout = c.stdout.take().expect("piped");
                             proc.set(c);
-                            report(capture_event(opts.codec));
+                            if choice.switching.load(std::sync::atomic::Ordering::SeqCst) {
+                                // Changed again while this one started.
+                                proc.interrupt();
+                            }
+                            report(capture_event(&opts));
                             continue;
                         }
-                        Err(e) => break format!("could not change the video codec: {e:#}"),
+                        Err(e) => break format!("could not change the video codec or bitrate: {e:#}"),
                     }
                 }
                 let why = match r {
@@ -611,12 +813,12 @@ async fn session(
                     report(HostEvent::Restarted(why));
                 }
                 std::thread::sleep(Duration::from_millis(500));
-                opts.codec = choice.take();
+                choice.apply(&mut opts);
                 match rt.block_on(source.spawn(encoder, &opts)) {
                     Ok(mut c) => {
                         stdout = c.stdout.take().expect("piped");
                         proc.set(c);
-                        report(capture_event(opts.codec));
+                        report(capture_event(&opts));
                     }
                     Err(e) => break format!("could not restart the screen capture: {e:#}"),
                 }
@@ -707,7 +909,10 @@ async fn session(
         let report = report.clone();
         async move {
             let on_msg = |m: ServerMsg| {
-                if let ServerMsg::Viewers { n, joined, left, codecs } = m {
+                if let ServerMsg::Struggling { nick, kbps } = m {
+                    let _ = notice_tx.send(Notice::Struggling { nick, kbps });
+                } else if let ServerMsg::Viewers { n, joined, left, codecs } = m {
+                    let _ = notice_tx.send(Notice::Viewers(n));
                     report(HostEvent::Viewers(n));
                     if let Some(nick) = joined {
                         report(HostEvent::ViewerJoined(nick));
@@ -733,6 +938,65 @@ async fn session(
         }
     };
 
+    // Lowers the bitrate while someone can't receive it, and raises it again.
+    let adapter = {
+        let (choice, proc) = (choice.clone(), proc.clone());
+        async move {
+            let mut adapt = Adapt::new(bitrate);
+            let mut why: Option<String> = None;
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                let now = Instant::now();
+                let change = tokio::select! {
+                    n = notice_rx.recv() => match n {
+                        None => break,
+                        Some(Notice::Struggling { nick, kbps }) => {
+                            crate::diag!(
+                                "host",
+                                "the server had to skip video for {nick}{}",
+                                kbps.map(|k| format!(" (about {k} kbit/s get through)")).unwrap_or_default()
+                            );
+                            let r = adapt.notice(now, kbps);
+                            if r.is_some() {
+                                why = Some(if nick == "(preview)" {
+                                    "the preview's connection is slow".into()
+                                } else {
+                                    format!("{nick}'s connection is slow")
+                                });
+                            }
+                            r
+                        }
+                        Some(Notice::Upload) => {
+                            let r = adapt.notice(now, None);
+                            if r.is_some() {
+                                why = Some("your upload is too slow".into());
+                            }
+                            r
+                        }
+                        Some(Notice::Viewers(0)) => adapt.nobody(now),
+                        Some(Notice::Viewers(_)) => None,
+                    },
+                    _ = tick.tick() => adapt.tick(now),
+                };
+                if let Some(bps) = change {
+                    let old = choice.bitrate();
+                    let lowered = (bps < bitrate).then(|| why.clone()).flatten();
+                    crate::diag!(
+                        "host",
+                        "bitrate {:.1} -> {:.1} Mbps (chosen {:.1}){}",
+                        old as f64 / 1e6,
+                        bps as f64 / 1e6,
+                        bitrate as f64 / 1e6,
+                        lowered.as_ref().map(|w| format!(": {w}")).unwrap_or_default()
+                    );
+                    choice.set_bitrate(bps, lowered, &proc);
+                }
+            }
+            std::future::pending::<()>().await;
+            anyhow::Ok(())
+        }
+    };
+
     // Our side of the link to the server, every 2 s.
     let net = {
         let conn = conn.clone();
@@ -749,6 +1013,7 @@ async fn session(
         _ = net => Ok(()),
         r = audio => r,
         r = switcher => r,
+        r = adapter => r,
         r = control => r.and(Err(anyhow!("the server closed the connection"))),
         m = done_rx => Err(anyhow!(m.unwrap_or_default())),
         _ = conn.closed() => Err(anyhow!("lost the connection to the server")),
@@ -1042,5 +1307,64 @@ mod tests {
         assert_eq!(super::parse_bitrate("12").unwrap(), 12_000_000);
         assert!(super::parse_bitrate("1").is_ok());
         assert!(super::parse_bitrate("0").is_err());
+    }
+
+    #[test]
+    fn adapt_steps_down_then_back_up() {
+        use super::Adapt;
+        use std::time::{Duration, Instant};
+        let s = |n: u64| Duration::from_secs(n);
+        let t0 = Instant::now();
+        let mut a = Adapt::new(6_000_000);
+        // One skip alone changes nothing; a second soon after steps down,
+        // aiming under what gets through.
+        assert_eq!(a.notice(t0, Some(4000)), None);
+        assert_eq!(a.notice(t0 + s(4), Some(4000)), Some(3_400_000));
+        // Skips while the restart settles, or too soon after, don't count yet.
+        assert_eq!(a.notice(t0 + s(5), None), None);
+        assert_eq!(a.notice(t0 + s(8), None), None);
+        assert_eq!(a.notice(t0 + s(10), None), None);
+        assert_eq!(a.notice(t0 + s(15), None), Some(2_400_000));
+        // Never below a quarter of the chosen bitrate.
+        let mut t = t0 + s(15);
+        for _ in 0..10 {
+            t += s(11);
+            a.notice(t, None);
+            t += s(1);
+            a.notice(t, None);
+        }
+        assert_eq!(a.target, 1_500_000);
+        // Quiet for 20 s: up, but short of 1.7, which was too much just now.
+        assert_eq!(a.tick(t + s(10)), None);
+        t += s(20);
+        assert_eq!(a.tick(t), Some(1_600_000));
+        // Trouble right after a step up: the next one waits twice as long.
+        t += s(5);
+        a.notice(t, None);
+        assert_eq!(a.tick(t + s(21)), None);
+        // And none goes past the ceiling until it is forgotten.
+        assert_eq!(a.tick(t + s(40)), None);
+        let (_, set_at) = a.ceiling.unwrap();
+        t = set_at + Adapt::CEILING;
+        assert_eq!(a.tick(t), Some(1_800_000));
+        // Up to the chosen bitrate and no further.
+        for _ in 0..20 {
+            t += s(200);
+            a.tick(t);
+        }
+        assert_eq!(a.target, 6_000_000);
+        assert_eq!(a.tick(t + s(500)), None);
+    }
+
+    #[test]
+    fn adapt_resets_when_nobody_watches() {
+        use super::Adapt;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut a = Adapt::new(8_000_000);
+        a.notice(t0, None);
+        assert_eq!(a.notice(t0 + Duration::from_secs(2), None), Some(5_600_000));
+        assert_eq!(a.nobody(t0 + Duration::from_secs(3)), Some(8_000_000));
+        assert_eq!(a.nobody(t0 + Duration::from_secs(4)), None);
     }
 }
