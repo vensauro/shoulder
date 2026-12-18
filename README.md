@@ -239,6 +239,11 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
   texture directly on Windows and Linux); it is shrunk to the window's size first.
 - Codec choice and lag recovery need the server to run this version; with an older server
   everything still works, in H.264.
+- If the picture stutters, look at the diagnostic log (**Settings → Open logs folder**; the files are
+  in `%APPDATA%\shoulder\logs` or `~/.config/shoulder/logs`, one per run, the last 10 kept). Each
+  stage writes a line a second (encoder, send queue, arrival, decoder, window) and a line for every
+  frame dropped, with why. Times are UTC, so a host's and a viewer's logs line up. A server writes
+  its drops to its own output (`docker logs`).
 - If something misbehaves, run with `SHOULDER_LOG=info` to see what the app and GPUI are doing.
 
 ## Files
