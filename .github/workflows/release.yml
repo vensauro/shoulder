@@ -78,6 +78,6 @@ jobs:
           files: dist/*
           generate_release_notes: true
           body: |
-            **Windows:** download `shoulder-windows-x86_64.exe` and double-click it. Needs ffmpeg: `winget install Gyan.FFmpeg`.
+            **Windows:** download `shoulder-windows-x86_64.exe` and double-click it. If ffmpeg is missing, the app offers to download it.
             **Linux:** download `shoulder-linux-x86_64`, `chmod +x` it and run it. Needs ffmpeg (and, to host on Wayland, GStreamer's PipeWire plugin; see the README).
             **Server:** `shoulder-server-linux-x86_64` is the relay alone (`shoulder serve`), for a VPS. Or use the Dockerfile in `deploy/`.

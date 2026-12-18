@@ -36,6 +36,8 @@ mod wayland;
 mod pipewire;
 #[cfg(all(feature = "client", windows))]
 mod win;
+#[cfg(all(feature = "client", windows))]
+mod getffmpeg;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -65,6 +67,9 @@ enum Cmd {
     /// Show which hardware video encoders work on this computer.
     #[cfg(feature = "client")]
     Encoders,
+    /// Download ffmpeg into the app's folder (the app offers this too).
+    #[cfg(all(feature = "client", windows))]
+    GetFfmpeg,
     /// List the monitors (for --monitor) and the apps playing sound (for --audio-only/--audio-except).
     #[cfg(feature = "client")]
     Devices,
@@ -126,6 +131,17 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "client")]
         Some(Cmd::Encoders) => capture::print_encoders(),
+        #[cfg(all(feature = "client", windows))]
+        Some(Cmd::GetFfmpeg) => {
+            use std::io::Write;
+            println!("Downloading ffmpeg (about {} MB)...", getffmpeg::SIZE_MB);
+            let path = getffmpeg::download(|b| {
+                print!("\r{} MB", b / 1_000_000);
+                let _ = std::io::stdout().flush();
+            })?;
+            println!("\rffmpeg is ready: {}", path.display());
+            Ok(())
+        }
         #[cfg(feature = "client")]
         Some(Cmd::Devices) => {
             let screens = capture::screens();

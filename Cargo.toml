@@ -54,6 +54,8 @@ mimalloc = { version = "0.1", default-features = false, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"], optional = true }
 libc = { version = "0.2", optional = true }
+# The window backends are opt-in: without them the app runs but never opens a window.
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"], optional = true }
 
 # Per-app audio capture (process loopback), audio sessions and the monitor list.
 [target.'cfg(windows)'.dependencies]
