@@ -162,6 +162,13 @@ struct PlayBuf {
 
 pub struct Player {
     buf: Arc<Mutex<PlayBuf>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 const TARGET_MS: usize = 40;
@@ -176,6 +183,8 @@ impl Player {
             prev: [0.0; 2],
             primed: false,
         }));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
         let (rtx, rrx) = std::sync::mpsc::channel::<Result<()>>();
         let b = buf.clone();
         std::thread::spawn(move || {
@@ -199,10 +208,10 @@ impl Player {
             match setup() {
                 Ok(stream) => {
                     let _ = rtx.send(Ok(()));
-                    let _keep = stream;
-                    loop {
-                        std::thread::park();
+                    while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::park_timeout(std::time::Duration::from_millis(200));
                     }
+                    drop(stream);
                 }
                 Err(e) => {
                     let _ = rtx.send(Err(e));
@@ -210,7 +219,7 @@ impl Player {
             }
         });
         rrx.recv()??;
-        Ok(Arc::new(Player { buf }))
+        Ok(Arc::new(Player { buf, stop }))
     }
 
     /// Queues interleaved stereo PCM recorded at `in_rate`, resampling linearly.

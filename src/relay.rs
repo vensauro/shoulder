@@ -52,8 +52,10 @@ pub async fn serve(a: ServeArgs) -> Result<()> {
         });
     let server_link = crate::link::Link::server(&public, &id.fp);
     println!("shoulder relay listening on UDP {}", a.listen);
-    println!("\nHosts use it with:\n\n  shoulder host --server \"{server_link}\"{}\n",
-        if a.password.is_some() { " --password <password>" } else { "" });
+    println!(
+        "\nServer address (type it once in the shoulder app): {public}\n\nHost with:\n\n  shoulder host --nick <your-nick> --server \"{server_link}\"{}\n",
+        if a.password.is_some() { " --server-password <password>" } else { "" }
+    );
     if a.password.is_none() {
         eprintln!("warning: no --password, so anyone who can reach this server can create rooms");
     }
@@ -80,6 +82,7 @@ struct Room {
     viewers: HashMap<u64, ViewerSlot>,
     /// Latest codec config, sent to each viewer before its first keyframe.
     config: Option<Rec>,
+    protected: bool,
 }
 
 struct HostSlot {
@@ -203,17 +206,17 @@ impl Relay {
     async fn handle(self: Arc<Self>, inc: quinn::Incoming) -> Result<()> {
         let conn = inc.await?;
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let Some(ClientMsg::Hello { v, room, role, host_token, password }) =
+        let Some(ClientMsg::Hello { v, room, role, host_token, password, protected }) =
             read_msg::<ClientMsg>(&mut recv).await?
         else {
             bail!("no hello");
         };
         let refuse = if v != PROTO_VERSION {
             Some(format!("version mismatch: server speaks v{PROTO_VERSION}, you speak v{v}; update shoulder"))
-        } else if !valid_room(&room) {
-            Some("invalid room name".to_string())
+        } else if !valid_nick(&room) {
+            Some("invalid nick".to_string())
         } else if self.only_room.as_ref().is_some_and(|o| *o != room) {
-            Some("no such room".to_string())
+            Some(format!("nobody called {room} is hosting here"))
         } else {
             None
         };
@@ -235,7 +238,7 @@ impl Relay {
                     let th: [u8; 32] = Sha256::digest(token.as_bytes()).into();
                     let current = r.token_hash;
                     match current {
-                        Some(h) if h != th => Err("this room belongs to another host".into()),
+                        Some(h) if h != th => Err(format!("someone else is already live as {room}")),
                         Some(_) => Ok(()),
                         None if self.password.is_some() && password != self.password => {
                             Err("wrong server password".into())
@@ -250,8 +253,9 @@ impl Relay {
                             old.conn.close(1u32.into(), b"another host connection replaced this one");
                         }
                         let _ = ctx.send(ServerMsg::Welcome);
+                        r.protected = protected;
                         r.host = Some(HostSlot { id, ctrl: ctx.clone(), conn: conn.clone() });
-                        r.broadcast(ServerMsg::HostOnline);
+                        r.broadcast(ServerMsg::HostOnline { protected });
                         r.tell_host_count();
                     })
                 }
@@ -261,7 +265,7 @@ impl Relay {
                     viewer_rx = Some((vrx, arx));
                     let _ = ctx.send(ServerMsg::Welcome);
                     let _ = ctx.send(if r.host.is_some() {
-                        ServerMsg::HostOnline
+                        ServerMsg::HostOnline { protected: r.protected }
                     } else {
                         ServerMsg::HostOffline
                     });

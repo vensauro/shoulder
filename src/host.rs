@@ -1,37 +1,46 @@
-//! `shoulder host`: capture, encode, encrypt and send.
+//! `shoulder host`: capture, encode, encrypt and send under a nick.
 
 use crate::capture::{self, Opts};
-use crate::crypto::{random_bytes, Sealer};
-use crate::link::{with_port, Link};
+use crate::config::{Config, Server};
+use crate::crypto::{random_bytes, room_key, Sealer};
+use crate::link::with_port;
 use crate::proto::*;
 use crate::relay::Relay;
 use crate::{audio, flv, tls};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
-use rand::Rng;
 use std::io::BufReader;
 use std::net::SocketAddr;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, error::TrySendError};
 
 #[derive(Args, Debug)]
 pub struct HostArgs {
-    /// Relay server link printed by `shoulder serve`. Without it, this computer is the server.
+    /// Your nick: friends type it to watch you. Default: the last one used, or your user name
+    #[arg(long)]
+    pub nick: Option<String>,
+    /// Password for this stream. With one, the video is end-to-end encrypted: not even
+    /// the server can see it. Friends type it once.
+    #[arg(long, env = "SHOULDER_ROOM_PASSWORD")]
+    pub password: Option<String>,
+    /// Server to stream through (address, e.g. play.example.com). Default: the saved one.
+    /// Use --local to make this computer the server instead
     #[arg(long)]
     pub server: Option<String>,
-    /// Password of the relay server, if it has one
-    #[arg(long, env = "SHOULDER_PASSWORD")]
-    pub password: Option<String>,
-    /// UDP address to listen on when this computer is the server
+    /// Password the server requires to host on it (if its owner set one)
+    #[arg(long, env = "SHOULDER_SERVER_PASSWORD")]
+    pub server_password: Option<String>,
+    /// Be the server yourself (friends connect straight to this computer)
+    #[arg(long)]
+    pub local: bool,
+    /// UDP address to listen on with --local
     #[arg(long, default_value = "0.0.0.0:4433")]
     pub listen: SocketAddr,
-    /// Address friends use to reach you (public IP, domain or Tailscale IP). Default: your LAN IP
+    /// With --local: the address friends use to reach you (public IP, domain or Tailscale IP)
     #[arg(long)]
     pub public: Option<String>,
-    /// Room name. Reusing a name keeps the same link between sessions. Default: random
-    #[arg(long)]
-    pub room: Option<String>,
     /// Frames per second
     #[arg(long, default_value_t = 60)]
     pub fps: u32,
@@ -47,6 +56,9 @@ pub struct HostArgs {
     /// Video encoder: auto, nvenc, amf, qsv, vaapi or x264
     #[arg(long, default_value = "auto")]
     pub encoder: String,
+    /// Linux: how to capture the screen: auto, wayland (portal) or x11
+    #[arg(long, default_value = "auto")]
+    pub capture: String,
     /// X11 display to capture (Linux). Default: $DISPLAY
     #[arg(long)]
     pub display: Option<String>,
@@ -60,19 +72,47 @@ pub struct HostArgs {
 
 pub async fn run(a: HostArgs) -> Result<()> {
     let bitrate = parse_bitrate(&a.bitrate)?;
+    let cfg = Config::load();
+    let nick = a
+        .nick
+        .as_deref()
+        .map(normalize_nick)
+        .or(cfg.host_nick.clone())
+        .or_else(default_nick)
+        .context("choose a nick with --nick")?;
+    if !valid_nick(&nick) {
+        bail!("nicks use 2-32 lowercase letters, digits, - or _ (got {nick:?})");
+    }
+    let token = cfg.host_tokens.get(&nick).cloned().unwrap_or_else(|| hex::encode(random_bytes::<16>()));
+    {
+        let (n, t) = (nick.clone(), token.clone());
+        Config::update(|c| {
+            c.host_nick = Some(n.clone());
+            c.host_tokens.insert(n, t);
+        })?;
+    }
     let encoder = tokio::task::block_in_place(|| capture::pick(&a.encoder))?;
-    let (room, key, token) = room_secrets(a.room.as_deref())?;
+    let password = a.password.clone().filter(|p| !p.is_empty());
+    let key = {
+        let (n, p) = (nick.clone(), password.clone());
+        tokio::task::spawn_blocking(move || room_key(&n, p.as_deref())).await?
+    };
 
-    // Either connect to a relay somewhere else, or run one in this process.
-    let (connect_addr, public_addr, fp, _local_relay) = match &a.server {
+    // Stream through a server, or be the server.
+    let server_text = if a.local { None } else { a.server.clone().or(cfg.default_server()) };
+    let (server, friends_server, _local_ep) = match server_text {
         Some(s) => {
-            let l = Link::parse(s).context("--server must be the link printed by `shoulder serve`")?;
-            (l.addr.clone(), l.addr.clone(), l.fp, None)
+            let srv = Server::parse(&s)?;
+            if a.server.is_some() {
+                Config::update(|c| c.server = Some(s.clone()))?;
+            }
+            let shown = srv.display();
+            (srv, shown, None)
         }
         None => {
             let id = tls::load_or_create(&tls::data_dir().join("host"))?;
             let ep = tls::server_endpoint(&id, a.listen)?;
-            tokio::spawn(Relay::new(None, Some(room.clone())).run(ep.clone()));
+            tokio::spawn(Relay::new(None, Some(nick.clone())).run(ep.clone()));
             let port = a.listen.port();
             let public = match &a.public {
                 Some(p) => with_port(p, port),
@@ -86,18 +126,20 @@ pub async fn run(a: HostArgs) -> Result<()> {
             } else {
                 a.listen.to_string()
             };
-            (local, public, id.fp, Some(ep))
+            let shown = Server { addr: public, fp: None }.display();
+            (Server { addr: local, fp: Some(id.fp) }, shown, Some(ep))
         }
     };
 
-    let (_ep, conn) = tls::connect(&connect_addr, fp).await?;
+    let (_ep, conn) = server.connect().await?;
     let (mut csend, mut crecv) = conn.open_bi().await?;
     write_msg(&mut csend, &ClientMsg::Hello {
         v: PROTO_VERSION,
-        room: room.clone(),
+        room: nick.clone(),
         role: Role::Host,
         host_token: Some(token),
-        password: a.password.clone(),
+        password: a.server_password.clone(),
+        protected: password.is_some(),
     })
     .await?;
     match read_msg::<ServerMsg>(&mut crecv).await? {
@@ -106,35 +148,44 @@ pub async fn run(a: HostArgs) -> Result<()> {
         other => bail!("unexpected answer from the server: {other:?}"),
     }
 
-    let link = Link::viewer(&public_addr, &room, &key, &fp);
-    println!("\n  Live. Send this link to your friends:\n\n    {link}\n");
-    println!("  They watch with:  shoulder watch \"{link}\"\n");
-    if a.server.is_none() && a.public.is_none() {
+    println!("\n  You're live as \"{nick}\".\n");
+    println!("  Friends open shoulder and type:  {nick}");
+    println!("  Server (first time only):        {friends_server}");
+    if password.is_some() {
+        println!("  Password:                        the one you chose (video is end-to-end encrypted)");
+    }
+    println!("\n  Or from a terminal:  shoulder watch {nick} --server {friends_server}\n");
+    if a.local && a.public.is_none() {
         println!(
-            "  This link works on your local network. For friends elsewhere, forward UDP port {}\n  \
-             to this PC and run with --public <your public IP>, or use Tailscale/ZeroTier and\n  \
-             --public <that IP>, or run `shoulder serve` on a VPS and use --server.\n",
+            "  {friends_server} only works on your local network. For friends elsewhere, forward UDP\n  \
+             port {} to this PC and use --public <your public IP>, use Tailscale/ZeroTier and\n  \
+             --public <that IP>, or run `shoulder serve` on a VPS.\n",
             a.listen.port()
         );
     }
-    println!("  encoder: {}  ·  {} fps  ·  {:.1} Mbps  ·  Ctrl+C to stop\n",
-        encoder.name(), a.fps, bitrate as f64 / 1e6);
 
-    let sealer = Arc::new(Sealer::new(&key, &room));
+    let sealer = Arc::new(Sealer::new(&key, &nick));
     let mut vstream = conn.open_uni().await?;
     vstream.write_all(&[KIND_VIDEO]).await?;
     let mut astream = conn.open_uni().await?;
     astream.write_all(&[KIND_AUDIO]).await?;
     let _ = astream.set_priority(10);
 
-    let opts = Opts {
+    let mut opts = Opts {
         fps: a.fps,
         bitrate,
         height: a.height,
         monitor: a.monitor,
         display: a.display.clone(),
+        raw_input: None,
     };
-    let mut child = capture::spawn(encoder, &opts)?;
+    let (mut child, _portal) = start_capture(encoder, &mut opts, &a.capture).await?;
+    println!(
+        "  encoder: {}  ·  {} fps  ·  {:.1} Mbps  ·  Ctrl+C to stop\n",
+        encoder.name(),
+        a.fps,
+        bitrate as f64 / 1e6
+    );
     let stdout = child.stdout.take().context("ffmpeg stdout")?;
     let (vtx, mut vrx) = mpsc::channel::<Vec<u8>>(16);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<String>();
@@ -205,6 +256,46 @@ pub async fn run(a: HostArgs) -> Result<()> {
     conn.close(0u32.into(), b"host stopped");
     tokio::time::sleep(Duration::from_millis(100)).await;
     result
+}
+
+/// Starts ffmpeg; on a Linux Wayland session, behind the screen-cast portal.
+/// The second value keeps the portal capture alive.
+async fn start_capture(
+    encoder: capture::Encoder,
+    opts: &mut Opts,
+    mode: &str,
+) -> Result<(std::process::Child, Option<Box<dyn std::any::Any + Send>>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let wayland = match mode {
+            "auto" => crate::wayland::is_wayland_session() && opts.display.is_none(),
+            "wayland" | "portal" => true,
+            "x11" => false,
+            other => bail!("--capture must be auto, wayland or x11 (got {other:?})"),
+        };
+        if wayland {
+            let mut cap = crate::wayland::start(opts.fps, opts.height).await?;
+            opts.raw_input = Some((cap.width, cap.height));
+            let frames = cap.gst.stdout.take().context("gst stdout")?;
+            let child = capture::spawn(encoder, opts, Stdio::from(frames))?;
+            println!("  capture: Wayland portal, {}x{}", cap.width, cap.height);
+            return Ok((child, Some(Box::new(cap))));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if mode != "auto" {
+        eprintln!("  (--capture only matters on Linux)");
+    }
+    Ok((capture::spawn(encoder, opts, Stdio::null())?, None))
+}
+
+fn default_nick() -> Option<String> {
+    let u = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).ok()?;
+    let n: String = normalize_nick(&u)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    valid_nick(&n).then_some(n)
 }
 
 /// Reads ffmpeg's FLV output, seals each frame and queues it for sending.
@@ -291,37 +382,6 @@ fn parse_bitrate(s: &str) -> Result<u64> {
         bail!("bitrate {s} is out of range (250k to 200M)");
     }
     Ok(bps as u64)
-}
-
-/// Room name, room key and host token. A named room keeps its secrets on disk
-/// so its link stays the same.
-fn room_secrets(room: Option<&str>) -> Result<(String, [u8; 32], String)> {
-    let fresh = || (random_bytes::<32>(), hex::encode(random_bytes::<16>()));
-    let Some(room) = room else {
-        let mut rng = rand::thread_rng();
-        const ABC: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
-        let name: String = (0..10).map(|_| ABC[rng.gen_range(0..ABC.len())] as char).collect();
-        let (k, t) = fresh();
-        return Ok((name, k, t));
-    };
-    if !valid_room(room) {
-        bail!("room names may only use letters, digits, - and _ (up to 64)");
-    }
-    let path = tls::data_dir().join("rooms").join(format!("{room}.txt"));
-    if let Ok(s) = std::fs::read_to_string(&path) {
-        let mut it = s.split_whitespace();
-        if let (Some(k), Some(t)) = (it.next(), it.next()) {
-            if let Ok(k) = hex::decode(k) {
-                if let Ok(k) = <[u8; 32]>::try_from(k.as_slice()) {
-                    return Ok((room.to_string(), k, t.to_string()));
-                }
-            }
-        }
-    }
-    let (k, t) = fresh();
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(&path, format!("{} {}\n", hex::encode(k), t))?;
-    Ok((room.to_string(), k, t))
 }
 
 #[cfg(test)]

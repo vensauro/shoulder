@@ -64,9 +64,29 @@ impl Sealer {
                     aad: &self.aad(flags),
                 },
             )
-            .map_err(|_| anyhow!("could not decrypt the video: the link's room key is wrong"))?;
+            .map_err(|_| anyhow!("could not decrypt the video: wrong room password"))?;
         Ok((flags, pt))
     }
+}
+
+/// The room key for a nick. With a password it is stretched with Argon2id, so
+/// the relay (which sees the nick but not the password) cannot cheaply guess it
+/// and the video stays end-to-end encrypted. Without a password anyone who knows
+/// the nick can derive it: the stream is then only protected in transit.
+pub fn room_key(nick: &str, password: Option<&str>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut out = [0u8; 32];
+    match password.filter(|p| !p.is_empty()) {
+        None => out = Sha256::digest(format!("shoulder-open-room:{nick}")).into(),
+        Some(p) => {
+            use argon2::{Algorithm, Argon2, Params, Version};
+            let params = Params::new(64 * 1024, 3, 1, Some(32)).expect("valid params");
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+                .hash_password_into(p.as_bytes(), format!("shoulder-room:{nick}").as_bytes(), &mut out)
+                .expect("argon2");
+        }
+    }
+    out
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {

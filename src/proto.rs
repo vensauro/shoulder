@@ -10,7 +10,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 pub const ALPN: &[u8] = b"shoulder/1";
-pub const PROTO_VERSION: u32 = 1;
+pub const PROTO_VERSION: u32 = 2;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;
@@ -40,6 +40,9 @@ pub enum ClientMsg {
         host_token: Option<String>,
         #[serde(default)]
         password: Option<String>,
+        /// Host only: the room has a password, so viewers need it to decrypt.
+        #[serde(default)]
+        protected: bool,
     },
 }
 
@@ -48,7 +51,7 @@ pub enum ClientMsg {
 pub enum ServerMsg {
     Welcome,
     Error { msg: String },
-    HostOnline,
+    HostOnline { protected: bool },
     HostOffline,
     Viewers { n: usize },
 }
@@ -91,10 +94,15 @@ pub async fn read_msg<T: for<'de> Deserialize<'de>>(
     }
 }
 
-pub fn valid_room(r: &str) -> bool {
-    !r.is_empty()
-        && r.len() <= 64
+/// Nicks double as room names: 2 to 32 lowercase letters, digits, - or _.
+pub fn valid_nick(r: &str) -> bool {
+    (2..=32).contains(&r.len())
         && r
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// Lowercases and trims what someone typed as a nick.
+pub fn normalize_nick(s: &str) -> String {
+    s.trim().trim_start_matches('@').to_lowercase()
 }

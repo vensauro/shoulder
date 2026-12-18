@@ -1,0 +1,16 @@
+# docker compose -f deploy/compose.yaml up -d --build
+services:
+  shoulder:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["--public", "play.example.com"]
+    environment:
+      SHOULDER_PASSWORD: change-me
+    ports:
+      - "4433:4433/udp"
+    volumes:
+      - shoulder-data:/data
+    restart: unless-stopped
+volumes:
+  shoulder-data:

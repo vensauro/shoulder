@@ -1,0 +1,26 @@
+# systemd unit for the relay. Install:
+#   sudo install -m755 shoulder /usr/local/bin/shoulder
+#   sudo cp shoulder-relay.service /etc/systemd/system/
+#   sudo systemctl edit shoulder-relay   # set SHOULDER_PASSWORD and --public (see below)
+#   sudo systemctl enable --now shoulder-relay
+[Unit]
+Description=shoulder relay (screen sharing)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=shoulder
+Environment=SHOULDER_DATA=/var/lib/shoulder
+# Password hosts need to go live on this server:
+Environment=SHOULDER_PASSWORD=change-me
+ExecStart=/usr/local/bin/shoulder serve --listen 0.0.0.0:4433 --public play.example.com
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

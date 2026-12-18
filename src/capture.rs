@@ -122,13 +122,15 @@ pub fn print_encoders() -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)] // `display` is only used on Linux
+#[allow(dead_code)] // some fields are only used on one platform
 pub struct Opts {
     pub fps: u32,
     pub bitrate: u64,
     pub height: Option<u32>,
     pub monitor: u32,
     pub display: Option<String>,
+    /// Linux/Wayland: frames arrive on stdin as raw BGRx of this size.
+    pub raw_input: Option<(u32, u32)>,
 }
 
 #[cfg(windows)]
@@ -192,9 +194,27 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
             .clone()
             .or_else(|| std::env::var("DISPLAY").ok())
             .unwrap_or_else(|| ":0".into());
-        push(&mut a, &[
-            "-f", "x11grab", "-framerate", &fps.to_string(), "-draw_mouse", "1", "-i", &display,
-        ]);
+        let scale = match o.raw_input {
+            // Raw frames piped in from the Wayland portal (already at the target size).
+            Some((w, h)) => {
+                push(&mut a, &[
+                    "-f", "rawvideo", "-pix_fmt", "bgr0", "-video_size", &format!("{w}x{h}"),
+                    "-framerate", &fps.to_string(), "-use_wallclock_as_timestamps", "1", "-i", "pipe:0",
+                ]);
+                None
+            }
+            None => {
+                push(&mut a, &[
+                    "-f", "x11grab", "-framerate", &fps.to_string(), "-draw_mouse", "1", "-i", &display,
+                ]);
+                scale
+            }
+        };
+        let to_yuv = if o.raw_input.is_some() {
+            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p".to_string()
+        } else {
+            to_yuv
+        };
         let s = scale.clone().unwrap_or_default();
         match e {
             Encoder::Vaapi => Some(format!("{s}format=nv12,hwupload")),
@@ -227,14 +247,14 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
     a
 }
 
-pub fn spawn(e: Encoder, o: &Opts) -> Result<Child> {
+pub fn spawn(e: Encoder, o: &Opts, stdin: Stdio) -> Result<Child> {
     let args = ffmpeg_args(e, o);
     if std::env::var_os("SHOULDER_DEBUG").is_some() {
         eprintln!("ffmpeg {}", args.join(" "));
     }
     Command::new(ffmpeg_bin())
         .args(&args)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()

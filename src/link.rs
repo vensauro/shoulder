@@ -1,10 +1,9 @@
-//! `shoulder://host:port/room#k=<room key>&fp=<server cert sha256>` links.
+//! Server addresses and `shoulder://host:port/#fp=<cert sha256>` server links.
 //!
-//! Everything secret sits after `#`. `fp` pins the server's self-signed
-//! certificate, so no certificate authority or domain is needed.
+//! A link pins the server's self-signed certificate up front. A plain address
+//! works too: the certificate is then trusted the first time and remembered.
 
-use anyhow::{anyhow, bail, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use anyhow::{Context, Result, anyhow, bail};
 
 pub const SCHEME: &str = "shoulder://";
 pub const DEFAULT_PORT: u16 = 4433;
@@ -12,8 +11,6 @@ pub const DEFAULT_PORT: u16 = 4433;
 #[derive(Debug, Clone)]
 pub struct Link {
     pub addr: String,
-    pub room: Option<String>,
-    pub key: Option<[u8; 32]>,
     pub fp: [u8; 32],
 }
 
@@ -22,54 +19,26 @@ impl Link {
         let s = s.trim().trim_matches('"');
         let rest = s
             .strip_prefix(SCHEME)
-            .ok_or_else(|| anyhow!("the link must start with {SCHEME}"))?;
+            .ok_or_else(|| anyhow!("a server link starts with {SCHEME}"))?;
         let (main, frag) = rest.split_once('#').unwrap_or((rest, ""));
-        let (addr, room) = main.split_once('/').unwrap_or((main, ""));
+        let addr = main.split('/').next().unwrap_or("");
         if addr.is_empty() {
             bail!("the link has no server address");
         }
-        let addr = with_port(addr, DEFAULT_PORT);
-        let room = room.trim_end_matches('/');
-        let room = (!room.is_empty()).then(|| room.to_string());
-        let (mut key, mut fp) = (None, None);
-        for kv in frag.split('&').filter(|x| !x.is_empty()) {
-            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            match k {
-                "k" => {
-                    let b = B64.decode(v).context("bad room key in the link")?;
-                    key = Some(
-                        <[u8; 32]>::try_from(b.as_slice())
-                            .map_err(|_| anyhow!("the room key must be 32 bytes"))?,
-                    );
-                }
-                "fp" => {
-                    let b = hex::decode(v).context("bad server fingerprint in the link")?;
-                    fp = Some(
-                        <[u8; 32]>::try_from(b.as_slice())
-                            .map_err(|_| anyhow!("the fingerprint must be 32 bytes"))?,
-                    );
-                }
-                _ => {}
-            }
-        }
+        let fp = frag
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("fp="))
+            .ok_or_else(|| anyhow!("the link has no server fingerprint (fp=)"))?;
+        let fp = hex::decode(fp).context("bad server fingerprint in the link")?;
         Ok(Link {
-            addr,
-            room,
-            key,
-            fp: fp.ok_or_else(|| anyhow!("the link has no server fingerprint (fp=)"))?,
+            addr: with_port(addr, DEFAULT_PORT),
+            fp: <[u8; 32]>::try_from(fp.as_slice())
+                .map_err(|_| anyhow!("the fingerprint must be 32 bytes"))?,
         })
     }
 
     pub fn server(addr: &str, fp: &[u8; 32]) -> String {
         format!("{SCHEME}{addr}/#fp={}", hex::encode(fp))
-    }
-
-    pub fn viewer(addr: &str, room: &str, key: &[u8; 32], fp: &[u8; 32]) -> String {
-        format!(
-            "{SCHEME}{addr}/{room}#k={}&fp={}",
-            B64.encode(key),
-            hex::encode(fp)
-        )
     }
 }
 
@@ -95,17 +64,11 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let key = [7u8; 32];
         let fp = [9u8; 32];
-        let s = Link::viewer("1.2.3.4:5000", "abc", &key, &fp);
-        let l = Link::parse(&s).unwrap();
-        assert_eq!(l.addr, "1.2.3.4:5000");
-        assert_eq!(l.room.as_deref(), Some("abc"));
-        assert_eq!(l.key, Some(key));
-        assert_eq!(l.fp, fp);
         let srv = Link::parse(&Link::server("example.com", &fp)).unwrap();
         assert_eq!(srv.addr, "example.com:4433");
-        assert!(srv.room.is_none());
+        assert_eq!(srv.fp, fp);
+        assert_eq!(with_port("1.2.3.4:5000", 1), "1.2.3.4:5000");
         assert_eq!(with_port("::1", 1), "[::1]:1");
     }
 }

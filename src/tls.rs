@@ -89,17 +89,23 @@ pub fn server_endpoint(id: &Identity, listen: SocketAddr) -> Result<quinn::Endpo
 /// Connects and checks the server certificate against the pinned fingerprint.
 /// The endpoint is returned too: keep it alive as long as the connection.
 #[allow(deprecated)]
-pub async fn connect(addr: &str, fp: [u8; 32]) -> Result<(quinn::Endpoint, quinn::Connection)> {
+/// With `fp` the certificate must match it; without, any certificate is accepted
+/// and its fingerprint is returned so the caller can remember it.
+pub async fn connect(
+    addr: &str,
+    fp: Option<[u8; 32]>,
+) -> Result<(quinn::Endpoint, quinn::Connection, [u8; 32])> {
     let target = tokio::net::lookup_host(addr)
         .await
         .with_context(|| format!("cannot resolve {addr}"))?
         .next()
         .with_context(|| format!("{addr} has no address"))?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(Pinned { fp, provider: provider.clone(), seen: Default::default() });
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned { fp, provider }))
+        .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
@@ -111,13 +117,15 @@ pub async fn connect(addr: &str, fp: [u8; 32]) -> Result<(quinn::Endpoint, quinn
         .await
         .with_context(|| format!("no answer from {addr} (is the UDP port open?)"))?
         .with_context(|| format!("connecting to {addr}"))?;
-    Ok((ep, conn))
+    let seen = verifier.seen.lock().unwrap().context("server sent no certificate")?;
+    Ok((ep, conn, seen))
 }
 
 #[derive(Debug)]
 struct Pinned {
-    fp: [u8; 32],
+    fp: Option<[u8; 32]>,
     provider: Arc<CryptoProvider>,
+    seen: std::sync::Mutex<Option<[u8; 32]>>,
 }
 
 impl ServerCertVerifier for Pinned {
@@ -130,11 +138,12 @@ impl ServerCertVerifier for Pinned {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let got: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
-        if got == self.fp {
+        *self.seen.lock().unwrap() = Some(got);
+        if self.fp.is_none_or(|fp| fp == got) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
-                "the server's certificate does not match the link (fp)".into(),
+                "the server certificate does not match".into(),
             ))
         }
     }

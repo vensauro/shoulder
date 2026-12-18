@@ -1,0 +1,129 @@
+//! Saved settings: the server people use, the servers already trusted, the
+//! host's nick tokens and the Wayland screen-share permission.
+
+use crate::link::{with_port, Link, DEFAULT_PORT};
+use crate::tls;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// Server compiled into the app (`SHOULDER_DEFAULT_SERVER=host:port cargo build`),
+/// so friends only ever type a nick.
+pub const BUILT_IN_SERVER: Option<&str> = option_env!("SHOULDER_DEFAULT_SERVER");
+
+#[derive(Serialize, Deserialize, Default, Debug)]
+pub struct Config {
+    /// Server address or link used when none is given.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// Certificate fingerprints of servers seen before (address -> hex).
+    #[serde(default)]
+    pub known_servers: BTreeMap<String, String>,
+    /// Proves ownership of a nick on a server between sessions (nick -> token).
+    #[serde(default)]
+    pub host_tokens: BTreeMap<String, String>,
+    #[serde(default)]
+    pub host_nick: Option<String>,
+    #[serde(default)]
+    pub last_watched: Option<String>,
+    /// Lets the Wayland portal skip its dialog next time.
+    #[serde(default)]
+    pub portal_restore_token: Option<String>,
+}
+
+fn path() -> PathBuf {
+    tls::data_dir().join("config.json")
+}
+
+impl Config {
+    pub fn load() -> Self {
+        std::fs::read(path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let p = path();
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        std::fs::write(&p, serde_json::to_vec_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Read-modify-write, so concurrent saves of different fields don't clobber each other.
+    pub fn update(f: impl FnOnce(&mut Config)) -> Result<()> {
+        let mut c = Config::load();
+        f(&mut c);
+        c.save()
+    }
+
+    pub fn default_server(&self) -> Option<String> {
+        self.server.clone().or(BUILT_IN_SERVER.map(String::from))
+    }
+}
+
+/// A server as typed: `host`, `host:port`, or a `shoulder://host:port/#fp=…` link.
+#[derive(Clone, Debug)]
+pub struct Server {
+    pub addr: String,
+    pub fp: Option<[u8; 32]>,
+}
+
+impl Server {
+    pub fn parse(s: &str) -> Result<Self> {
+        let s = s.trim();
+        if s.is_empty() {
+            bail!("no server set: type the server address (ask whoever runs it)");
+        }
+        if s.starts_with(crate::link::SCHEME) {
+            let l = Link::parse(s)?;
+            return Ok(Server { addr: l.addr, fp: Some(l.fp) });
+        }
+        if s.contains('/') || s.contains(' ') {
+            bail!("{s:?} doesn't look like a server address (expected host or host:port)");
+        }
+        Ok(Server { addr: with_port(s, DEFAULT_PORT), fp: None })
+    }
+
+    /// The address as people should type it.
+    pub fn display(&self) -> String {
+        self.addr
+            .strip_suffix(&format!(":{DEFAULT_PORT}"))
+            .unwrap_or(&self.addr)
+            .to_string()
+    }
+
+    /// Connects, trusting the server's certificate the first time it is seen
+    /// (like SSH) and insisting on the same certificate afterwards.
+    pub async fn connect(&self) -> Result<(quinn::Endpoint, quinn::Connection)> {
+        let known = Config::load()
+            .known_servers
+            .get(&self.addr)
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+        let pin = self.fp.or(known);
+        let (ep, conn, seen) = tls::connect(&self.addr, pin)
+            .await
+            .map_err(|e| {
+                if format!("{e:#}").contains("does not match") && self.fp.is_none() {
+                    e.context(format!(
+                        "the server at {} is not the one this computer met before. If it was \
+                         reinstalled, remove it from \"known_servers\" in {}",
+                        self.addr,
+                        path().display()
+                    ))
+                } else {
+                    e
+                }
+            })?;
+        if known != Some(seen) {
+            let (addr, fp) = (self.addr.clone(), hex::encode(seen));
+            Config::update(|c| {
+                c.known_servers.insert(addr, fp);
+            })
+            .context("saving the server's fingerprint")?;
+        }
+        Ok((ep, conn))
+    }
+}

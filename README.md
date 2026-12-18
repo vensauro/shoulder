@@ -1,129 +1,162 @@
 # shoulder
 
 Native screen sharing for playing games with friends: no browser, no WebRTC.
-It is a Rust rewrite of the idea behind [Overshoulder](https://github.com/dionatansimioni/overshoulder),
-built because sharing a game through a browser stutters on some machines (especially Linux,
-where browsers often decode video on the CPU and drop frames).
+A Rust take on the idea behind [Overshoulder](https://github.com/dionatansimioni/overshoulder),
+built because sharing a game through a browser stutters on some machines (especially Linux).
+
+**Friends open the app, type your nick, and they're watching.**
 
 ```
-host PC                                   relay                         friends
-screen ─▶ ffmpeg (GPU capture + NVENC/AMF/QSV/VAAPI/x264)
-          ─▶ H.264 ─▶ encrypt (room key) ─▶ QUIC ─▶ fan-out ─▶ QUIC ─▶ decrypt ─▶ ffmpeg decode ─▶ wgpu window
-game audio (WASAPI loopback / PipeWire monitor) ─────────────────────────────────▶ speakers
+your PC                                           server (relay)                 friends (shoulder app)
+screen ─▶ ffmpeg: GPU capture + NVENC/AMF/QSV/VAAPI/x264
+          ─▶ H.264 ─▶ encrypt ─▶ QUIC ──────────▶ copies to each ──▶ QUIC ─▶ decrypt ─▶ ffmpeg ─▶ GPUI window
+game audio (WASAPI loopback / PipeWire monitor) ───────────────────────────────────────────────▶ speakers
 ```
 
-- **Low latency by design:** hardware encoders in ultra-low-latency mode, no B-frames, a frame is sent
-  the moment the encoder writes it, and every queue keeps only the newest data. A viewer or uplink that
-  can't keep up skips to the next keyframe (at most 2 s away) instead of building delay.
-- **End-to-end encrypted:** the room key lives only in the link after `#`. The relay forwards
-  ciphertext (XChaCha20-Poly1305) it cannot read.
-- **No certificates or domains needed:** the link pins the server's self-signed certificate (`fp=`).
-- **One upload, many viewers:** the host sends one copy; the relay copies it to each friend.
-- **GPU everywhere it matters:** Windows capture stays on the GPU (Desktop Duplication into NVENC/AMF,
-  including downscaling); the viewer converts YUV to RGB in a shader, so the CPU only copies planes.
+## What it uses for streaming
 
-Tested: Windows host with NVENC at 1080p60 and 720p60 (steady 60 fps, nothing skipped); Linux viewer
-(Ubuntu) watching a Windows host over the LAN at 60 fps; Linux host (x11grab + x264) watched from Windows.
+| Part | Technology |
+|---|---|
+| Capture | Windows: Desktop Duplication (`ddagrab`), frames stay on the GPU. Linux X11: `x11grab`. Linux Wayland: the xdg-desktop-portal ScreenCast dialog + PipeWire (via GStreamer `pipewiresrc`). |
+| Encoding | H.264 through ffmpeg with the GPU encoder: NVENC (NVIDIA), AMF (AMD), Quick Sync (Intel), VAAPI (Linux); x264 as fallback. Ultra-low-latency settings, no B-frames, keyframe every 2 s. |
+| Transport | QUIC (the `quinn` crate) over UDP: video and audio on separate streams so neither blocks the other; TLS 1.3. |
+| Server | A small relay in the same program (`shoulder serve`): the host uploads once, it copies to every viewer. A viewer on a slow link skips to the next keyframe instead of falling behind, without slowing anyone else. |
+| Encryption | TLS on every hop. With a stream password, also end-to-end: XChaCha20-Poly1305 with a key stretched from the password by Argon2id; the server can't watch. |
+| Decoding | ffmpeg (software, or `--hwdec` for the GPU). |
+| App / window | [GPUI](https://gpui.rs) (Zed's GPU UI framework): DirectX on Windows, Vulkan on Linux, Wayland and X11. |
+| Audio | 48 kHz stereo PCM; Windows loopback via `cpal`, Linux via `parec` (PulseAudio and PipeWire). |
+
+Tested on Windows (RTX 5060 Ti): capture → server → viewer at a steady 60 fps (1080p and 720p),
+nothing skipped, viewer memory flat over time (no GPU leaks). A Linux viewer decoded a Windows host
+at 60 fps; Linux hosting via X11 works. Wayland capture and the Linux window are built and start
+cleanly but are **not yet tried on a real Linux desktop**.
 
 ## Install
 
-Needs **ffmpeg** on every machine (it does the encoding and decoding).
+Every computer needs **ffmpeg**:
 
 - Windows: `winget install Gyan.FFmpeg`
-- Linux: `sudo apt install ffmpeg pulseaudio-utils` (`pulseaudio-utils` provides `parec`, used to send
-  game audio; it works on PipeWire too)
+- Ubuntu/Debian: `sudo apt install ffmpeg pulseaudio-utils`
+- Hosting from Linux **Wayland** also needs GStreamer's PipeWire plugin:
+  `sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base`
+  (Fedora: `gstreamer1-plugins-base-tools pipewire-gstreamer`; Arch: `gstreamer gst-plugin-pipewire`)
 
-Ready-made binaries are in `dist/` (`shoulder-windows-x86_64.exe`, and `shoulder-linux-x86_64`, which
-needs glibc 2.39+, e.g. Ubuntu 24.04, Fedora 40, Arch; on Linux, `chmod +x` it first). Or build:
-
-Build (Rust 1.80+):
-
-```sh
-cargo build --release          # binary in target/release/shoulder(.exe)
-```
-
-On Linux the build also needs `sudo apt install build-essential pkg-config libasound2-dev`.
-
-## Use
-
-**Host** (the one playing):
+Ready-made binaries are in `dist/`. Or build with Rust 1.100+:
 
 ```sh
-shoulder host
+cargo build --release
 ```
 
-It prints a `shoulder://…` link. Send it to your friends. With no `--server`, your PC is also the server.
+Linux build dependencies: `sudo apt install build-essential pkg-config libasound2-dev` (add
+`libxkbcommon-dev libwayland-dev libfontconfig-dev` if the build asks for them). The Linux binary
+only links to ALSA and glibc; GPUI loads Wayland, X11 and Vulkan at run time, so it needs a working
+Vulkan driver (Mesa or the GPU vendor's, as on any normal desktop).
 
-**Friends:**
+## Watch (friends)
+
+Run `shoulder` with no arguments. Type the host's **nick**, the **password** if they set one, and
+the **server** (only the first time; it is remembered). Press Enter.
+
+- **F11**, **F** or **double-click**: fullscreen. **Esc**: leave fullscreen, then go back.
+- If the host isn't live yet, the app waits and starts by itself when they are.
+- From a terminal: `shoulder watch ivens --server play.example.com`.
+
+## Host (you)
 
 ```sh
-shoulder watch "shoulder://192.168.1.15:4433/k6hq…#k=…&fp=…"
+shoulder host --nick ivens --server play.example.com --server-password <server's password>
 ```
 
-Keep the quotes: the link contains `&`. In the window: **F11**, **F** or **double-click** for fullscreen,
-**Esc** to leave it.
-
-### Friends outside your network
-
-The host listens on **UDP 4433**. Pick one:
-
-1. **Port forward** UDP 4433 on your router to your PC, then `shoulder host --public <your public IP>`.
-2. **Tailscale / ZeroTier** on everyone's PC (no router changes): `shoulder host --public <your Tailscale IP>`.
-3. **A VPS relay** (best when several friends watch, since your upload is used only once):
-   ```sh
-   # on the VPS (open UDP 4433 in its firewall)
-   shoulder serve --public your.vps.example --password something-long
-   # on your PC, with the server link it printed
-   shoulder host --server "shoulder://your.vps.example:4433/#fp=…" --password something-long
-   ```
-
-### Host options
+The server and nick are remembered, so next time `shoulder host` is enough. Options:
 
 | Option | Default | |
 |---|---|---|
-| `--bitrate` | `10M` | Video bitrate (`6M`, `15M`, `8000k`). Each friend downloads this much. |
-| `--fps` | `60` | Frames per second. |
-| `--height` | native | Downscale, e.g. `720` or `1080`. |
-| `--encoder` | `auto` | `nvenc`, `amf`, `qsv`, `vaapi` (Linux), `x264`. `shoulder encoders` shows which work. |
+| `--nick` | last used / user name | What friends type. Only one person can be live under a nick on a server. |
+| `--password` | none | Stream password. Makes the video end-to-end encrypted. |
+| `--server` | saved | Server address. `--local` makes this PC the server instead. |
+| `--server-password` | | Needed if the server's owner set one. |
+| `--bitrate` | `10M` | `6M`, `15M`, `8000k`… Each friend downloads this much. |
+| `--fps` | `60` | |
+| `--height` | native | Downscale, e.g. `720` or `1080` (on the GPU on Windows). |
+| `--encoder` | `auto` | `nvenc`, `amf`, `qsv`, `vaapi`, `x264`. `shoulder encoders` lists what works. |
 | `--monitor` | `0` | Which monitor (Windows). |
-| `--display` | `$DISPLAY` | X11 display to capture (Linux). |
-| `--room` | random | A fixed room name keeps the same link across sessions. |
+| `--capture` | `auto` | Linux: `wayland` (portal) or `x11`. Auto picks Wayland in a Wayland session. |
 | `--no-audio` | | Don't send sound. |
-| `--audio-source` | default monitor | PulseAudio/PipeWire source (Linux; list them with `pactl list short sources`). |
+| `--audio-source` | default monitor | Linux PulseAudio/PipeWire source (`pactl list short sources`). |
 
-### Viewer options
+**On Wayland** the desktop asks once which screen or window to share; the choice is remembered.
 
-| Option | |
-|---|---|
-| `--fullscreen` | Start in fullscreen. |
-| `--hwdec` | Decode on the GPU (useful for 4K or weak CPUs). |
-| `--no-audio` | Don't play sound. |
-| `--bt601` | If colors look slightly off with an unusual encoder. |
+## How to host the server
+
+Friends connect to a server (relay). Three ways, from easiest for friends to cheapest:
+
+### 1. A small VPS (recommended)
+
+Any Linux VPS with a public IP works (1 vCPU / 512 MB is plenty; what matters is bandwidth:
+the server uploads `bitrate × viewers`, e.g. 10 Mbps × 4 friends = 40 Mbps, about 18 GB per hour).
+Open **UDP 4433** in the provider's firewall.
+
+**Docker:**
+
+```sh
+git clone <this repo> shoulder && cd shoulder
+docker build -f deploy/Dockerfile -t shoulder-relay .
+docker run -d --name shoulder --restart unless-stopped -p 4433:4433/udp \
+  -v shoulder-data:/data -e SHOULDER_PASSWORD=pick-a-long-one \
+  shoulder-relay --public play.example.com
+```
+
+(or `docker compose -f deploy/compose.yaml up -d --build` after editing it).
+
+**Without Docker** (systemd): build the server only, with no GUI or audio libraries
+(`cargo build --release --no-default-features`, a 5 MB binary that only needs libc), copy it to
+`/usr/local/bin/shoulder`, then use [`deploy/shoulder-relay.service`](deploy/shoulder-relay.service).
+
+Then tell friends the address (`play.example.com`, or the VPS IP). A domain is optional and no
+certificate setup is needed: the app trusts the server the first time and pins its certificate,
+like SSH. `SHOULDER_PASSWORD` stops strangers from going live on your server; watching only
+needs a nick (plus the stream password, if any).
+
+To ship the app with your server built in, so friends only ever type a nick:
+
+```sh
+SHOULDER_DEFAULT_SERVER=play.example.com cargo build --release
+```
+
+### 2. Your own PC (`--local`)
+
+`shoulder host --local` makes your PC the server. Friends on your network use the address it
+prints. For friends elsewhere: forward **UDP 4433** on your router and use `--public <your public IP>`,
+or put everyone on [Tailscale](https://tailscale.com)/ZeroTier and use `--public <your Tailscale IP>`.
+Your upload is then used once per friend.
+
+### 3. A home server / Raspberry Pi
+
+Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the same
+(`cargo build --release --no-default-features`).
 
 ## Limits (for now)
 
-- **Linux host on Wayland:** capture uses X11 (`x11grab`). On a Wayland session it only sees
-  XWayland windows; log into an X11 session to host from Linux. Watching works fine on Wayland.
-- **Windows host:** Desktop Duplication needs ffmpeg 6+ (winget installs 8). Exclusive-fullscreen games
-  can show black on some drivers; use borderless windowed.
-- **Audio** is sent as uncompressed PCM (about 1.5 Mbps), and the whole system's sound goes out, not
-  only the game's.
-- Not ported from Overshoulder: voice chat, text chat, webcam overlay, accounts/2FA/SSO, invitations and
+- No browser viewer yet (planned: WebTransport + WebCodecs served by the relay).
+- **Windows host:** exclusive-fullscreen games can capture black on some drivers; use borderless windowed.
+- **Audio** goes out uncompressed (about 1.5 Mbps) and includes the whole system's sound.
+- Not ported from Overshoulder: voice/text chat, webcam overlay, accounts, invitations and
   moderation, recording. Use Discord or similar for voice alongside it.
-- H.264 only (AV1/HEVC would need a different container than FLV between ffmpeg and shoulder).
+- H.264 only.
+- If something misbehaves, run with `SHOULDER_LOG=info` to see what the app and GPUI are doing.
 
-## How it works
+## Files
 
 | File | Role |
 |---|---|
-| `src/host.rs` | Starts ffmpeg, reads its FLV output tag by tag, encrypts and sends each frame |
-| `src/capture.rs` | Picks a working encoder and builds the ffmpeg capture command |
-| `src/relay.rs` | Rooms, host ownership, per-viewer queues that drop to the next keyframe |
-| `src/viewer.rs` | Receives, decrypts, feeds the ffmpeg decoder, reads raw YUV frames back |
-| `src/render.rs`, `src/yuv.wgsl` | winit window, wgpu YUV-to-RGB rendering with letterboxing |
-| `src/audio.rs` | Loopback capture (WASAPI / parec), resampling playback buffer |
-| `src/crypto.rs`, `src/link.rs`, `src/tls.rs`, `src/proto.rs` | Encryption, links, pinned QUIC/TLS, wire format |
+| `src/ui/` | GPUI app: home screen, video view, text input |
+| `src/viewer.rs` | Receive, decrypt, decode (ffmpeg), convert to BGRA on all cores |
+| `src/host.rs` | Capture, encrypt, send under a nick |
+| `src/capture.rs`, `src/wayland.rs` | Encoder choice and ffmpeg command; Wayland portal + PipeWire |
+| `src/relay.rs` | The server: nick rooms, ownership, per-viewer queues that drop to the next keyframe |
+| `src/config.rs` | Saved server, trusted certificates, nick tokens, Wayland permission |
+| `src/crypto.rs`, `src/tls.rs`, `src/proto.rs` | Encryption and key derivation, QUIC/TLS, wire format |
+| `src/audio.rs`, `src/flv.rs` | Audio capture/playback; reading ffmpeg's output frame by frame |
+| `deploy/` | Dockerfile, compose file and systemd unit for the server |
 
-Certificates and saved rooms are kept in `%APPDATA%\shoulder` or `~/.config/shoulder`
-(override with `SHOULDER_DATA`). Set `SHOULDER_FFMPEG` to use a specific ffmpeg and `SHOULDER_DEBUG=1`
-to print the ffmpeg command.
+Settings live in `%APPDATA%\shoulder` or `~/.config/shoulder` (`SHOULDER_DATA` overrides it).
