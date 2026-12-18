@@ -25,10 +25,10 @@ const AUDIO_QUEUE: usize = 64;
 #[derive(Args, Debug)]
 pub struct ServeArgs {
     /// UDP address to listen on
-    #[arg(long, default_value = "0.0.0.0:4433")]
+    #[arg(long, env = "SHOULDER_LISTEN", default_value = "0.0.0.0:4433")]
     pub listen: SocketAddr,
     /// Address people use to reach this server (domain or IP, optional :port), for the printed link
-    #[arg(long)]
+    #[arg(long, env = "SHOULDER_PUBLIC")]
     pub public: Option<String>,
     /// Password hosts need to create rooms (strongly recommended on a public server)
     #[arg(long, env = "SHOULDER_PASSWORD")]

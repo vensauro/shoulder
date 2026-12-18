@@ -103,10 +103,11 @@ git clone <this repo> shoulder && cd shoulder
 docker build -f deploy/Dockerfile -t shoulder-relay .
 docker run -d --name shoulder --restart unless-stopped -p 4433:4433/udp \
   -v shoulder-data:/data -e SHOULDER_PASSWORD=pick-a-long-one \
-  shoulder-relay --public play.example.com
+  -e SHOULDER_PUBLIC=play.example.com shoulder-relay
 ```
 
-(or `docker compose -f deploy/compose.yaml up -d --build` after editing it).
+(or put `SHOULDER_PASSWORD=...` and `SHOULDER_PUBLIC=...` in `deploy/.env` and run
+`docker compose -f deploy/compose.yaml up -d --build`).
 
 **Without Docker** (systemd): build the server only, with no GUI or audio libraries
 (`cargo build --release --no-default-features`, a 5 MB binary that only needs libc), copy it to
@@ -122,6 +123,45 @@ To ship the app with your server built in, so friends only ever type a nick:
 ```sh
 SHOULDER_DEFAULT_SERVER=play.example.com cargo build --release
 ```
+
+### Dokploy
+
+The relay speaks **UDP** on port 4433, so it does not go through Traefik or a Domain:
+it gets a published port. Point your DNS name (optional) straight at the server's IP.
+
+**Option A: Docker Compose** (repo on GitHub/GitLab/Gitea or any Git URL)
+
+1. Create a **Compose** service, source = this repository.
+2. **Compose Path**: `./deploy/compose.yaml`.
+3. **Environment** tab:
+   ```
+   SHOULDER_PASSWORD=pick-a-long-one
+   SHOULDER_PUBLIC=play.example.com
+   ```
+   (`SHOULDER_PUBLIC` is the IP or domain friends type; it only changes what the logs print.)
+4. Deploy. Don't add a Domain. The compose file already publishes `4433:4433/udp` and keeps the
+   certificate in the named volume `shoulder-data`.
+
+**Option B: Application** (works without a Git repo: upload a zip with the **Drop** source)
+
+1. Create an **Application**. Source: your Git repo, or **Drop** and upload a zip of the repo
+   (`git archive -o shoulder.zip HEAD`).
+2. **Build Type**: Dockerfile. **Dockerfile Path** `deploy/Dockerfile`, **Docker Context Path** `.`.
+3. **Environment**: `SHOULDER_PASSWORD` and `SHOULDER_PUBLIC` as above.
+4. **Advanced > Ports**: Published Port `4433`, Target Port `4433`, Protocol **UDP**.
+5. **Advanced > Volumes**: Volume Mount, Volume Name `shoulder-data`, Mount Path `/data`.
+   Without it the certificate changes on every deploy and friends get a "certificate changed" error.
+6. Deploy.
+
+Either way:
+
+- Open **UDP 4433** in the VPS firewall (`sudo ufw allow 4433/udp`) and in the provider's
+  firewall panel, if it has one. Dokploy doesn't open it for you.
+- The deploy logs show `shoulder relay listening on UDP 0.0.0.0:4433` and the server address.
+- Host with `shoulder host --nick you --server play.example.com --server-password pick-a-long-one`;
+  friends type `play.example.com` once, then your nick.
+- Pick another port if 4433 is taken: change the published port only (e.g. `5000:4433/udp`) and
+  use `play.example.com:5000` everywhere.
 
 ### 2. Your own PC (`--local`)
 
