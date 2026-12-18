@@ -63,7 +63,7 @@ Run `shoulder` (double-click it on Windows). It has three tabs:
   Watch and Host tabs show it with a **Change** link.
 - **Watch**: type the host's **nick**, and the stream **password** if they set one. Press Enter.
 - **Host**: your nick, an optional stream password, resolution (native, 1080p, 720p), 30 or 60 fps,
-  6 to 20 Mbps, which screen (with more than one) and the sound: **All**, **All except…** the apps you pick
+  6 to 20 Mbps, which screen or **Window…** to capture, and the sound: **All**, **All except…** the apps you pick
   (pick Discord so friends don't hear themselves), **Only…** the apps you pick (your game), or **Off**
   (picking apps needs Windows 10 2004 or later, or Linux with PipeWire; apps that start after you go
   live are picked up too). Press **Go live**. The live screen shows what friends type,
@@ -110,6 +110,7 @@ The server and nick are remembered, so next time `shoulder host` is enough. Opti
 | `--encoder` | `auto` | `nvenc`, `amf`, `qsv`, `vaapi`, `x264`. `shoulder encoders` lists what works. |
 | `--monitor` | `0` | Which monitor (Windows). |
 | `--capture` | `auto` | Linux: `wayland` (portal) or `x11`. Auto picks Wayland in a Wayland session. |
+| `--window` | | Capture a specific window (title, app name, or id) instead of the whole screen (Windows, Linux X11). |
 | `--no-audio` | | Don't send sound. |
 | `--audio-source` | default monitor | Linux PulseAudio/PipeWire source (`pactl list short sources`). |
 | `--audio-except` | | Send everything except this app (repeat for more), e.g. `Discord.exe`. Windows, or Linux with PipeWire. |

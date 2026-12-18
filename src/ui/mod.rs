@@ -17,7 +17,7 @@ macro_rules! MOD {
 mod text_input;
 
 use crate::audio::SoundApp;
-use crate::capture::Screen;
+use crate::capture::{Screen, WindowTarget};
 use crate::config::{Config, Quality, Server, SoundChoice, SoundMode};
 use crate::host::{HostArgs, HostEvent, Hosting};
 use crate::proto::{normalize_nick, valid_nick};
@@ -192,6 +192,9 @@ struct Shell {
     /// Screens to pick from (Windows), and the one picked.
     screens: Vec<Screen>,
     monitor: u32,
+    windows: Vec<WindowTarget>,
+    pick_window: bool,
+    window_id: Option<String>,
     /// Apps with sound, for "All except…" and "Only…".
     apps: Vec<SoundApp>,
     pause_hotkey: bool,
@@ -251,6 +254,9 @@ impl Shell {
             sound: cfg.host_sound.clone().unwrap_or_default(),
             screens: Vec::new(),
             monitor: cfg.host_monitor.unwrap_or(0),
+            windows: Vec::new(),
+            pick_window: false,
+            window_id: None,
             apps: Vec::new(),
             pause_hotkey: cfg.host_pause_hotkey,
             h_error: None,
@@ -319,6 +325,7 @@ impl Shell {
             self.monitor = self.screens.iter().find(|s| s.primary).map_or(0, |s| s.index);
         }
         self.apps = crate::audio::sound_apps();
+        self.windows = crate::capture::windows();
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
@@ -591,6 +598,16 @@ impl Shell {
             }
             SoundMode::Only => crate::audio::AppAudio::Only(self.sound.only.clone()),
         };
+        let window_target = if self.pick_window {
+            let Some(id) = self.window_id.clone() else {
+                self.h_error = Some("Pick a window to share, or switch back to Screen.".into());
+                cx.notify();
+                return;
+            };
+            Some(id)
+        } else {
+            None
+        };
         let q = self.quality;
         let pause_hotkey = self.pause_hotkey;
         {
@@ -618,6 +635,7 @@ impl Shell {
             encoder: "auto".into(),
             capture: "auto".into(),
             display: None,
+            window: window_target,
             no_audio: self.sound.mode == SoundMode::Off,
             audio_source: None,
             audio_only: match &app_audio {
@@ -710,7 +728,7 @@ impl Shell {
                         None => "native".into(),
                     };
                     let mut s = format!("{} · {res} · {fps} fps · {mbps:.0} Mbps", encoder_label(encoder));
-                    if self.screens.len() > 1 {
+                    if self.screens.len() > 1 && !self.pick_window {
                         s.push_str(&format!(" · screen {}", self.monitor + 1));
                     }
                     if let Some(d) = detail {
@@ -988,20 +1006,44 @@ impl Shell {
                 )
             })
             .collect();
-        let screens: Vec<_> = self
-            .screens
-            .iter()
-            .map(|s| {
-                let i = s.index;
-                let label = format!("{} · {}×{}{}", i + 1, s.width, s.height, if s.primary { " · main" } else { "" });
-                chip(SharedString::from(format!("screen-{i}")), label, self.monitor == i).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.monitor = i;
+        let mut capture_chips: Vec<_> = if self.screens.len() > 1 {
+            self.screens
+                .iter()
+                .map(|s| {
+                    let i = s.index;
+                    let label = format!("Screen {} · {}×{}{}", i + 1, s.width, s.height, if s.primary { " · main" } else { "" });
+                    chip(SharedString::from(format!("screen-{i}")), label, !self.pick_window && self.monitor == i)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick_window = false;
+                            this.monitor = i;
+                            this.h_error = None;
+                            cx.notify();
+                        }))
+                })
+                .collect()
+        } else {
+            vec![chip(SharedString::from("screen-0"), "Entire screen", !self.pick_window).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.pick_window = false;
+                    this.h_error = None;
+                    cx.notify();
+                }),
+            )]
+        };
+        let has_windows = !self.windows.is_empty() || cfg!(windows) || std::env::var_os("WAYLAND_DISPLAY").is_none();
+        if has_windows {
+            capture_chips.push(
+                chip(SharedString::from("capture-window"), "Window…", self.pick_window).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.pick_window = true;
+                        this.windows = crate::capture::windows();
+                        this.h_error = None;
                         cx.notify();
                     },
-                ))
-            })
-            .collect();
+                )),
+            );
+        }
+        let window_picker = self.render_window_picker(cx);
         let apps = self.render_app_picker(cx);
         #[cfg(windows)]
         let pause_opt = Some(group(
@@ -1034,7 +1076,8 @@ impl Shell {
                     .child(field("Stream password", &self.h_password).flex_1()),
             )
             .child(self.server_line(cx))
-            .children((screens.len() > 1).then(|| group_list("Screen", screens)))
+            .children((capture_chips.len() > 1).then(|| group_list("Capture", capture_chips)))
+            .children(window_picker)
             .child(
                 div()
                     .flex()
@@ -1057,6 +1100,46 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.go_live(window, cx))),
             )
             .child(hint("Enter to go live · Tab to move between fields"))
+    }
+
+    /// For "Window…": the open windows, as chips.
+    fn render_window_picker(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.pick_window {
+            return None;
+        }
+        let mut chips: Vec<Stateful<Div>> = self
+            .windows
+            .iter()
+            .map(|w| {
+                let id = w.id.clone();
+                let on = self.window_id.as_deref() == Some(id.as_str());
+                let app = w.app.trim_end_matches(".exe").trim_end_matches(".EXE");
+                let raw = if app.is_empty() {
+                    w.title.clone()
+                } else {
+                    format!("{app} — {}", w.title)
+                };
+                let label: String = if raw.chars().count() > 38 {
+                    format!("{}…", raw.chars().take(37).collect::<String>())
+                } else {
+                    raw
+                };
+                chip(SharedString::from(format!("win-{id}")), label, on).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.window_id = Some(id.clone());
+                        this.h_error = None;
+                        cx.notify();
+                    },
+                ))
+            })
+            .collect();
+        chips.push(chip("refresh-windows".into(), "↻ Refresh", false).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.windows = crate::capture::windows();
+                cx.notify();
+            },
+        )));
+        Some(group_list("Pick a window", chips))
     }
 
     /// For "All except…" and "Only…": the apps with sound, as chips.
