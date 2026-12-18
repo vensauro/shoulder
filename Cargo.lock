@@ -5007,6 +5007,8 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "unicode-segmentation",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
 ]
 
 [[package]]

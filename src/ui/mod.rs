@@ -16,15 +16,17 @@ macro_rules! MOD {
 
 mod text_input;
 
-use crate::config::{Config, Quality, Server};
+use crate::audio::SoundApp;
+use crate::capture::Screen;
+use crate::config::{Config, Quality, Server, SoundChoice, SoundMode};
 use crate::host::{HostArgs, HostEvent, Hosting};
 use crate::proto::{normalize_nick, valid_nick};
 use crate::viewer::{Event, State, Watch, WatchParams};
 use anyhow::Result;
 use gpui::{
     actions, div, img, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, Div, Entity,
-    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, ObjectFit, RenderImage,
-    SharedString, Stateful, Task, Window, WindowBounds, WindowOptions,
+    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    RenderImage, ScrollEvent, SharedString, Stateful, Task, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use std::sync::atomic::Ordering::Relaxed;
@@ -32,7 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use text_input::TextInput;
 
-actions!(shoulder, [Submit, Back, ToggleFullscreen, FocusNext, Quit]);
+actions!(shoulder, [Submit, Back, ToggleFullscreen, FocusNext, Quit, ToggleMute, VolumeUp, VolumeDown]);
 
 const BG: u32 = 0x141418;
 const TEXT: u32 = 0xf2f2f2;
@@ -44,6 +46,9 @@ const LIVE: u32 = 0xe5484d;
 const LIVE_HOVER: u32 = 0xf05a5f;
 const PANEL: u32 = 0x1c1c22;
 const ERROR: u32 = 0xff7a7a;
+
+/// How long the controls stay up after the mouse moves or the volume changes.
+const CONTROLS_SHOWN: Duration = Duration::from_millis(3000);
 
 /// What the app starts with.
 pub struct Launch {
@@ -63,6 +68,9 @@ pub fn run(launch: Launch) -> Result<()> {
             KeyBinding::new("escape", Back, Some("Watching")),
             KeyBinding::new("f11", ToggleFullscreen, None),
             KeyBinding::new("f", ToggleFullscreen, Some("Watching")),
+            KeyBinding::new("m", ToggleMute, Some("Watching")),
+            KeyBinding::new("up", VolumeUp, Some("Watching")),
+            KeyBinding::new("down", VolumeDown, Some("Watching")),
             KeyBinding::new(concat!(MOD!(), "-q"), Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -164,9 +172,21 @@ struct Shell {
     back_to: Tab,
     s_error: Option<SharedString>,
     quality: Quality,
-    sound: bool,
+    sound: SoundChoice,
+    /// Screens to pick from (Windows), and the one picked.
+    screens: Vec<Screen>,
+    monitor: u32,
+    /// Apps with sound, for "All except…" and "Only…".
+    apps: Vec<SoundApp>,
     h_error: Option<SharedString>,
     live: Option<Live>,
+    // Watching: sound volume (0..=1) and mute; the controls show after a mouse move.
+    volume: f32,
+    muted: bool,
+    controls_shown: Option<Instant>,
+    /// The mouse is over the controls: keep them up.
+    controls_hovered: bool,
+    _controls_hide: Option<Task<()>>,
     launch: Launch,
     start_fullscreen: bool,
 }
@@ -188,7 +208,9 @@ impl Shell {
         launch.fullscreen = false;
         cx.on_app_quit(|this: &mut Shell, _| {
             this.live = None; // stops ffmpeg and leaves the server
-            this.watching = None;
+            if this.watching.take().is_some() {
+                this.save_volume();
+            }
             async {}
         })
         .detach();
@@ -208,9 +230,17 @@ impl Shell {
             back_to: Tab::Watch,
             s_error: None,
             quality: cfg.host_quality.unwrap_or_default(),
-            sound: true,
+            sound: cfg.host_sound.clone().unwrap_or_default(),
+            screens: Vec::new(),
+            monitor: cfg.host_monitor.unwrap_or(0),
+            apps: Vec::new(),
             h_error: None,
             live: None,
+            volume: cfg.watch_volume.unwrap_or(1.0).clamp(0.0, 1.0),
+            muted: cfg.watch_muted,
+            controls_shown: None,
+            controls_hovered: false,
+            _controls_hide: None,
             launch,
             start_fullscreen,
         }
@@ -254,9 +284,21 @@ impl Shell {
                 self.s_error = None;
             }
             self.tab = tab;
+            if tab == Tab::Host {
+                self.refresh_devices();
+            }
             self.focus_first(window, cx);
             cx.notify();
         }
+    }
+
+    /// Looks again at the screens and the apps playing sound.
+    fn refresh_devices(&mut self) {
+        self.screens = crate::capture::screens();
+        if !self.screens.is_empty() && !self.screens.iter().any(|s| s.index == self.monitor) {
+            self.monitor = self.screens.iter().find(|s| s.primary).map_or(0, |s| s.index);
+        }
+        self.apps = crate::audio::sound_apps();
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
@@ -358,6 +400,7 @@ impl Shell {
             }
         });
         self.error = None;
+        watch.set_volume(if self.muted { 0.0 } else { self.volume });
         self.watching = Some(Watching {
             watch,
             nick,
@@ -398,7 +441,58 @@ impl Shell {
         }
     }
 
+    fn save_volume(&self) {
+        let (v, m) = (self.volume, self.muted);
+        let _ = Config::update(|c| {
+            c.watch_volume = Some(v);
+            c.watch_muted = m;
+        });
+    }
+
+    fn apply_volume(&mut self, cx: &mut Context<Self>) {
+        let v = if self.muted { 0.0 } else { self.volume };
+        if let Some(w) = &self.watching {
+            w.watch.set_volume(v);
+        }
+        self.show_controls(cx);
+    }
+
+    /// Shows the controls for a few seconds.
+    fn show_controls(&mut self, cx: &mut Context<Self>) {
+        self.controls_shown = Some(Instant::now());
+        self._controls_hide = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CONTROLS_SHOWN + Duration::from_millis(50)).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        if !self.muted && self.volume < 0.05 {
+            self.volume = 0.5;
+        }
+        self.apply_volume(cx);
+    }
+
+    fn change_volume(&mut self, by: f32, cx: &mut Context<Self>) {
+        self.volume = ((self.volume + by) * 20.0).round().clamp(0.0, 20.0) / 20.0;
+        self.muted = self.volume == 0.0;
+        self.apply_volume(cx);
+    }
+
+    fn volume_up(&mut self, _: &VolumeUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.change_volume(0.1, cx);
+    }
+
+    fn volume_down(&mut self, _: &VolumeDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.change_volume(-0.1, cx);
+    }
+
     fn stop_watch(&mut self, error: &str) {
+        if self.watching.is_some() {
+            self.save_volume();
+        }
         self.watching = None; // drops the Watch: network, decoder and audio stop
         self.error = (!error.is_empty()).then(|| SharedString::from(error.to_string()));
     }
@@ -447,12 +541,29 @@ impl Shell {
             audio: false,
             bt601: false,
         };
+        let app_audio = match self.sound.mode {
+            SoundMode::Off | SoundMode::All => crate::audio::AppAudio::All,
+            SoundMode::Except if self.sound.except.is_empty() => {
+                self.h_error = Some("Pick the apps friends shouldn't hear (e.g. Discord).".into());
+                cx.notify();
+                return;
+            }
+            SoundMode::Except => crate::audio::AppAudio::Except(self.sound.except.clone()),
+            SoundMode::Only if self.sound.only.is_empty() => {
+                self.h_error = Some("Pick the apps friends should hear (e.g. your game).".into());
+                cx.notify();
+                return;
+            }
+            SoundMode::Only => crate::audio::AppAudio::Only(self.sound.only.clone()),
+        };
         let q = self.quality;
         {
-            let pw = password.clone();
+            let (pw, sound, monitor) = (password.clone(), self.sound.clone(), self.monitor);
             let _ = Config::update(|c| {
                 c.host_password = (!pw.is_empty()).then_some(pw);
                 c.host_quality = Some(q);
+                c.host_sound = Some(sound);
+                c.host_monitor = Some(monitor);
             });
         }
         let args = HostArgs {
@@ -466,12 +577,20 @@ impl Shell {
             fps: q.fps,
             bitrate: format!("{}M", q.mbps),
             height: q.height,
-            monitor: 0,
+            monitor: self.monitor,
             encoder: "auto".into(),
             capture: "auto".into(),
             display: None,
-            no_audio: !self.sound,
+            no_audio: self.sound.mode == SoundMode::Off,
             audio_source: None,
+            audio_only: match &app_audio {
+                crate::audio::AppAudio::Only(v) => v.clone(),
+                _ => Vec::new(),
+            },
+            audio_except: match &app_audio {
+                crate::audio::AppAudio::Except(v) => v.clone(),
+                _ => Vec::new(),
+            },
         };
         let (tx, rx) = async_channel::unbounded::<HostMsg>();
         let report = {
@@ -542,6 +661,9 @@ impl Shell {
                         None => "native".into(),
                     };
                     let mut s = format!("{} · {res} · {fps} fps · {mbps:.0} Mbps", encoder_label(encoder));
+                    if self.screens.len() > 1 {
+                        s.push_str(&format!(" · screen {}", self.monitor + 1));
+                    }
                     if let Some(d) = detail {
                         s.push_str(&format!(" · {d}"));
                     }
@@ -783,14 +905,42 @@ impl Shell {
                 },
             ))
         });
-        let sound = [("On", true), ("Off", false)].map(|(label, on)| {
-            chip(SharedString::from(format!("sound-{label}")), label, self.sound == on).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.sound = on;
-                    cx.notify();
-                },
-            ))
-        });
+        // Picking apps needs Windows' per-app capture or PipeWire; elsewhere it's all or nothing.
+        let modes: &[(&str, SoundMode)] = if crate::audio::apps_supported() {
+            &[("All", SoundMode::All), ("All except…", SoundMode::Except), ("Only…", SoundMode::Only), ("Off", SoundMode::Off)]
+        } else {
+            &[("On", SoundMode::All), ("Off", SoundMode::Off)]
+        };
+        let sound: Vec<_> = modes
+            .iter()
+            .map(|&(label, mode)| {
+                chip(SharedString::from(format!("sound-{label}")), label, self.sound.mode == mode).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.sound.mode = mode;
+                        if matches!(mode, SoundMode::Except | SoundMode::Only) {
+                            this.apps = crate::audio::sound_apps();
+                        }
+                        this.h_error = None;
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        let screens: Vec<_> = self
+            .screens
+            .iter()
+            .map(|s| {
+                let i = s.index;
+                let label = format!("{} · {}×{}{}", i + 1, s.width, s.height, if s.primary { " · main" } else { "" });
+                chip(SharedString::from(format!("screen-{i}")), label, self.monitor == i).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.monitor = i;
+                        cx.notify();
+                    },
+                ))
+            })
+            .collect();
+        let apps = self.render_app_picker(cx);
         let upload = q.mbps as f64 * 1.0;
         div()
             .flex()
@@ -804,6 +954,7 @@ impl Shell {
                     .child(field("Stream password", &self.h_password).flex_1()),
             )
             .child(self.server_line(cx))
+            .children((screens.len() > 1).then(|| group_list("Screen", screens)))
             .child(
                 div()
                     .flex()
@@ -811,9 +962,10 @@ impl Shell {
                     .gap(px(18.))
                     .child(group("Resolution", res))
                     .child(group("FPS", fps))
-                    .child(group("Mbps", rate))
-                    .child(group("Sound", sound)),
+                    .child(group("Mbps", rate)),
             )
+            .child(group_list("Sound", sound))
+            .children(apps)
             .child(hint(format!(
                 "Each friend watching uses about {upload:.0} Mbps of the server's upload. \
                  With a stream password, not even the server can see the video."
@@ -824,6 +976,64 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.go_live(window, cx))),
             )
             .child(hint("Enter to go live · Tab to move between fields"))
+    }
+
+    /// For "All except…" and "Only…": the apps with sound, as chips.
+    fn render_app_picker(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let mode = self.sound.mode;
+        if !matches!(mode, SoundMode::Except | SoundMode::Only) {
+            return None;
+        }
+        // Apps picked before but not running now still show, so they can be unpicked.
+        let mut names: Vec<(String, bool)> = self.apps.iter().map(|a| (a.exe.clone(), a.active)).collect();
+        let picked: Vec<String> = match mode {
+            SoundMode::Except => self.sound.except.clone(),
+            _ => self.sound.only.clone(),
+        };
+        for p in &picked {
+            if !names.iter().any(|(n, _)| n.eq_ignore_ascii_case(p)) {
+                names.push((p.clone(), false));
+            }
+        }
+        let mut chips: Vec<Stateful<Div>> = names
+            .into_iter()
+            .map(|(exe, active)| {
+                let on = picked.iter().any(|p| p.eq_ignore_ascii_case(&exe));
+                let label = format!("{}{}", exe.trim_end_matches(".exe").trim_end_matches(".EXE"), if active { " ♪" } else { "" });
+                let id = SharedString::from(format!("app-{exe}"));
+                chip(id, label, on).on_click(cx.listener(move |this, _, _, cx| {
+                    let s = &mut this.sound;
+                    let list = if s.mode == SoundMode::Except { &mut s.except } else { &mut s.only };
+                    if on {
+                        list.retain(|p| !p.eq_ignore_ascii_case(&exe));
+                    } else {
+                        list.push(exe.clone());
+                    }
+                    this.h_error = None;
+                    cx.notify();
+                }))
+            })
+            .collect();
+        chips.push(chip("apps-refresh".into(), "↻ Refresh", false).on_click(cx.listener(|this, _, _, cx| {
+            this.apps = crate::audio::sound_apps();
+            cx.notify();
+        })));
+        let explain = match mode {
+            SoundMode::Except => {
+                "Friends hear everything except the apps you pick: pick your voice chat (Discord) so they don't hear themselves. \
+                 ♪ = playing now. Apps that start later are sent too."
+            }
+            _ => "Friends hear only the apps you pick (e.g. your game), even if they start after you go live. ♪ = playing now. \
+                  An app shows up here once it has made a sound; press Refresh.",
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().flex().flex_wrap().gap(px(6.)).children(chips))
+                .child(hint(explain)),
+        )
     }
 
     fn render_live(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -921,7 +1131,7 @@ impl Shell {
         let audio_line = match &l.audio {
             Some(Ok(name)) => Some(format!("Sound: {name}")),
             Some(Err(e)) => Some(format!("No sound: {e}")),
-            None if !self.sound => Some("Sound: off".into()),
+            None if self.sound.mode == SoundMode::Off => Some("Sound: off".into()),
             None => None,
         };
         let preview_box = {
@@ -1023,10 +1233,38 @@ impl Shell {
             format!("{} — shoulder", w.nick)
         };
         window.set_window_title(&title);
+        let has_sound = w.watch.has_sound();
+        let live_stats = (state == State::Live && w.fps >= 0.5).then(|| format!("{:.0} fps · {:.1} Mbps", w.fps, w.mbps));
+        let nick = w.nick.clone();
+        let image = w.image.clone();
+        // Up after a mouse move, while hovered, and whenever there is no picture.
+        let show = self.controls_hovered
+            || status.is_some()
+            || self.controls_shown.is_some_and(|t| t.elapsed() < CONTROLS_SHOWN);
+        let controls = show.then(|| {
+            self.render_controls(nick, live_stats, has_sound, window.is_fullscreen(), cx)
+        });
         div()
             .key_context("Watching")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::back))
+            .on_action(cx.listener(Self::toggle_mute))
+            .on_action(cx.listener(Self::volume_up))
+            .on_action(cx.listener(Self::volume_down))
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+                let dy = e.delta.pixel_delta(px(20.)).y;
+                if dy > px(0.) {
+                    this.change_volume(0.05, cx);
+                } else if dy < px(0.) {
+                    this.change_volume(-0.05, cx);
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+                // Bring the volume up on mouse move, at most a few times a second.
+                if this.controls_shown.is_none_or(|t| t.elapsed() > Duration::from_millis(300)) {
+                    this.show_controls(cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, e: &MouseDownEvent, window, _| {
@@ -1040,7 +1278,7 @@ impl Shell {
             .bg(gpui::black())
             .text_color(rgb(TEXT))
             .children(
-                w.image
+                image
                     .clone()
                     .map(|i| img(i).size_full().object_fit(ObjectFit::Contain)),
             )
@@ -1058,7 +1296,127 @@ impl Shell {
                     .child(div().text_size(px(18.)).child(s))
                     .child(div().text_size(px(13.)).text_color(rgb(0x8a8a96)).child("Esc to go back"))
             }))
+            .children(controls)
     }
+
+    /// The bar along the bottom while watching: back, who, sound and fullscreen.
+    fn render_controls(
+        &mut self,
+        nick: String,
+        live_stats: Option<String>,
+        has_sound: bool,
+        fullscreen: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let level = if self.muted { 0 } else { (self.volume * 10.0).round() as usize };
+        let segments: Vec<Stateful<Div>> = (0..10)
+            .map(|i| {
+                let on = has_sound && i < level;
+                div()
+                    .id(SharedString::from(format!("vol-{i}")))
+                    .h_full()
+                    .px(px(2.))
+                    .flex()
+                    .items_end()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .w(px(7.))
+                            .h(px(6. + i as f32 * 1.6))
+                            .rounded(px(2.))
+                            .bg(rgb(if on { ACCENT_HOVER } else { 0x3a3a46 })),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.volume = (i + 1) as f32 / 10.0;
+                        this.muted = false;
+                        this.apply_volume(cx);
+                    }))
+            })
+            .collect();
+        let sound: AnyElement = if has_sound {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    bar_button("mute", if self.muted { "Unmute" } else { "Mute" }, self.muted)
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(&ToggleMute, window, cx))),
+                )
+                .child(div().id("volume").h(px(24.)).flex().children(segments).on_scroll(cx.listener(
+                    |this, e: &ScrollEvent, _, cx| {
+                        let dy = e.delta.pixel_delta(px(20.)).y;
+                        this.change_volume(if dy > px(0.) { 0.05 } else { -0.05 }, cx);
+                        cx.stop_propagation();
+                    },
+                )))
+                .child(
+                    div()
+                        .w(px(44.))
+                        .text_size(px(13.))
+                        .text_color(rgb(MUTED))
+                        .child(if self.muted { "muted".to_string() } else { format!("{:.0}%", self.volume * 100.0) }),
+                )
+                .into_any_element()
+        } else {
+            div().text_size(px(13.)).text_color(rgb(FAINT)).child("No sound").into_any_element()
+        };
+        div()
+            .id("controls")
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .w_full()
+            .px(px(16.))
+            .py(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .bg(gpui::rgba(0x0e0e12e0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.controls_hovered = *hovered;
+                if !hovered {
+                    this.show_controls(cx);
+                }
+            }))
+            .child(
+                bar_button("back", "← Back", false)
+                    .on_click(cx.listener(|this, _, window, cx| this.back(&Back, window, cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(nick))
+                    .children(live_stats.map(|s| div().text_size(px(12.)).text_color(rgb(FAINT)).child(s))),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(FAINT))
+                    .child("M mute · ↑↓ volume · F fullscreen · Esc back"),
+            )
+            .child(sound)
+            .child(
+                bar_button("fullscreen", if fullscreen { "Exit fullscreen" } else { "Fullscreen" }, false)
+                    .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen())),
+            )
+    }
+}
+
+/// A small button on the watching controls; `on` draws it highlighted.
+fn bar_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(12.))
+        .py(px(6.))
+        .rounded(px(7.))
+        .text_size(px(13.))
+        .cursor_pointer()
+        .bg(rgb(if on { 0x2a2550 } else { 0x24242c }))
+        .hover(|s| s.bg(rgb(0x34343e)))
+        .child(label)
 }
 
 fn encoder_label(e: &str) -> &str {
@@ -1167,6 +1525,15 @@ fn group<const N: usize>(label: &'static str, chips: [Stateful<Div>; N]) -> Div 
         .gap(px(6.))
         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(label))
         .child(div().flex().gap(px(6.)).children(chips))
+}
+
+fn group_list(label: &'static str, chips: Vec<Stateful<Div>>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(label))
+        .child(div().flex().flex_wrap().gap(px(6.)).children(chips))
 }
 
 impl Focusable for Shell {

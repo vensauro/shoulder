@@ -36,7 +36,8 @@ cleanly but are **not yet tried on a real Linux desktop**.
 Every computer needs **ffmpeg**:
 
 - Windows: `winget install Gyan.FFmpeg`
-- Ubuntu/Debian: `sudo apt install ffmpeg pulseaudio-utils`
+- Ubuntu/Debian: `sudo apt install ffmpeg pulseaudio-utils`. Picking which apps friends hear also
+  uses PipeWire's `pw-link` and `pw-dump` (package `pipewire-bin`, already there on desktops running PipeWire).
 - Hosting from Linux **Wayland** also needs GStreamer's PipeWire plugin:
   `sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base`
   (Fedora: `gstreamer1-plugins-base-tools pipewire-gstreamer`; Arch: `gstreamer gst-plugin-pipewire`)
@@ -62,7 +63,10 @@ Run `shoulder` (double-click it on Windows). It has three tabs:
   Watch and Host tabs show it with a **Change** link.
 - **Watch**: type the host's **nick**, and the stream **password** if they set one. Press Enter.
 - **Host**: your nick, an optional stream password, resolution (native, 1080p, 720p), 30 or 60 fps,
-  6 to 20 Mbps and sound on or off. Press **Go live**. The live screen shows what friends type,
+  6 to 20 Mbps, which screen (with more than one) and the sound: **All**, **All except…** the apps you pick
+  (pick Discord so friends don't hear themselves), **Only…** the apps you pick (your game), or **Off**
+  (picking apps needs Windows 10 2004 or later, or Linux with PipeWire; apps that start after you go
+  live are picked up too). Press **Go live**. The live screen shows what friends type,
   how many are watching, the fps and Mbps being sent, and warns if your upload can't keep up.
   **Show preview** watches your own stream back through the server, so you see what friends see
   (with the real delay); it counts as one more viewer for the server. **Stop** ends the stream.
@@ -77,6 +81,9 @@ a UAC prompt), the capture restarts by itself and friends keep watching.
 In the app's **Watch** tab, type the host's nick (and the stream password, if any).
 
 - **F11**, **F** or **double-click**: fullscreen. **Esc**: leave fullscreen, then go back.
+- Moving the mouse shows a bar with **Back**, **Mute**, the volume (click a level, or scroll) and
+  **Fullscreen**. Keys: **M** mute, **↑ / ↓** volume.
+  Volume and mute are remembered.
 - If the host isn't live yet, the app waits and starts by itself when they are.
 - From a terminal: `shoulder watch ivens --server play.example.com`.
 
@@ -104,6 +111,8 @@ The server and nick are remembered, so next time `shoulder host` is enough. Opti
 | `--capture` | `auto` | Linux: `wayland` (portal) or `x11`. Auto picks Wayland in a Wayland session. |
 | `--no-audio` | | Don't send sound. |
 | `--audio-source` | default monitor | Linux PulseAudio/PipeWire source (`pactl list short sources`). |
+| `--audio-except` | | Send everything except this app (repeat for more), e.g. `Discord.exe`. Windows, or Linux with PipeWire. |
+| `--audio-only` | | Send only this app (repeat for more), e.g. `game.exe`. `shoulder devices` lists monitors and apps with sound. |
 
 **On Wayland** the desktop asks once which screen or window to share; the choice is remembered.
 
@@ -200,7 +209,7 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
 
 - No browser viewer yet (planned: WebTransport + WebCodecs served by the relay).
 - **Windows host:** exclusive-fullscreen games can capture black on some drivers; use borderless windowed.
-- **Audio** goes out uncompressed (about 1.5 Mbps) and includes the whole system's sound.
+- **Audio** goes out uncompressed (about 1.5 Mbps) and includes the whole system's sound unless you pick apps.
 - Not ported from Overshoulder: voice/text chat, webcam overlay, accounts, invitations and
   moderation, recording. Use Discord or similar for voice alongside it.
 - H.264 only.
