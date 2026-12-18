@@ -43,6 +43,9 @@ pub struct Config {
     pub host_monitor: Option<u32>,
     #[serde(default)]
     pub host_sound: Option<SoundChoice>,
+    /// Register global Ctrl+Shift+P pause hotkey on Windows while live (opt-in).
+    #[serde(default)]
+    pub host_pause_hotkey: bool,
     /// Watching: sound volume 0..=1, and whether it is muted.
     #[serde(default)]
     pub watch_volume: Option<f32>,

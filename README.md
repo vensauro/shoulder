@@ -69,7 +69,8 @@ Run `shoulder` (double-click it on Windows). It has three tabs:
   live are picked up too). Press **Go live**. The live screen shows what friends type,
   how many are watching, the fps and Mbps being sent, and warns if your upload can't keep up.
   **Show preview** watches your own stream back through the server, so you see what friends see
-  (with the real delay); it counts as one more viewer for the server. **Stop** ends the stream.
+  (with the real delay); it counts as one more viewer for the server. **Pause** (**P**, or optional
+  **Ctrl+Shift+P** global shortcut on Windows) freezes the picture and mutes sound; **Stop** ends the stream.
   You can minimize the window while you play.
 
 Everything you type is remembered in the settings file (passwords included, in plain text).
@@ -81,8 +82,8 @@ a UAC prompt), the capture restarts by itself and friends keep watching.
 In the app's **Watch** tab, type the host's nick (and the stream password, if any).
 
 - **F11**, **F** or **double-click**: fullscreen. **Esc**: leave fullscreen, then go back.
-- Moving the mouse shows a bar with **Back**, **Mute**, the volume (click a level, or scroll) and
-  **Fullscreen**. Keys: **M** mute, **↑ / ↓** volume.
+- Moving the mouse shows a bar with **Back**, **Mute**, the volume (click a level, or scroll),
+  **Stats** and **Fullscreen**. Keys: **M** mute, **↑ / ↓** volume, **I** stats (delay, dropped frames, Mbps).
   Volume and mute are remembered.
 - If the host isn't live yet, the app waits and starts by itself when they are.
 - From a terminal: `shoulder watch ivens --server play.example.com`.
