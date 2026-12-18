@@ -15,25 +15,54 @@ use ashpd::desktop::screencast::{
 use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 pub fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland")
 }
 
+/// A screen-cast portal session. Its frames come out of a gst-launch child,
+/// which [`PortalCapture::frames`] can start again (to change the video codec,
+/// or after the encoder stopped) without the portal asking the user again.
 pub struct PortalCapture {
     /// gst-launch, writing raw frames to its stdout.
-    pub gst: Child,
+    gst: Option<Child>,
     pub width: u32,
     pub height: u32,
-    // The portal session and PipeWire connection must outlive the capture.
-    _keep: Box<dyn std::any::Any + Send>,
+    node: u32,
+    fps: u32,
+    // The portal session must outlive the capture.
+    proxy: Screencast,
+    session: ashpd::desktop::Session<Screencast>,
+}
+
+impl PortalCapture {
+    /// Starts (or starts again) the frames: raw BGRx at `width` x `height`.
+    pub async fn frames(&mut self) -> Result<ChildStdout> {
+        if let Some(mut old) = self.gst.take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        // Each gst-launch needs a PipeWire connection of its own.
+        let fd: OwnedFd = self
+            .proxy
+            .open_pipe_wire_remote(&self.session, OpenPipeWireRemoteOptions::default())
+            .await?;
+        let mut gst = spawn_gst(&fd, self.node, self.width, self.height, self.fps)?;
+        drop(fd); // the child has its own copy
+        let out = gst.stdout.take().context("gst stdout")?;
+        self.gst = Some(gst);
+        Ok(out)
+    }
 }
 
 impl Drop for PortalCapture {
     fn drop(&mut self) {
-        let _ = self.gst.kill();
+        if let Some(mut gst) = self.gst.take() {
+            let _ = gst.kill();
+            let _ = gst.wait();
+        }
     }
 }
 
@@ -79,11 +108,7 @@ pub async fn start(fps: u32, height: Option<u32>) -> Result<PortalCapture> {
         Some(h) => ((sw * h / sh) & !1, h & !1),
         None => (sw & !1, sh & !1),
     };
-    let fd: OwnedFd = proxy
-        .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
-        .await?;
-    let gst = spawn_gst(&fd, node, width, height, fps)?;
-    Ok(PortalCapture { gst, width, height, _keep: Box::new((proxy, session, fd)) })
+    Ok(PortalCapture { gst: None, width, height, node, fps, proxy, session })
 }
 
 fn spawn_gst(fd: &OwnedFd, node: u32, w: u32, h: u32, fps: u32) -> Result<Child> {

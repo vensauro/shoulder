@@ -5,6 +5,7 @@
 //! CPU. On Linux it comes from X11 (`x11grab`). Encoder settings favour latency:
 //! no B-frames, constant bitrate with a ~2-frame buffer and a keyframe every 2 s.
 
+use crate::proto::Codec;
 use anyhow::{bail, Context, Result};
 use std::process::{Child, Command, Stdio};
 
@@ -32,14 +33,26 @@ impl Encoder {
         }
     }
 
-    fn codec(self) -> &'static str {
-        match self {
-            Encoder::Nvenc => "h264_nvenc",
-            Encoder::Amf => "h264_amf",
-            Encoder::Qsv => "h264_qsv",
-            Encoder::Vaapi => "h264_vaapi",
-            Encoder::X264 => "libx264",
-        }
+    /// The ffmpeg encoder for `codec` on this hardware, if there is one. On the
+    /// CPU only H.264 is offered: AV1 and HEVC are too slow to encode there
+    /// while a game runs.
+    fn ffmpeg_codec(self, codec: Codec) -> Option<&'static str> {
+        Some(match (self, codec) {
+            (Encoder::Nvenc, Codec::H264) => "h264_nvenc",
+            (Encoder::Nvenc, Codec::Hevc) => "hevc_nvenc",
+            (Encoder::Nvenc, Codec::Av1) => "av1_nvenc",
+            (Encoder::Amf, Codec::H264) => "h264_amf",
+            (Encoder::Amf, Codec::Hevc) => "hevc_amf",
+            (Encoder::Amf, Codec::Av1) => "av1_amf",
+            (Encoder::Qsv, Codec::H264) => "h264_qsv",
+            (Encoder::Qsv, Codec::Hevc) => "hevc_qsv",
+            (Encoder::Qsv, Codec::Av1) => "av1_qsv",
+            (Encoder::Vaapi, Codec::H264) => "h264_vaapi",
+            (Encoder::Vaapi, Codec::Hevc) => "hevc_vaapi",
+            (Encoder::Vaapi, Codec::Av1) => "av1_vaapi",
+            (Encoder::X264, Codec::H264) => "libx264",
+            (Encoder::X264, _) => return None,
+        })
     }
 
     fn candidates() -> &'static [Encoder] {
@@ -69,6 +82,19 @@ pub fn ffmpeg() -> Command {
 /// The last lines the capture ffmpeg printed, to explain why it stopped.
 pub static LAST_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// Set when the capture ffmpeg said its encoder couldn't start (as opposed to
+/// the capture failing): then the codec, not the screen, is the problem.
+pub static ENCODER_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn is_encoder_failure(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    l.contains("error while opening encoder")
+        || l.contains("could not open encoder")
+        || l.contains("initializeencoder failed")
+        || (l.contains("_nvenc") || l.contains("_amf") || l.contains("_qsv") || l.contains("_vaapi"))
+            && (l.contains("not supported") || l.contains("failed"))
+}
+
 pub fn check_ffmpeg() -> Result<()> {
     let ok = ffmpeg()
         .arg("-version")
@@ -87,8 +113,11 @@ pub fn check_ffmpeg() -> Result<()> {
     Ok(())
 }
 
-/// Encodes a few test frames to see whether this encoder works here.
-fn works(e: Encoder) -> bool {
+/// Encodes a few test frames to see whether this encoder works here. The test
+/// writes FLV like a real stream, so an ffmpeg too old to put HEVC or AV1 in
+/// FLV (before 6.1) fails it too.
+fn works(e: Encoder, codec: Codec) -> bool {
+    let Some(c) = e.ffmpeg_codec(codec) else { return false };
     let mut a: Vec<&str> = vec!["-hide_banner", "-loglevel", "error", "-nostdin"];
     #[cfg(not(windows))]
     if e == Encoder::Vaapi {
@@ -98,7 +127,7 @@ fn works(e: Encoder) -> bool {
     if e == Encoder::Vaapi {
         a.extend(["-vf", "format=nv12,hwupload"]);
     }
-    a.extend(["-c:v", e.codec(), "-f", "null", "-"]);
+    a.extend(["-c:v", c, "-bf", "0", "-f", "flv", "-"]);
     ffmpeg()
         .args(&a)
         .stdin(Stdio::null())
@@ -109,12 +138,24 @@ fn works(e: Encoder) -> bool {
         .unwrap_or(false)
 }
 
-pub fn pick(pref: &str) -> Result<Encoder> {
+/// The codecs this encoder can produce here, best first (tested at the same time).
+fn codecs_of(e: Encoder) -> Vec<Codec> {
+    let tests: Vec<_> = Codec::ALL
+        .into_iter()
+        .map(|c| (c, std::thread::spawn(move || works(e, c))))
+        .collect();
+    tests.into_iter().filter_map(|(c, t)| t.join().unwrap_or(false).then_some(c)).collect()
+}
+
+/// The encoder to use, and the codecs it can produce here (best first).
+/// Every encoder that is picked can at least do H.264, which every viewer decodes.
+pub fn pick(pref: &str) -> Result<(Encoder, Vec<Codec>)> {
     check_ffmpeg()?;
     if pref == "auto" {
         for &e in Encoder::candidates() {
-            if works(e) {
-                return Ok(e);
+            let codecs = codecs_of(e);
+            if codecs.contains(&Codec::H264) {
+                return Ok((e, codecs));
             }
         }
         bail!("no H.264 encoder works (not even x264); check your ffmpeg build");
@@ -123,16 +164,23 @@ pub fn pick(pref: &str) -> Result<Encoder> {
         let names: Vec<_> = Encoder::candidates().iter().map(|e| e.name()).collect();
         bail!("unknown encoder {pref:?}; choose one of: auto, {}", names.join(", "));
     };
-    if !works(e) {
+    let codecs = codecs_of(e);
+    if !codecs.contains(&Codec::H264) {
         bail!("the {pref} encoder does not work on this computer (see `shoulder encoders`)");
     }
-    Ok(e)
+    Ok((e, codecs))
 }
 
 pub fn print_encoders() -> Result<()> {
     check_ffmpeg()?;
     for &e in Encoder::candidates() {
-        println!("{:6} {}", e.name(), if works(e) { "works" } else { "not available" });
+        let codecs = codecs_of(e);
+        if codecs.is_empty() {
+            println!("{:6} not available", e.name());
+        } else {
+            let names: Vec<_> = codecs.iter().map(|c| c.label()).collect();
+            println!("{:6} works: {}", e.name(), names.join(", "));
+        }
     }
     Ok(())
 }
@@ -251,6 +299,7 @@ pub fn resolve_window(query: &str) -> Result<WindowTarget> {
 
 #[allow(dead_code)] // some fields are only used on one platform
 pub struct Opts {
+    pub codec: Codec,
     pub fps: u32,
     pub bitrate: u64,
     pub height: Option<u32>,
@@ -259,6 +308,12 @@ pub struct Opts {
     pub display: Option<String>,
     /// Linux/Wayland: frames arrive on stdin as raw BGRx of this size.
     pub raw_input: Option<(u32, u32)>,
+}
+
+/// `SHOULDER_TEST_PATTERN=1920x1080`: send a test pattern instead of the screen.
+#[cfg(windows)]
+fn test_pattern() -> Option<String> {
+    std::env::var("SHOULDER_TEST_PATTERN").ok().filter(|s| !s.is_empty())
 }
 
 #[cfg(windows)]
@@ -286,7 +341,15 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
     let scale = o.height.map(|h| format!("scale=-2:{h},"));
 
     #[cfg(windows)]
-    let vf: Option<String> = if let Some(win) = &o.window {
+    let vf: Option<String> = if let Some(size) = test_pattern() {
+        // A moving picture at a steady rate, for measuring without a screen
+        // that changes (benchmarks, a monitor that's asleep).
+        push(&mut a, &["-re", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate={fps}")]);
+        match e {
+            Encoder::Nvenc | Encoder::Amf | Encoder::Qsv => Some("scale=out_color_matrix=bt709:out_range=tv,format=nv12".into()),
+            Encoder::X264 | Encoder::Vaapi => Some(to_yuv.clone()),
+        }
+    } else if let Some(win) = &o.window {
         push(&mut a, &[
             "-f",
             "gdigrab",
@@ -303,7 +366,11 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
             None => "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
         };
         match e {
-            Encoder::Nvenc | Encoder::Amf | Encoder::Qsv => Some(format!("{even_scale},format=nv12")),
+            // BT.709 like everything else (swscale would pick BT.601), and
+            // tagged so, which AV1 encoders insist on.
+            Encoder::Nvenc | Encoder::Amf | Encoder::Qsv => {
+                Some(format!("{even_scale}:out_color_matrix=bt709:out_range=tv,format=nv12"))
+            }
             Encoder::X264 | Encoder::Vaapi => {
                 Some(format!("{even_scale}:out_color_matrix=bt709:out_range=tv,format=yuv420p"))
             }
@@ -320,8 +387,11 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
             (Encoder::Nvenc | Encoder::Amf, None) => None,
             // Scale on the GPU too (ffmpeg 8+); copying frames back to the CPU
             // to scale them costs ~10 fps at 1080p.
+            // The scaled frames keep the screen's RGB color tags, which AV1
+            // encoders refuse for YUV: say what they are now.
             (Encoder::Nvenc | Encoder::Amf, Some(_)) if has_filter("scale_d3d11") => Some(format!(
-                "scale_d3d11=width=trunc(iw*{h}/ih/2)*2:height={h}:format=nv12",
+                "scale_d3d11=width=trunc(iw*{h}/ih/2)*2:height={h}:format=nv12,\
+                 setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv",
                 h = o.height.unwrap()
             )),
             (Encoder::Nvenc | Encoder::Amf, Some(s)) => {
@@ -391,7 +461,9 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
     let b = o.bitrate.to_string();
     let buf = (o.bitrate / fps as u64 * 2).to_string();
     let gop = (fps * 2).to_string();
-    push(&mut a, &["-c:v", e.codec()]);
+    // `pick` only offers codecs this encoder has; H.264 is the safe answer otherwise.
+    let codec = e.ffmpeg_codec(o.codec).or(e.ffmpeg_codec(Codec::H264)).unwrap_or("libx264");
+    push(&mut a, &["-c:v", codec]);
     match e {
         Encoder::Nvenc => push(&mut a, &[
             "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-rc", "cbr",
@@ -414,6 +486,7 @@ pub fn spawn(e: Encoder, o: &Opts, stdin: Stdio) -> Result<Child> {
         eprintln!("ffmpeg {}", args.join(" "));
     }
     LAST_ERROR.lock().unwrap().clear();
+    ENCODER_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut child = ffmpeg()
         .args(&args)
         .stdin(stdin)
@@ -426,6 +499,9 @@ pub fn spawn(e: Encoder, o: &Opts, stdin: Stdio) -> Result<Child> {
         use std::io::BufRead;
         for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
             eprintln!("{line}");
+            if is_encoder_failure(&line) {
+                ENCODER_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             if !line.trim().is_empty() {
                 *LAST_ERROR.lock().unwrap() = line;
             }
@@ -437,6 +513,16 @@ pub fn spawn(e: Encoder, o: &Opts, stdin: Stdio) -> Result<Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_failures() {
+        assert!(is_encoder_failure(
+            "[av1_nvenc @ 0000] InitializeEncoder failed: invalid param (8): invalid color configuration."
+        ));
+        assert!(is_encoder_failure("[vost#0:0/av1_nvenc] Error while opening encoder - maybe incorrect parameters"));
+        assert!(!is_encoder_failure("[Parsed_ddagrab_0 @ 0000] DDA error: access lost"));
+        assert!(!is_encoder_failure("frame=  120 fps= 60"));
+    }
 
     #[test]
     fn parse_xwininfo_windows() {

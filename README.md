@@ -9,7 +9,7 @@ built because sharing a game through a browser stutters on some machines (especi
 ```
 your PC                                           server (relay)                 friends (shoulder app)
 screen ─▶ ffmpeg: GPU capture + NVENC/AMF/QSV/VAAPI/x264
-          ─▶ H.264 ─▶ encrypt ─▶ QUIC ──────────▶ copies to each ──▶ QUIC ─▶ decrypt ─▶ ffmpeg ─▶ GPUI window
+          ─▶ AV1/HEVC/H.264 ─▶ encrypt ─▶ QUIC ───▶ copies to each ──▶ QUIC ─▶ decrypt ─▶ GPU decode ─▶ GPUI window
 game audio (WASAPI loopback / PipeWire monitor) ───────────────────────────────────────────────▶ speakers
 ```
 
@@ -18,22 +18,24 @@ game audio (WASAPI loopback / PipeWire monitor) ──────────�
 | Part | Technology |
 |---|---|
 | Capture | Windows: Desktop Duplication (`ddagrab`), frames stay on the GPU. Linux X11: `x11grab`. Linux Wayland: the xdg-desktop-portal ScreenCast dialog + PipeWire (via GStreamer `pipewiresrc`). |
-| Encoding | H.264 through ffmpeg with the GPU encoder: NVENC (NVIDIA), AMF (AMD), Quick Sync (Intel), VAAPI (Linux); x264 as fallback. Ultra-low-latency settings, no B-frames, keyframe every 2 s. |
+| Encoding | ffmpeg with the GPU encoder: NVENC (NVIDIA), AMF (AMD), Quick Sync (Intel), VAAPI (Linux); x264 as fallback. **AV1**, else **HEVC**, else **H.264**: the best one the host's GPU encodes *and* everyone watching can play on their GPU (see [Codecs](#codecs)). Ultra-low-latency settings, no B-frames, keyframe every 2 s. |
 | Transport | QUIC (the `quinn` crate) over UDP: video and audio on separate streams so neither blocks the other; TLS 1.3. |
-| Server | A small relay in the same program (`shoulder serve`): the host uploads once, it copies to every viewer. A viewer on a slow link skips to the next keyframe instead of falling behind, without slowing anyone else. |
+| Server | A small relay in the same program (`shoulder serve`): the host uploads once, it copies to every viewer. A viewer on a slow link, or whose PC stalls, skips to the next keyframe instead of falling behind, without slowing anyone else. |
 | Encryption | TLS on every hop. With a stream password, also end-to-end: XChaCha20-Poly1305 with a key stretched from the password by Argon2id; the server can't watch. |
-| Decoding | ffmpeg (software, or `--hwdec` for the GPU). |
+| Decoding | ffmpeg on the GPU: D3D11VA on Windows (any vendor); NVDEC, VA-API or Vulkan on Linux. Checked at start with a tiny clip per codec; the CPU (dav1d for AV1) when the GPU can't. Frames are shrunk to the window's size before they go to the screen. |
 | App / window | [GPUI](https://gpui.rs) (Zed's GPU UI framework): DirectX on Windows, Vulkan on Linux, Wayland and X11. |
 | Audio | 48 kHz stereo PCM; Windows loopback via `cpal`, Linux via `parec` (PulseAudio and PipeWire). |
 
 Tested on Windows (RTX 5060 Ti): capture → server → viewer at a steady 60 fps (1080p and 720p),
-nothing skipped, viewer memory flat over time (no GPU leaks). A Linux viewer decoded a Windows host
-at 60 fps; Linux hosting via X11 works. Wayland capture and the Linux window are built and start
+nothing skipped, viewer memory flat over time (no GPU leaks). Two viewers on the same PC as the
+host, 1080p60 at 10 Mbps: both at 60 fps, a few ms behind live, under one CPU core each (with CPU
+decoding they managed 7–8 fps). A Linux viewer decoded a Windows host at 60 fps; Linux hosting via
+X11 works (AV1 from NVENC to NVDEC tested under WSL). Wayland capture and the Linux window are built and start
 cleanly but are **not yet tried on a real Linux desktop**.
 
 ## Install
 
-Every computer needs **ffmpeg**:
+Every computer needs **ffmpeg**, 6.1 or newer for AV1 and HEVC (an older one still works, with H.264):
 
 - Windows: `winget install Gyan.FFmpeg`
 - Ubuntu/Debian: `sudo apt install ffmpeg pulseaudio-utils`. Picking which apps friends hear also
@@ -107,7 +109,8 @@ The server and nick are remembered, so next time `shoulder host` is enough. Opti
 | `--bitrate` | `10M` | `6M`, `15M`, `8000k`… Each friend downloads this much. |
 | `--fps` | `60` | |
 | `--height` | native | Downscale, e.g. `720` or `1080` (on the GPU on Windows). |
-| `--encoder` | `auto` | `nvenc`, `amf`, `qsv`, `vaapi`, `x264`. `shoulder encoders` lists what works. |
+| `--encoder` | `auto` | `nvenc`, `amf`, `qsv`, `vaapi`, `x264`. `shoulder encoders` lists what works, and with which codecs. |
+| `--codec` | `auto` | `av1`, `hevc` or `h264` to always send that one. Auto picks the best everyone can play. |
 | `--monitor` | `0` | Which monitor (Windows). |
 | `--capture` | `auto` | Linux: `wayland` (portal) or `x11`. Auto picks Wayland in a Wayland session. |
 | `--window` | | Capture a specific window (title, app name, or id) instead of the whole screen (Windows, Linux X11). |
@@ -117,6 +120,24 @@ The server and nick are remembered, so next time `shoulder host` is enough. Opti
 | `--audio-only` | | Send only this app (repeat for more), e.g. `game.exe`. `shoulder devices` lists monitors and apps with sound. |
 
 **On Wayland** the desktop asks once which screen or window to share; the choice is remembered.
+
+## Codecs
+
+At the same bitrate AV1 looks clearly better than HEVC, and HEVC better than H.264: it shows most
+in fast games at 6–10 Mbps. Which one is sent is picked by itself:
+
+- **The host** checks at start which codecs its GPU encodes. AV1 needs an RTX 40/50 (NVENC), a
+  Radeon RX 7000 or newer (AMF), Intel Arc or Core Ultra (Quick Sync), or a recent VA-API driver;
+  HEVC works on most GPUs since 2016; H.264 on all of them (and x264 on the CPU).
+- **Each friend's app** checks which codecs its GPU decodes (AV1 on RTX 30+, RX 6000+, Intel 11th
+  gen+; HEVC on most) and tells the server. H.264 is always accepted.
+- The host sends the best codec it encodes that **everyone watching** can play. When someone with
+  an older GPU joins it switches down at once (a short hiccup for everyone); when they leave it goes
+  back up after 5 s. The Host tab says when and why.
+- If the encoder refuses a codec once running, the host falls back to the next one by itself.
+
+`shoulder encoders` shows what your PC encodes. Watching with `--swdec` decodes on the CPU and asks
+for H.264.
 
 ## How to host the server
 
@@ -214,7 +235,10 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
 - **Audio** is Opus-compressed (~0.1 Mbps) and includes the whole system's sound unless you pick apps.
 - Not ported from Overshoulder: voice/text chat, webcam overlay, accounts, invitations and
   moderation, recording. Use Discord or similar for voice alongside it.
-- H.264 only.
+- The video still passes through the CPU once on its way to the window (GPUI can't show a GPU
+  texture directly on Windows and Linux); it is shrunk to the window's size first.
+- Codec choice and lag recovery need the server to run this version; with an older server
+  everything still works, in H.264.
 - If something misbehaves, run with `SHOULDER_LOG=info` to see what the app and GPUI are doing.
 
 ## Files
@@ -222,9 +246,10 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
 | File | Role |
 |---|---|
 | `src/ui/` | GPUI app: home screen, video view, text input |
-| `src/viewer.rs` | Receive, decrypt, decode (ffmpeg), convert to BGRA on all cores |
+| `src/viewer.rs` | Receive, decrypt, decode, catch up when late |
+| `src/decode.rs` | Which decoders work (GPU or CPU, per codec), the ffmpeg decoder command, YUV → BGRA |
 | `src/host.rs` | Capture, encrypt, send under a nick |
-| `src/capture.rs`, `src/wayland.rs` | Encoder choice and ffmpeg command; Wayland portal + PipeWire |
+| `src/capture.rs`, `src/wayland.rs` | Encoder and codec support, ffmpeg command; Wayland portal + PipeWire |
 | `src/relay.rs` | The server: nick rooms, ownership, per-viewer queues that drop to the next keyframe |
 | `src/config.rs` | Saved server, trusted certificates, nick tokens, Wayland permission |
 | `src/crypto.rs`, `src/tls.rs`, `src/proto.rs` | Encryption and key derivation, QUIC/TLS, wire format |

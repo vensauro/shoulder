@@ -21,10 +21,10 @@ use crate::capture::{Screen, WindowTarget};
 use crate::config::{Config, Quality, Server, SoundChoice, SoundMode};
 use crate::host::{HostArgs, HostEvent, Hosting};
 use crate::proto::{normalize_nick, valid_nick};
-use crate::viewer::{Event, State, Watch, WatchParams};
+use crate::viewer::{Event, Shared, State, Watch, WatchParams};
 use anyhow::Result;
 use gpui::{
-    actions, div, img, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, Div, Entity,
+    actions, canvas, div, img, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, Div, Entity,
     FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
     RenderImage, ScrollEvent, SharedString, Stateful, Task, Window, WindowBounds, WindowOptions,
 };
@@ -57,12 +57,16 @@ const CONTROLS_SHOWN: Duration = Duration::from_millis(3000);
 pub struct Launch {
     pub watch: Option<WatchParams>,
     pub fullscreen: bool,
-    pub hwdec: bool,
+    /// Decode on the CPU even where the GPU could.
+    pub swdec: bool,
     pub audio: bool,
     pub bt601: bool,
 }
 
 pub fn run(launch: Launch) -> Result<()> {
+    // Finding out what this computer decodes takes a moment: start now, so
+    // watching starts at once.
+    crate::decode::warm_up();
     application().run(move |cx: &mut App| {
         text_input::bind_keys(cx);
         cx.bind_keys([
@@ -151,6 +155,8 @@ struct Live {
     protected: bool,
     lan_only_port: Option<u16>,
     encoder: Option<String>,
+    /// Why the codec is not the best this PC could send, when it isn't.
+    codec_note: Option<String>,
     audio: Option<Result<String, String>>,
     viewers: usize,
     fps: f64,
@@ -424,7 +430,7 @@ impl Shell {
             nick,
             viewer_nick: (!my_nick.is_empty()).then_some(my_nick),
             password: (!password.is_empty()).then_some(password),
-            hwdec: self.launch.hwdec,
+            swdec: self.launch.swdec,
             audio: self.launch.audio,
             bt601: self.launch.bt601,
         };
@@ -480,7 +486,7 @@ impl Shell {
         match ev {
             Event::Frame => {
                 if let Some(f) = w.watch.shared.take_frame() {
-                    w.res = Some((f.w, f.h));
+                    w.res = Some(f.source);
                     if let Some(t) = f.received_at {
                         w.decode_ms = t.elapsed().as_millis() as u64;
                     }
@@ -606,7 +612,7 @@ impl Shell {
             nick: nick.clone(),
             viewer_nick: Some("(preview)".into()),
             password: (!password.is_empty()).then(|| password.clone()),
-            hwdec: false,
+            swdec: false,
             audio: false,
             bt601: false,
         };
@@ -660,6 +666,7 @@ impl Shell {
             height: q.height,
             monitor: self.monitor,
             encoder: "auto".into(),
+            codec: "auto".into(),
             capture: "auto".into(),
             display: None,
             window: window_target,
@@ -717,6 +724,7 @@ impl Shell {
             protected: false,
             lan_only_port: None,
             encoder: None,
+            codec_note: None,
             audio: None,
             viewers: 0,
             fps: 0.0,
@@ -750,12 +758,16 @@ impl Shell {
                     l.protected = protected;
                     l.lan_only_port = lan_only_port;
                 }
-                HostEvent::Capture { encoder, fps, mbps, detail } => {
+                HostEvent::Capture { encoder, codec, best, fps, mbps, detail } => {
                     let res = match self.quality.height {
                         Some(h) => format!("{h}p"),
                         None => "native".into(),
                     };
-                    let mut s = format!("{} · {res} · {fps} fps · {mbps:.0} Mbps", encoder_label(encoder));
+                    let mut s = format!(
+                        "{} {} · {res} · {fps} fps · {mbps:.0} Mbps",
+                        encoder_label(encoder),
+                        codec.label()
+                    );
                     if self.screens.len() > 1 && !self.pick_window {
                         s.push_str(&format!(" · screen {}", self.monitor + 1));
                     }
@@ -763,6 +775,14 @@ impl Shell {
                         s.push_str(&format!(" · {d}"));
                     }
                     l.encoder = Some(s);
+                    l.codec_note = (codec != best).then(|| {
+                        format!(
+                            "Sending {} because someone watching can't play {}. It goes back to {} when they leave.",
+                            codec.label(),
+                            best.label(),
+                            best.label()
+                        )
+                    });
                 }
                 HostEvent::Audio(a) => l.audio = Some(a),
                 HostEvent::Viewers(n) => l.viewers = n,
@@ -1428,10 +1448,13 @@ impl Shell {
                 .text_color(rgb(FAINT));
             let screen = match &l.preview {
                 None => screen.child("Preview off"),
-                Some(p) => match &p.image {
-                    Some(i) => screen.child(img(i.clone()).size_full().object_fit(ObjectFit::Contain)),
-                    None => screen.child("Starting the preview…"),
-                },
+                Some(p) => {
+                    let screen = screen.relative().child(view_meter(p.watch.shared.clone()));
+                    match &p.image {
+                        Some(i) => screen.child(img(i.clone()).size_full().object_fit(ObjectFit::Contain)),
+                        None => screen.child("Starting the preview…"),
+                    }
+                }
             };
             let label = if l.preview.is_some() { "Hide preview" } else { "Show preview" };
             div()
@@ -1498,6 +1521,7 @@ impl Shell {
                             .child("Stream paused — picture is frozen and sound is muted.")
                     }))
                     .children(l.encoder.clone().map(|e| hint(e)))
+                    .children(l.codec_note.clone().map(|e| hint(e)))
                     .children(audio_line.map(hint))
                     .children(restarted.map(hint))
                     .children(slow.then(|| {
@@ -1552,7 +1576,10 @@ impl Shell {
         let status: Option<String> = match &state {
             State::Connecting => Some("Connecting…".into()),
             State::Waiting => Some(format!("{} isn't live yet. This starts by itself when they are.", w.nick)),
-            State::Live if w.image.is_none() => Some(format!("{} is live. Waiting for the picture…", w.nick)),
+            State::Live if w.image.is_none() => Some(match w.watch.shared.problem() {
+                Some(p) => p,
+                None => format!("{} is live. Waiting for the picture…", w.nick),
+            }),
             State::Live => None,
             State::Trouble(e) => Some(format!("{e}. Retrying…")),
             State::NeedPassword | State::WrongPassword => None,
@@ -1595,9 +1622,11 @@ impl Shell {
                 .child(kv("Bitrate", format!("{:.1} Mbps", w.mbps)))
                 .child(kv("FPS", if w.fps > 0.0 { format!("{:.0}", w.fps) } else { "–".into() }))
                 .child(kv("Resolution", res))
+                .children(w.watch.shared.decoder().map(|d| kv("Video", d)))
         });
         let nick = w.nick.clone();
         let image = w.image.clone();
+        let shared = w.watch.shared.clone();
         // Up after a mouse move, while hovered, and whenever there is no picture.
         let show = self.controls_hovered
             || status.is_some()
@@ -1639,6 +1668,7 @@ impl Shell {
             .relative()
             .bg(gpui::black())
             .text_color(rgb(TEXT))
+            .child(view_meter(shared))
             .children(
                 image
                     .clone()
@@ -1778,6 +1808,24 @@ fn bar_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> 
         .bg(rgb(if on { 0x2a2550 } else { 0x24242c }))
         .hover(|s| s.bg(rgb(0x34343e)))
         .child(label)
+}
+
+/// Fills its parent without drawing anything, and tells the decoder how many
+/// device pixels the picture gets, so it can send smaller frames to a small view.
+fn view_meter(shared: Arc<Shared>) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            let s = window.scale_factor();
+            let w = (f32::from(bounds.size.width) * s).round() as u32;
+            let h = (f32::from(bounds.size.height) * s).round() as u32;
+            shared.set_view_size(w, h);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 fn encoder_label(e: &str) -> &str {
