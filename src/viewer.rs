@@ -12,12 +12,13 @@ use crate::crypto::{room_key, Sealer};
 use crate::flv;
 use crate::proto::*;
 use anyhow::{bail, Result};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 #[derive(Clone, Debug)]
@@ -47,15 +48,19 @@ pub struct Frame {
     pub w: u32,
     pub h: u32,
     pub bgra: Vec<u8>,
+    pub received_at: Option<Instant>,
 }
 
 #[derive(Default)]
 pub struct Shared {
     frame: Mutex<Option<Frame>>,
     state: Mutex<Option<State>>,
+    in_flight: Mutex<VecDeque<Instant>>,
     pub decoded: AtomicU64,
     pub bytes: AtomicU64,
     pub skipped: AtomicU64,
+    pub rtt_ms: AtomicU64,
+    pub jitter_ms: AtomicU64,
 }
 
 impl Shared {
@@ -97,7 +102,7 @@ impl Drop for Watch {
 
 enum DecMsg {
     Config(Vec<u8>),
-    Frame { key: bool, ts: u32, body: Vec<u8> },
+    Frame { key: bool, ts: u32, body: Vec<u8>, received_at: Instant },
 }
 
 impl Watch {
@@ -252,9 +257,16 @@ async fn session(
         #[allow(unreachable_code)]
         anyhow::Ok(())
     };
+    let rtt_tick = async {
+        loop {
+            shared.rtt_ms.store(conn.rtt().as_millis() as u64, Relaxed);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
     tokio::select! {
         r = control => r,
         r = media => r,
+        _ = rtt_tick => Ok(()),
         _ = wait_fatal(shared) => Ok(()),
     }
 }
@@ -281,7 +293,9 @@ async fn video_reader(
     shared: &Shared,
 ) -> Result<()> {
     let mut need_key = false;
+    let mut timing: Option<(Instant, u32, i64, u32)> = None;
     while let Some(rec) = read_record(&mut u).await? {
+        let now = Instant::now();
         shared.bytes.fetch_add(rec.len() as u64, Relaxed);
         let (flags, pt) = current_key(&mut keys).await?.open(&rec)?;
         if pt.len() < 4 {
@@ -294,12 +308,26 @@ async fn video_reader(
             tokio::task::block_in_place(|| dtx.send(m))?;
             continue;
         }
+        match &mut timing {
+            Some((base_at, base_ts, min_off, last_ts)) if ts.saturating_add(1000) >= *last_ts => {
+                *last_ts = ts;
+                let off = now.duration_since(*base_at).as_millis() as i64 - (ts as i64 - *base_ts as i64);
+                if off < *min_off {
+                    *min_off = off;
+                }
+                shared.jitter_ms.store((off - *min_off).max(0) as u64, Relaxed);
+            }
+            _ => {
+                timing = Some((now, ts, 0, ts));
+                shared.jitter_ms.store(0, Relaxed);
+            }
+        }
         let key = flags & F_KEY != 0;
         if need_key && !key {
             shared.skipped.fetch_add(1, Relaxed);
             continue;
         }
-        match dtx.try_send(DecMsg::Frame { key, ts, body }) {
+        match dtx.try_send(DecMsg::Frame { key, ts, body, received_at: now }) {
             Ok(()) => need_key = false,
             Err(TrySendError::Full(_)) => {
                 need_key = true;
@@ -347,6 +375,7 @@ fn decode_loop(
     let mut waiting_key = true;
     let restart = |cfg: &[u8], stdin: &mut Option<ChildStdin>| {
         *stdin = None;
+        shared.in_flight.lock().unwrap().clear();
         if let Some(mut c) = holder.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -372,7 +401,7 @@ fn decode_loop(
                     waiting_key = true;
                 }
             }
-            DecMsg::Frame { key, ts, body } => {
+            DecMsg::Frame { key, ts, body, received_at } => {
                 if waiting_key && !key {
                     continue;
                 }
@@ -384,6 +413,13 @@ fn decode_loop(
                 }
                 let Some(si) = stdin.as_mut() else { continue };
                 waiting_key = false;
+                {
+                    let mut q = shared.in_flight.lock().unwrap();
+                    if q.len() >= 32 {
+                        q.pop_front();
+                    }
+                    q.push_back(received_at);
+                }
                 if flv::write_tag(si, flv::TAG_VIDEO, ts, &body)
                     .and_then(|_| si.flush())
                     .is_err()
@@ -472,7 +508,16 @@ fn read_y4m(out: impl Read, bt601: bool, shared: &Shared, notify: &Notify) -> Re
         }
         let mut bgra = vec![0u8; w * h * 4];
         yuv420_to_bgra(&yuv, w, h, &m, &mut bgra);
-        *shared.frame.lock().unwrap() = Some(Frame { w: w as u32, h: h as u32, bgra });
+        let received_at = shared.in_flight.lock().unwrap().pop_front();
+        if shared
+            .frame
+            .lock()
+            .unwrap()
+            .replace(Frame { w: w as u32, h: h as u32, bgra, received_at })
+            .is_some()
+        {
+            shared.skipped.fetch_add(1, Relaxed);
+        }
         shared.decoded.fetch_add(1, Relaxed);
         notify(Event::Frame);
     }

@@ -34,7 +34,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use text_input::TextInput;
 
-actions!(shoulder, [Submit, Back, ToggleFullscreen, FocusNext, Quit, ToggleMute, VolumeUp, VolumeDown]);
+actions!(
+    shoulder,
+    [Submit, Back, ToggleFullscreen, FocusNext, Quit, ToggleMute, VolumeUp, VolumeDown, TogglePause, ToggleStats]
+);
 
 const BG: u32 = 0x141418;
 const TEXT: u32 = 0xf2f2f2;
@@ -71,6 +74,8 @@ pub fn run(launch: Launch) -> Result<()> {
             KeyBinding::new("m", ToggleMute, Some("Watching")),
             KeyBinding::new("up", VolumeUp, Some("Watching")),
             KeyBinding::new("down", VolumeDown, Some("Watching")),
+            KeyBinding::new("i", ToggleStats, Some("Watching")),
+            KeyBinding::new("p", TogglePause, Some("Live")),
             KeyBinding::new(concat!(MOD!(), "-q"), Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -112,6 +117,12 @@ struct Watching {
     shown: u64,
     fps: f64,
     mbps: f64,
+    res: Option<(u32, u32)>,
+    decode_ms: u64,
+    rtt_ms: u64,
+    jitter_ms: u64,
+    dropped: u64,
+    dropped_s: u64,
     _events: Task<()>,
 }
 
@@ -126,11 +137,14 @@ struct Preview {
 enum HostMsg {
     Event(HostEvent),
     Ended(Option<String>),
+    #[cfg(windows)]
+    TogglePause,
 }
 
 /// A live session started from the Host tab.
 struct Live {
-    _hosting: Hosting,
+    hosting: Hosting,
+    paused: bool,
     nick: String,
     /// Set once the server accepted us.
     server: Option<String>,
@@ -148,6 +162,8 @@ struct Live {
     /// How to watch this stream, for the preview.
     preview_params: WatchParams,
     preview: Option<Preview>,
+    #[cfg(windows)]
+    _hotkey: Option<crate::win::GlobalHotkey>,
     _events: Task<()>,
     /// Redraws now and then, so the status text and warnings stay current.
     _tick: Task<()>,
@@ -178,11 +194,13 @@ struct Shell {
     monitor: u32,
     /// Apps with sound, for "All except…" and "Only…".
     apps: Vec<SoundApp>,
+    pause_hotkey: bool,
     h_error: Option<SharedString>,
     live: Option<Live>,
     // Watching: sound volume (0..=1) and mute; the controls show after a mouse move.
     volume: f32,
     muted: bool,
+    show_stats: bool,
     controls_shown: Option<Instant>,
     /// The mouse is over the controls: keep them up.
     controls_hovered: bool,
@@ -234,10 +252,12 @@ impl Shell {
             screens: Vec::new(),
             monitor: cfg.host_monitor.unwrap_or(0),
             apps: Vec::new(),
+            pause_hotkey: cfg.host_pause_hotkey,
             h_error: None,
             live: None,
             volume: cfg.watch_volume.unwrap_or(1.0).clamp(0.0, 1.0),
             muted: cfg.watch_muted,
+            show_stats: false,
             controls_shown: None,
             controls_hovered: false,
             _controls_hide: None,
@@ -410,6 +430,12 @@ impl Shell {
             shown: 0,
             fps: 0.0,
             mbps: 0.0,
+            res: None,
+            decode_ms: 0,
+            rtt_ms: 0,
+            jitter_ms: 0,
+            dropped: 0,
+            dropped_s: 0,
             _events: events,
         });
         window.focus(&self.focus, cx);
@@ -421,6 +447,10 @@ impl Shell {
         match ev {
             Event::Frame => {
                 if let Some(f) = w.watch.shared.take_frame() {
+                    w.res = Some((f.w, f.h));
+                    if let Some(t) = f.received_at {
+                        w.decode_ms = t.elapsed().as_millis() as u64;
+                    }
                     let Some(buf) = image::RgbaImage::from_raw(f.w, f.h, f.bgra) else { return };
                     let img = Arc::new(RenderImage::new([image::Frame::new(buf)]));
                     if let Some(old) = w.image.replace(img) {
@@ -473,6 +503,11 @@ impl Shell {
             self.volume = 0.5;
         }
         self.apply_volume(cx);
+    }
+
+    fn toggle_stats(&mut self, _: &ToggleStats, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_stats = !self.show_stats;
+        self.show_controls(cx);
     }
 
     fn change_volume(&mut self, by: f32, cx: &mut Context<Self>) {
@@ -557,6 +592,7 @@ impl Shell {
             SoundMode::Only => crate::audio::AppAudio::Only(self.sound.only.clone()),
         };
         let q = self.quality;
+        let pause_hotkey = self.pause_hotkey;
         {
             let (pw, sound, monitor) = (password.clone(), self.sound.clone(), self.monitor);
             let _ = Config::update(|c| {
@@ -564,6 +600,7 @@ impl Shell {
                 c.host_quality = Some(q);
                 c.host_sound = Some(sound);
                 c.host_monitor = Some(monitor);
+                c.host_pause_hotkey = pause_hotkey;
             });
         }
         let args = HostArgs {
@@ -593,6 +630,15 @@ impl Shell {
             },
         };
         let (tx, rx) = async_channel::unbounded::<HostMsg>();
+        #[cfg(windows)]
+        let hotkey = if pause_hotkey {
+            let tx = tx.clone();
+            crate::win::register_pause_hotkey(move || {
+                let _ = tx.try_send(HostMsg::TogglePause);
+            })
+        } else {
+            None
+        };
         let report = {
             let tx = tx.clone();
             Arc::new(move |e: HostEvent| {
@@ -619,7 +665,8 @@ impl Shell {
         });
         self.h_error = None;
         self.live = Some(Live {
-            _hosting: hosting,
+            hosting,
+            paused: false,
             nick,
             server: None,
             protected: false,
@@ -634,6 +681,8 @@ impl Shell {
             started: Instant::now(),
             preview_params,
             preview: None,
+            #[cfg(windows)]
+            _hotkey: hotkey,
             _events: events,
             _tick: cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
@@ -682,8 +731,21 @@ impl Shell {
                 self.live = None;
                 self.h_error = why.map(SharedString::from);
             }
+            #[cfg(windows)]
+            HostMsg::TogglePause => {
+                l.paused = !l.paused;
+                l.hosting.set_paused(l.paused);
+            }
         }
         cx.notify();
+    }
+
+    fn toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(l) = self.live.as_mut() {
+            l.paused = !l.paused;
+            l.hosting.set_paused(l.paused);
+            cx.notify();
+        }
     }
 
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
@@ -941,6 +1003,24 @@ impl Shell {
             })
             .collect();
         let apps = self.render_app_picker(cx);
+        #[cfg(windows)]
+        let pause_opt = Some(group(
+            "Pause shortcut",
+            [
+                chip("hotkey-off".into(), "In-app (P)", !self.pause_hotkey).on_click(cx.listener(|this, _, _, cx| {
+                    this.pause_hotkey = false;
+                    cx.notify();
+                })),
+                chip("hotkey-on".into(), "Global (Ctrl+Shift+P)", self.pause_hotkey).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.pause_hotkey = true;
+                        cx.notify();
+                    },
+                )),
+            ],
+        ));
+        #[cfg(not(windows))]
+        let pause_opt: Option<Div> = None;
         let upload = q.mbps as f64 * 1.0;
         div()
             .flex()
@@ -966,6 +1046,7 @@ impl Shell {
             )
             .child(group_list("Sound", sound))
             .children(apps)
+            .children(pause_opt)
             .child(hint(format!(
                 "Each friend watching uses about {upload:.0} Mbps of the server's upload. \
                  With a stream password, not even the server can see the video."
@@ -1047,6 +1128,8 @@ impl Shell {
         let friends = l.viewers.saturating_sub(l.preview.is_some() as usize);
         let title = match friends {
             _ if l.server.is_none() => "Going live… — shoulder".to_string(),
+            1 if l.paused => "⏸ Paused · 1 watching — shoulder".to_string(),
+            n if l.paused => format!("⏸ Paused · {n} watching — shoulder"),
             1 => "● Live · 1 watching — shoulder".to_string(),
             n => format!("● Live · {n} watching — shoulder"),
         };
@@ -1170,8 +1253,21 @@ impl Shell {
                      see the real delay and quality. It costs the server one more viewer.",
                 ))
         };
+        let pause_label = if l.paused { "Resume (P)" } else { "Pause (P)" };
+        let (pause_bg, pause_hover) = if l.paused { (0xb8741e, 0xd18828) } else { (0x2a2a32, 0x34343e) };
+        let paused = l.paused;
+        #[cfg(windows)]
+        let pause_hint = if self.pause_hotkey {
+            "You can minimize this window and play. Press P (or Ctrl+Shift+P anywhere) to pause. Closing it stops the stream."
+        } else {
+            "You can minimize this window and play. Press P here to pause. Closing it stops the stream."
+        };
+        #[cfg(not(windows))]
+        let pause_hint = "You can minimize this window and play. Press P here to pause. Closing it stops the stream.";
         div()
+            .key_context("Live")
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::toggle_pause))
             .size_full()
             .flex()
             .items_center()
@@ -1187,6 +1283,16 @@ impl Shell {
                     .gap(px(18.))
                     .child(header)
                     .child(stats)
+                    .children(paused.then(|| {
+                        div()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .rounded(px(8.))
+                            .bg(rgb(0x2a2114))
+                            .text_size(px(14.))
+                            .text_color(rgb(0xffc46b))
+                            .child("Stream paused — picture is frozen and sound is muted.")
+                    }))
                     .children(l.encoder.clone().map(|e| hint(e)))
                     .children(audio_line.map(hint))
                     .children(restarted.map(hint))
@@ -1197,10 +1303,25 @@ impl Shell {
                             .child("Your upload can't keep up: friends may see skips. Stop and pick fewer Mbps.")
                     }))
                     .child(
-                        big_button("stop", "Stop", 0x2a2a32, 0x34343e)
-                            .on_click(cx.listener(|this, _, window, cx| this.stop_live(window, cx))),
+                        div()
+                            .flex()
+                            .gap(px(12.))
+                            .child(
+                                div().flex_1().child(
+                                    big_button("pause", pause_label, pause_bg, pause_hover)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_pause(&TogglePause, window, cx)
+                                        })),
+                                ),
+                            )
+                            .child(
+                                div().flex_1().child(
+                                    big_button("stop", "Stop", 0x2a2a32, 0x34343e)
+                                        .on_click(cx.listener(|this, _, window, cx| this.stop_live(window, cx))),
+                                ),
+                            ),
                     )
-                    .child(hint("You can minimize this window and play. Closing it stops the stream.")),
+                    .child(hint(pause_hint)),
             )
             .child(preview_box)
     }
@@ -1215,6 +1336,11 @@ impl Shell {
             let s = dt.as_secs_f64();
             w.fps = w.shown as f64 / s;
             w.mbps = w.watch.shared.bytes.swap(0, Relaxed) as f64 * 8.0 / s / 1e6;
+            w.rtt_ms = w.watch.shared.rtt_ms.load(Relaxed);
+            w.jitter_ms = w.watch.shared.jitter_ms.load(Relaxed);
+            let total_dropped = w.watch.shared.skipped.load(Relaxed);
+            w.dropped_s = total_dropped.saturating_sub(w.dropped);
+            w.dropped = total_dropped;
             w.shown = 0;
             w.stats_at = Instant::now();
         }
@@ -1235,6 +1361,37 @@ impl Shell {
         window.set_window_title(&title);
         let has_sound = w.watch.has_sound();
         let live_stats = (state == State::Live && w.fps >= 0.5).then(|| format!("{:.0} fps · {:.1} Mbps", w.fps, w.mbps));
+        let delay_ms = w.rtt_ms / 2 + w.jitter_ms + w.decode_ms;
+        let stats_panel = (self.show_stats && state == State::Live).then(|| {
+            let res = w.res.map(|(rw, rh)| format!("{rw}×{rh}")).unwrap_or_else(|| "–".into());
+            let dropped = if w.dropped_s > 0 {
+                format!("{} (+{}/s)", w.dropped, w.dropped_s)
+            } else {
+                format!("{}", w.dropped)
+            };
+            div()
+                .absolute()
+                .top(px(16.))
+                .left(px(16.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(10.))
+                .bg(gpui::rgba(0x0e0e12d8))
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(kv("Delay", format!("~{delay_ms} ms")))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(FAINT))
+                        .child(format!("ping {} ms · buffer {} ms · decode {} ms", w.rtt_ms, w.jitter_ms, w.decode_ms)),
+                )
+                .child(kv("Dropped frames", dropped))
+                .child(kv("Bitrate", format!("{:.1} Mbps", w.mbps)))
+                .child(kv("FPS", if w.fps > 0.0 { format!("{:.0}", w.fps) } else { "–".into() }))
+                .child(kv("Resolution", res))
+        });
         let nick = w.nick.clone();
         let image = w.image.clone();
         // Up after a mouse move, while hovered, and whenever there is no picture.
@@ -1251,6 +1408,7 @@ impl Shell {
             .on_action(cx.listener(Self::toggle_mute))
             .on_action(cx.listener(Self::volume_up))
             .on_action(cx.listener(Self::volume_down))
+            .on_action(cx.listener(Self::toggle_stats))
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
                 let dy = e.delta.pixel_delta(px(20.)).y;
                 if dy > px(0.) {
@@ -1296,6 +1454,7 @@ impl Shell {
                     .child(div().text_size(px(18.)).child(s))
                     .child(div().text_size(px(13.)).text_color(rgb(0x8a8a96)).child("Esc to go back"))
             }))
+            .children(stats_panel)
             .children(controls)
     }
 
@@ -1395,9 +1554,13 @@ impl Shell {
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(FAINT))
-                    .child("M mute · ↑↓ volume · F fullscreen · Esc back"),
+                    .child("M mute · ↑↓ volume · I stats · F fullscreen · Esc back"),
             )
             .child(sound)
+            .child(
+                bar_button("stats", "Stats", self.show_stats)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_stats(&ToggleStats, window, cx))),
+            )
             .child(
                 bar_button("fullscreen", if fullscreen { "Exit fullscreen" } else { "Fullscreen" }, false)
                     .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen())),

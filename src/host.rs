@@ -117,7 +117,7 @@ pub async fn run(a: HostArgs) -> Result<()> {
     let stop = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    session(a, report, stop, Duration::from_secs(10)).await
+    session(a, report, stop, Duration::from_secs(10), Arc::default()).await
 }
 
 fn print_event(e: HostEvent) {
@@ -162,6 +162,7 @@ pub struct Hosting {
     rt: Option<tokio::runtime::Runtime>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Hosting {
@@ -173,14 +174,20 @@ impl Hosting {
     ) -> Result<Self> {
         let rt = crate::runtime()?;
         let (stx, srx) = tokio::sync::oneshot::channel::<()>();
+        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p = paused.clone();
         let task = rt.spawn(async move {
             let stop = async {
                 let _ = srx.await;
             };
-            let r = session(a, report, stop, Duration::from_secs(1)).await;
+            let r = session(a, report, stop, Duration::from_secs(1), p).await;
             ended(r.err().map(|e| format!("{e:#}")));
         });
-        Ok(Hosting { rt: Some(rt), stop: Some(stx), task: Some(task) })
+        Ok(Hosting { rt: Some(rt), stop: Some(stx), task: Some(task), paused })
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -238,6 +245,7 @@ async fn session(
     report: Report,
     stop: impl std::future::Future<Output = ()>,
     stats_every: Duration,
+    paused: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     let bitrate = parse_bitrate(&a.bitrate)?;
     let cfg = Config::load();
@@ -353,14 +361,14 @@ async fn session(
     let (vtx, mut vrx) = mpsc::channel::<Vec<u8>>(16);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<String>();
     {
-        let (sealer, report) = (sealer.clone(), report.clone());
+        let (sealer, report, paused) = (sealer.clone(), report.clone(), paused.clone());
         std::thread::spawn(move || {
             let mut stdout = stdout;
             // (offset for this capture, last timestamp sent)
             let mut clock = (0u32, 0u32);
             let mut recent: Vec<Instant> = Vec::new();
             let msg = loop {
-                let r = video_pump(stdout, &sealer, &vtx, &report, stats_every, &mut clock);
+                let r = video_pump(stdout, &sealer, &vtx, &report, stats_every, &mut clock, &paused);
                 clock.0 = clock.1.wrapping_add(1000 / opts.fps.max(1));
                 if proc.stopped() || vtx.is_closed() {
                     break String::new();
@@ -413,9 +421,13 @@ async fn session(
     };
     let audio = {
         let sealer = sealer.clone();
+        let paused = paused.clone();
         let start = Instant::now();
         async move {
             while let Some(c) = arx.recv().await {
+                if paused.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
                 let mut pt = Vec::with_capacity(8 + c.pcm.len() * 2);
                 pt.extend_from_slice(&(start.elapsed().as_millis() as u32).to_be_bytes());
                 pt.extend_from_slice(&c.rate.to_be_bytes());
@@ -506,6 +518,7 @@ fn video_pump(
     report: &Report,
     stats_every: Duration,
     clock: &mut (u32, u32),
+    paused: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     let mut rd = flv::Reader::new(BufReader::with_capacity(1 << 20, stdout))?;
     let mut need_key = false;
@@ -531,11 +544,21 @@ fn video_pump(
         clock.1 = ts;
         pt.extend_from_slice(&ts.to_be_bytes());
         pt.extend_from_slice(&tag.body);
-        let rec = sealer.seal(flags, &pt);
         if flags & F_CONFIG != 0 {
+            let rec = sealer.seal(flags, &pt);
             tx.blocking_send(rec).map_err(|_| anyhow!("network closed"))?;
             continue;
         }
+        if paused.load(std::sync::atomic::Ordering::Relaxed) {
+            need_key = true;
+            let dt = t0.elapsed();
+            if dt >= stats_every {
+                report(HostEvent::Sending { fps: 0.0, mbps: 0.0, skipped: drops });
+                (t0, frames, bytes, drops) = (Instant::now(), 0, 0, 0);
+            }
+            continue;
+        }
+        let rec = sealer.seal(flags, &pt);
         if need_key && !key {
             drops += 1;
             continue;

@@ -480,3 +480,56 @@ fn mix(sources: Arc<Mutex<Vec<Source>>>, tx: mpsc::Sender<Chunk>) {
         let _ = tx.try_send(Chunk { rate: RATE, pcm });
     }
 }
+
+/// Global `Ctrl+Shift+P` hotkey on Windows so the host can pause/resume even
+/// when another window (a game, browser, or password prompt) has focus.
+pub struct GlobalHotkey {
+    tid: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for GlobalHotkey {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        unsafe {
+            let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub fn register_pause_hotkey(on_press: impl Fn() + Send + 'static) -> Option<GlobalHotkey> {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<u32>>(1);
+    let thread = std::thread::spawn(move || unsafe {
+        let tid = GetCurrentThreadId();
+        let mods = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
+        if RegisterHotKey(None, 1, mods, b'P' as u32).is_err() {
+            let _ = tx.send(None);
+            return;
+        }
+        let _ = tx.send(Some(tid));
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_HOTKEY {
+                on_press();
+            }
+        }
+        let _ = UnregisterHotKey(None, 1);
+    });
+    match rx.recv().ok().flatten() {
+        Some(tid) => Some(GlobalHotkey { tid, thread: Some(thread) }),
+        None => {
+            let _ = thread.join();
+            None
+        }
+    }
+}
