@@ -443,9 +443,18 @@ impl Relay {
                     tokio::try_join!(video, audio)?;
                     anyhow::Ok(())
                 };
+                // How sending to this viewer goes, every 5 s.
+                let net = async {
+                    let mut n = crate::diag::Net::default();
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        crate::diag!("relay", "to {vnick}: {}", n.line(&conn));
+                    }
+                };
                 tokio::select! {
                     _ = fwd => {}
                     _ = listen => {}
+                    _ = net => {}
                     _ = conn.closed() => {}
                 }
                 let mut r = room_arc.lock().unwrap();
