@@ -94,6 +94,7 @@ struct HostSlot {
 }
 
 struct ViewerSlot {
+    nick: String,
     video: mpsc::Sender<Rec>,
     audio: mpsc::Sender<Rec>,
     ctrl: mpsc::UnboundedSender<ServerMsg>,
@@ -107,9 +108,9 @@ impl Room {
         }
     }
 
-    fn tell_host_count(&self) {
+    fn tell_host_viewers(&self, joined: Option<String>, left: Option<String>) {
         if let Some(h) = &self.host {
-            let _ = h.ctrl.send(ServerMsg::Viewers { n: self.viewers.len() });
+            let _ = h.ctrl.send(ServerMsg::Viewers { n: self.viewers.len(), joined, left });
         }
     }
 
@@ -208,7 +209,7 @@ impl Relay {
     async fn handle(self: Arc<Self>, inc: quinn::Incoming) -> Result<()> {
         let conn = inc.await?;
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let Some(ClientMsg::Hello { v, room, role, host_token, password, protected }) =
+        let Some(ClientMsg::Hello { v, room, role, host_token, password, protected, viewer_nick }) =
             read_msg::<ClientMsg>(&mut recv).await?
         else {
             bail!("no hello");
@@ -258,10 +259,14 @@ impl Relay {
                         r.protected = protected;
                         r.host = Some(HostSlot { id, ctrl: ctx.clone(), conn: conn.clone() });
                         r.broadcast(ServerMsg::HostOnline { protected });
-                        r.tell_host_count();
+                        r.tell_host_viewers(None, None);
                     })
                 }
                 Role::Viewer => {
+                    let vnick = viewer_nick
+                        .map(|s| s.trim().chars().take(32).collect::<String>())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "a friend".into());
                     let (vtx, vrx) = mpsc::channel::<Rec>(VIDEO_QUEUE);
                     let (atx, arx) = mpsc::channel::<Rec>(AUDIO_QUEUE);
                     viewer_rx = Some((vrx, arx));
@@ -273,9 +278,9 @@ impl Relay {
                     });
                     r.viewers.insert(
                         id,
-                        ViewerSlot { video: vtx, audio: atx, ctrl: ctx.clone(), need_key: true },
+                        ViewerSlot { nick: vnick.clone(), video: vtx, audio: atx, ctrl: ctx.clone(), need_key: true },
                     );
-                    r.tell_host_count();
+                    r.tell_host_viewers(Some(vnick), None);
                     Ok(())
                 }
             }
@@ -348,8 +353,8 @@ impl Relay {
                     _ = conn.closed() => {}
                 }
                 let mut r = room_arc.lock().unwrap();
-                r.viewers.remove(&id);
-                r.tell_host_count();
+                let left = r.viewers.remove(&id).map(|v| v.nick);
+                r.tell_host_viewers(None, left);
             }
         }
         drop(recv);

@@ -45,6 +45,9 @@ pub enum ClientMsg {
         /// Host only: the room has a password, so viewers need it to decrypt.
         #[serde(default)]
         protected: bool,
+        /// Viewer only: optional nick shown to the host on join/leave.
+        #[serde(default)]
+        viewer_nick: Option<String>,
     },
 }
 
@@ -55,7 +58,13 @@ pub enum ServerMsg {
     Error { msg: String },
     HostOnline { protected: bool },
     HostOffline,
-    Viewers { n: usize },
+    Viewers {
+        n: usize,
+        #[serde(default)]
+        joined: Option<String>,
+        #[serde(default)]
+        left: Option<String>,
+    },
 }
 
 pub async fn write_record(s: &mut quinn::SendStream, body: &[u8]) -> Result<()> {

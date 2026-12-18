@@ -156,6 +156,7 @@ struct Live {
     fps: f64,
     mbps: f64,
     slow_at: Option<Instant>,
+    viewer_notice: Option<(Instant, String)>,
     /// When the capture last had to be restarted, and why.
     restarted: Option<(Instant, String)>,
     started: Instant,
@@ -394,9 +395,11 @@ impl Shell {
         };
         let n = nick.clone();
         let _ = Config::update(|c| c.last_watched = Some(n));
+        let my_nick = normalize_nick(&self.h_nick.read(cx).text());
         let p = WatchParams {
             server,
             nick,
+            viewer_nick: (!my_nick.is_empty()).then_some(my_nick),
             password: (!password.is_empty()).then_some(password),
             hwdec: self.launch.hwdec,
             audio: self.launch.audio,
@@ -578,6 +581,7 @@ impl Shell {
             server: Server::parse(if server_text.is_empty() { "127.0.0.1:4433" } else { &server_text })
                 .expect("checked above"),
             nick: nick.clone(),
+            viewer_nick: Some("(preview)".into()),
             password: (!password.is_empty()).then(|| password.clone()),
             hwdec: false,
             audio: false,
@@ -695,6 +699,7 @@ impl Shell {
             fps: 0.0,
             mbps: 0.0,
             slow_at: None,
+            viewer_notice: None,
             restarted: None,
             started: Instant::now(),
             preview_params,
@@ -738,6 +743,13 @@ impl Shell {
                 }
                 HostEvent::Audio(a) => l.audio = Some(a),
                 HostEvent::Viewers(n) => l.viewers = n,
+                HostEvent::ViewerJoined(nick) if nick != "(preview)" => {
+                    l.viewer_notice = Some((Instant::now(), format!("{nick} joined")));
+                }
+                HostEvent::ViewerLeft(nick) if nick != "(preview)" => {
+                    l.viewer_notice = Some((Instant::now(), format!("{nick} left")));
+                }
+                HostEvent::ViewerJoined(_) | HostEvent::ViewerLeft(_) => {}
                 HostEvent::Sending { fps, mbps, .. } => {
                     l.fps = fps;
                     l.mbps = mbps;
@@ -1289,6 +1301,11 @@ impl Shell {
             .child(stat("fps sent", if l.fps > 0.0 { format!("{:.0}", l.fps) } else { "–".into() }))
             .child(stat("Mbps up", if l.mbps > 0.0 { format!("{:.1}", l.mbps) } else { "–".into() }));
         let slow = l.slow_at.is_some_and(|t| t.elapsed() < Duration::from_secs(8));
+        let viewer_notice = l
+            .viewer_notice
+            .as_ref()
+            .filter(|(t, _)| t.elapsed() < Duration::from_secs(8))
+            .map(|(_, msg)| msg.clone());
         let restarted = l
             .restarted
             .as_ref()
@@ -1366,6 +1383,16 @@ impl Shell {
                     .gap(px(18.))
                     .child(header)
                     .child(stats)
+                    .children(viewer_notice.map(|msg| {
+                        div()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .bg(rgb(PANEL))
+                            .text_size(px(13.))
+                            .text_color(rgb(TEXT))
+                            .child(msg)
+                    }))
                     .children(paused.then(|| {
                         div()
                             .px(px(12.))
