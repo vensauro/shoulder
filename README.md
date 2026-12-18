@@ -210,7 +210,7 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
 
 - No browser viewer yet (planned: WebTransport + WebCodecs served by the relay).
 - **Windows host:** exclusive-fullscreen games can capture black on some drivers; use borderless windowed.
-- **Audio** goes out uncompressed (about 1.5 Mbps) and includes the whole system's sound unless you pick apps.
+- **Audio** is Opus-compressed (~0.1 Mbps) and includes the whole system's sound unless you pick apps.
 - Not ported from Overshoulder: voice/text chat, webcam overlay, accounts, invitations and
   moderation, recording. Use Discord or similar for voice alongside it.
 - H.264 only.

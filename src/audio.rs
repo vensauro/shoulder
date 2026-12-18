@@ -2,8 +2,8 @@
 //!
 //! Capture: Windows records what the speakers play (WASAPI loopback through
 //! cpal); Linux records the monitor of the default output with `parec`, which
-//! works with both PulseAudio and PipeWire. Audio travels as 16-bit stereo PCM
-//! in 10 ms chunks (about 1.5 Mbps, small next to the video).
+//! works with both PulseAudio and PipeWire. Audio is resampled to 48 kHz stereo
+//! and Opus-encoded in 20 ms frames (~0.1 Mbps).
 //!
 //! Playback keeps a short buffer (~40 ms). If it grows past 150 ms it is cut
 //! back so audio never drifts behind the picture.
@@ -367,4 +367,132 @@ where
         None,
     )?;
     Ok(s)
+}
+
+pub const OPUS_RATE: u32 = 48_000;
+/// 20 ms of 48 kHz interleaved stereo (`960 * 2` i16s).
+const OPUS_FRAME_SAMPLES: usize = 960 * 2;
+const OPUS_BITRATE: i32 = 96_000;
+
+pub struct OpusEncoder {
+    enc: opus2::Encoder,
+    buf: Vec<i16>,
+    out: Vec<u8>,
+    pos: f64,
+    prev_l: i16,
+    prev_r: i16,
+}
+
+impl OpusEncoder {
+    pub fn new() -> Result<Self> {
+        use opus2::{Application, Bitrate, Channels, Encoder};
+        let mut enc = Encoder::new(OPUS_RATE, Channels::Stereo, Application::Audio)
+            .map_err(|e| anyhow::anyhow!("opus encoder: {e}"))?;
+        enc.set_bitrate(Bitrate::Bits(OPUS_BITRATE))
+            .map_err(|e| anyhow::anyhow!("opus bitrate: {e}"))?;
+        Ok(Self {
+            enc,
+            buf: Vec::with_capacity(OPUS_FRAME_SAMPLES * 2),
+            out: vec![0u8; 4000],
+            pos: 0.0,
+            prev_l: 0,
+            prev_r: 0,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.pos = 0.0;
+        self.prev_l = 0;
+        self.prev_r = 0;
+    }
+
+    pub fn push(&mut self, rate: u32, pcm: &[i16], mut on_packet: impl FnMut(&[u8])) -> Result<()> {
+        if rate == OPUS_RATE {
+            self.buf.extend_from_slice(pcm);
+        } else if rate > 0 && pcm.len() >= 2 {
+            let frames = pcm.len() / 2;
+            let step = rate as f64 / OPUS_RATE as f64;
+            while self.pos < frames as f64 {
+                let i = self.pos.floor() as isize;
+                let frac = (self.pos - i as f64) as f32;
+                let (l0, r0) = if i <= 0 {
+                    (self.prev_l, self.prev_r)
+                } else {
+                    let u = (i as usize - 1) * 2;
+                    (pcm[u], pcm[u + 1])
+                };
+                let (l1, r1) = if i < 0 {
+                    (pcm[0], pcm[1])
+                } else {
+                    let u = (i as usize).min(frames - 1) * 2;
+                    (pcm[u], pcm[u + 1])
+                };
+                let l = l0 as f32 + (l1 as f32 - l0 as f32) * frac;
+                let r = r0 as f32 + (r1 as f32 - r0 as f32) * frac;
+                self.buf.push(l.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+                self.buf.push(r.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+                self.pos += step;
+            }
+            self.pos -= frames as f64;
+            let last = (frames - 1) * 2;
+            self.prev_l = pcm[last];
+            self.prev_r = pcm[last + 1];
+        }
+        while self.buf.len() >= OPUS_FRAME_SAMPLES {
+            let n = self
+                .enc
+                .encode(&self.buf[..OPUS_FRAME_SAMPLES], &mut self.out)
+                .map_err(|e| anyhow::anyhow!("opus encode: {e}"))?;
+            self.buf.drain(..OPUS_FRAME_SAMPLES);
+            on_packet(&self.out[..n]);
+        }
+        Ok(())
+    }
+}
+
+pub struct OpusDecoder {
+    dec: opus2::Decoder,
+    pcm: Vec<i16>,
+}
+
+impl OpusDecoder {
+    pub fn new() -> Result<Self> {
+        use opus2::{Channels, Decoder};
+        let dec = Decoder::new(OPUS_RATE, Channels::Stereo)
+            .map_err(|e| anyhow::anyhow!("opus decoder: {e}"))?;
+        Ok(Self {
+            dec,
+            // Max Opus frame is 120 ms at 48 kHz = 5760 stereo samples.
+            pcm: vec![0i16; 5760 * 2],
+        })
+    }
+
+    pub fn decode(&mut self, packet: &[u8]) -> Result<&[i16]> {
+        let frames = self
+            .dec
+            .decode(packet, &mut self.pcm, false)
+            .map_err(|e| anyhow::anyhow!("opus decode: {e}"))?;
+        Ok(&self.pcm[..frames * 2])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opus_roundtrip() {
+        let mut enc = OpusEncoder::new().unwrap();
+        let mut dec = OpusDecoder::new().unwrap();
+        let pcm: Vec<i16> = (0..OPUS_FRAME_SAMPLES)
+            .map(|i| (((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 8000.0) as i16)
+            .collect();
+        let mut packets = Vec::new();
+        enc.push(48_000, &pcm, |p| packets.push(p.to_vec())).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].len() < 600, "unexpectedly large opus packet: {}", packets[0].len());
+        let decoded = dec.decode(&packets[0]).unwrap();
+        assert_eq!(decoded.len(), OPUS_FRAME_SAMPLES);
+    }
 }
