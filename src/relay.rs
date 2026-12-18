@@ -38,7 +38,9 @@ pub struct ServeArgs {
     pub data: Option<PathBuf>,
 }
 
-pub async fn serve(a: ServeArgs) -> Result<()> {
+pub async fn serve(mut a: ServeArgs) -> Result<()> {
+    // An empty SHOULDER_PASSWORD (a blank env var) means no password, not the password "".
+    a.password = a.password.filter(|p| !p.trim().is_empty());
     let dir = a.data.unwrap_or_else(|| tls::data_dir().join("server"));
     let id = tls::load_or_create(&dir)?;
     let ep = tls::server_endpoint(&id, a.listen)?;
