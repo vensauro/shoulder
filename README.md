@@ -37,7 +37,11 @@ cleanly but are **not yet tried on a real Linux desktop**.
 
 Every computer needs **ffmpeg**, 6.1 or newer for AV1 and HEVC (an older one still works, with H.264):
 
-- Windows: `winget install Gyan.FFmpeg`
+- Windows: nothing to do. If ffmpeg isn't there, the app offers to download it (about 120 MB,
+  gyan.dev's "essentials" build of ffmpeg 9.1) into its own folder; `shoulder get-ffmpeg` does the same from a terminal.
+  Or install it yourself: `winget install Gyan.FFmpeg`.
+- Anywhere: an `ffmpeg` (`ffmpeg.exe`) next to the `shoulder` program is used before the one on the PATH,
+  and `SHOULDER_FFMPEG=/path/to/ffmpeg` picks one explicitly.
 - Ubuntu/Debian: `sudo apt install ffmpeg pulseaudio-utils`. Picking which apps friends hear also
   uses PipeWire's `pw-link` and `pw-dump` (package `pipewire-bin`, already there on desktops running PipeWire).
 - Hosting from Linux **Wayland** also needs GStreamer's PipeWire plugin:
@@ -52,10 +56,11 @@ for a VPS. They are built by GitHub Actions when a `v*` tag is pushed. Or build 
 cargo build --release
 ```
 
-Linux build dependencies: `sudo apt install build-essential pkg-config libasound2-dev` (add
-`libxkbcommon-dev libwayland-dev libfontconfig-dev` if the build asks for them). The Linux binary
-only links to ALSA and glibc; GPUI loads Wayland, X11 and Vulkan at run time, so it needs a working
-Vulkan driver (Mesa or the GPU vendor's, as on any normal desktop).
+Linux build dependencies: `sudo apt install build-essential pkg-config libasound2-dev
+libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libwayland-dev libfontconfig-dev`.
+The Linux binary links to ALSA, libxcb and libxkbcommon(-x11), which every desktop has; GPUI loads
+Wayland and Vulkan at run time, so it needs a working Vulkan driver (Mesa or the GPU vendor's, as on
+any normal desktop).
 
 ## The app
 

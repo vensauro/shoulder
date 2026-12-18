@@ -63,8 +63,29 @@ impl Encoder {
     }
 }
 
+#[cfg(windows)]
+const FFMPEG_EXE: &str = "ffmpeg.exe";
+#[cfg(not(windows))]
+const FFMPEG_EXE: &str = "ffmpeg";
+
+/// Where the app keeps the ffmpeg it downloaded itself.
+pub fn own_ffmpeg() -> std::path::PathBuf {
+    crate::tls::data_dir().join("ffmpeg").join(FFMPEG_EXE)
+}
+
+/// The ffmpeg to run: `SHOULDER_FFMPEG`, else one next to this program, else
+/// the one the app downloaded, else whatever `ffmpeg` is on the PATH.
 pub fn ffmpeg_bin() -> String {
-    std::env::var("SHOULDER_FFMPEG").unwrap_or_else(|_| "ffmpeg".into())
+    if let Ok(p) = std::env::var("SHOULDER_FFMPEG") {
+        return p;
+    }
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(FFMPEG_EXE)));
+    [beside, Some(own_ffmpeg())]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ffmpeg".into())
 }
 
 /// An ffmpeg command that opens no console window (the app has none).
@@ -106,7 +127,10 @@ pub fn check_ffmpeg() -> Result<()> {
         .unwrap_or(false);
     if !ok {
         #[cfg(windows)]
-        bail!("ffmpeg was not found. Install it with:  winget install Gyan.FFmpeg  (then open a new terminal)");
+        bail!(
+            "ffmpeg was not found. Download it from the app, or run:  shoulder get-ffmpeg  \
+             (or install it with:  winget install Gyan.FFmpeg)"
+        );
         #[cfg(not(windows))]
         bail!("ffmpeg was not found. Install it with your package manager, e.g.  sudo apt install ffmpeg");
     }

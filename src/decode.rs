@@ -124,6 +124,15 @@ static CAPS: OnceLock<Caps> = OnceLock::new();
 /// What this computer can decode. Finding out takes up to a second or two
 /// the first time; [`warm_up`] starts that early.
 pub fn caps() -> &'static Caps {
+    if let Some(c) = CAPS.get() {
+        return c;
+    }
+    // Without ffmpeg nothing decodes. Don't keep that answer: the app can
+    // download ffmpeg while it runs, and then this is asked again.
+    if crate::capture::check_ffmpeg().is_err() {
+        static NONE: OnceLock<Caps> = OnceLock::new();
+        return NONE.get_or_init(probe);
+    }
     CAPS.get_or_init(probe)
 }
 

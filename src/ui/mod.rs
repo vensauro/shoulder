@@ -29,6 +29,7 @@ use gpui::{
     RenderImage, ScrollEvent, SharedString, Stateful, Task, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -178,9 +179,23 @@ struct Live {
     _tick: Task<()>,
 }
 
+/// Whether ffmpeg is there: nothing can be watched or hosted without it.
+enum Ffmpeg {
+    Checking,
+    Found,
+    Missing,
+    /// Bytes downloaded so far.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Downloading(Arc<AtomicU64>),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Failed(String),
+}
+
 struct Shell {
     focus: FocusHandle,
     tab: Tab,
+    ffmpeg: Ffmpeg,
+    _ffmpeg_task: Option<Task<()>>,
     // Watch tab
     nick: Entity<TextInput>,
     password: Entity<TextInput>,
@@ -255,6 +270,8 @@ impl Shell {
         Shell {
             focus: cx.focus_handle(),
             tab: Tab::Watch,
+            ffmpeg: Ffmpeg::Checking,
+            _ffmpeg_task: None,
             nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens", &nick, false)),
             password: cx.new(|cx| TextInput::new(cx, "only if the host set one", "", true)),
             my_nick: cx.new(|cx| TextInput::new(cx, "shown when watching", &my_nick, false)),
@@ -302,6 +319,115 @@ impl Shell {
         }
         window.set_window_title("shoulder");
         cx.activate(true);
+        self.check_ffmpeg(cx);
+    }
+
+    fn check_ffmpeg(&mut self, cx: &mut Context<Self>) {
+        self.ffmpeg = Ffmpeg::Checking;
+        self._ffmpeg_task = Some(cx.spawn(async move |this, cx| {
+            let ok = cx.background_executor().spawn(async { crate::capture::check_ffmpeg().is_ok() }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.ffmpeg = if ok { Ffmpeg::Found } else { Ffmpeg::Missing };
+                cx.notify();
+            });
+        }));
+    }
+
+    #[cfg(windows)]
+    fn download_ffmpeg(&mut self, cx: &mut Context<Self>) {
+        let got = Arc::new(AtomicU64::new(0));
+        self.ffmpeg = Ffmpeg::Downloading(got.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let r = crate::getffmpeg::download(|b| got.store(b, Relaxed));
+            let _ = tx.send_blocking(r.map_err(|e| format!("{e:#}")));
+        });
+        self._ffmpeg_task = Some(cx.spawn(async move |this, cx| {
+            let result = loop {
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(async_channel::TryRecvError::Closed) => break Err("the download stopped".into()),
+                    Err(async_channel::TryRecvError::Empty) => {}
+                }
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                // Redraw, for the progress.
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            };
+            let _ = this.update(cx, |s, cx| {
+                s.ffmpeg = match result {
+                    Ok(_) => {
+                        // What this PC decodes couldn't be found out without ffmpeg.
+                        crate::decode::warm_up();
+                        Ffmpeg::Found
+                    }
+                    Err(e) => Ffmpeg::Failed(e),
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Says when ffmpeg is missing, and offers to get it.
+    fn render_ffmpeg(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (text, error) = match &self.ffmpeg {
+            Ffmpeg::Checking | Ffmpeg::Found => return None,
+            Ffmpeg::Missing => ("ffmpeg isn't on this computer. The app needs it to watch and to host.".to_string(), None),
+            Ffmpeg::Downloading(_got) => {
+                #[cfg(windows)]
+                let t = format!(
+                    "Downloading ffmpeg… {} of about {} MB",
+                    _got.load(Relaxed) / 1_000_000,
+                    crate::getffmpeg::SIZE_MB
+                );
+                #[cfg(not(windows))]
+                let t = String::new();
+                (t, None)
+            }
+            Ffmpeg::Failed(e) => ("Couldn't download ffmpeg.".to_string(), Some(SharedString::from(e.clone()))),
+        };
+        let panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(14.))
+            .rounded(px(10.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(ACCENT))
+            .child(div().text_size(px(14.)).child(text))
+            .children(error.map(error_line));
+        #[cfg(windows)]
+        let panel = if matches!(self.ffmpeg, Ffmpeg::Downloading(_)) {
+            panel
+        } else {
+            let label = match self.ffmpeg {
+                Ffmpeg::Failed(_) => "Try again".to_string(),
+                _ => format!("Download ffmpeg (about {} MB)", crate::getffmpeg::SIZE_MB),
+            };
+            panel
+                .child(
+                    div().flex().child(
+                        chip("get-ffmpeg".into(), label, true)
+                            .on_click(cx.listener(|this, _, _, cx| this.download_ffmpeg(cx))),
+                    ),
+                )
+                .child(hint("Or install it yourself:  winget install Gyan.FFmpeg"))
+        };
+        #[cfg(not(windows))]
+        let panel = panel
+            .child(hint(
+                "Install it with your package manager, e.g.  sudo apt install ffmpeg  \
+                 (Fedora: sudo dnf install ffmpeg, Arch: sudo pacman -S ffmpeg)",
+            ))
+            .child(
+                div().flex().child(
+                    chip("check-ffmpeg".into(), "Check again", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.check_ffmpeg(cx))),
+                ),
+            );
+        Some(panel)
     }
 
     fn fields(&self) -> Vec<&Entity<TextInput>> {
@@ -962,6 +1088,7 @@ impl Shell {
                                     )
                                     .child(div().text_size(px(15.)).text_color(rgb(MUTED)).child(subtitle)),
                             )
+                            .children(self.render_ffmpeg(cx))
                             .child(body),
                     ),
             )
