@@ -24,9 +24,11 @@ use crate::proto::{normalize_nick, valid_nick};
 use crate::viewer::{Event, Shared, State, Watch, WatchParams};
 use anyhow::Result;
 use gpui::{
-    actions, canvas, div, img, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, Div, Entity,
-    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    RenderImage, ScrollEvent, SharedString, Stateful, Task, Window, WindowBounds, WindowOptions,
+    actions, canvas, div, img, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, CursorStyle,
+    Decorations, DispatchPhase, Div, Entity, FocusHandle, Focusable, HitboxBehavior, KeyBinding,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, RenderImage, ResizeEdge, ScrollEvent,
+    SharedString, Stateful, Task, Tiling, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowDecorations, WindowOptions,
 };
 use gpui_platform::application;
 use std::sync::atomic::AtomicU64;
@@ -88,6 +90,13 @@ pub fn run(launch: Launch) -> Result<()> {
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // The app draws its own title bar everywhere (see `titlebar`).
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Shoulder".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(gpui::point(px(12.), px(11.))),
+                }),
+                window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| Shell::new(launch, window, cx)),
@@ -212,6 +221,9 @@ struct Shell {
     /// Where Settings goes back to.
     back_to: Tab,
     s_error: Option<SharedString>,
+    /// Why deleting the downloaded ffmpeg failed.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    f_error: Option<SharedString>,
     quality: Quality,
     sound: SoundChoice,
     /// Screens to pick from (Windows), and the one picked.
@@ -285,6 +297,7 @@ impl Shell {
             }),
             back_to: Tab::Watch,
             s_error: None,
+            f_error: None,
             quality: cfg.host_quality.unwrap_or_default(),
             sound: cfg.host_sound.clone().unwrap_or_default(),
             screens: Vec::new(),
@@ -1165,6 +1178,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
             )
             .child(hint("Enter to save"))
+            .children(self.render_ffmpeg_settings(cx))
             .child(
                 div()
                     .mt(px(14.))
@@ -1183,6 +1197,62 @@ impl Shell {
                         ),
                     ),
             )
+    }
+
+    /// Which ffmpeg the app uses and, when it's the one the app downloaded,
+    /// a way to delete it.
+    #[cfg(windows)]
+    fn render_ffmpeg_settings(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if matches!(self.ffmpeg, Ffmpeg::Checking | Ffmpeg::Downloading(_)) {
+            return None;
+        }
+        let downloaded = crate::getffmpeg::downloaded_size();
+        let used = crate::capture::ffmpeg_bin();
+        let own = crate::capture::own_ffmpeg();
+        let using_own = downloaded.is_some() && std::path::Path::new(&used) == own;
+        let text = match (&self.ffmpeg, downloaded) {
+            (Ffmpeg::Missing | Ffmpeg::Failed(_), _) => "Not installed.".to_string(),
+            (_, Some(size)) if using_own => format!(
+                "Downloaded by this app ({} MB), in {}",
+                size / 1_000_000,
+                own.parent().map(|d| d.display().to_string()).unwrap_or_default()
+            ),
+            (_, Some(size)) => format!(
+                "Using {used}. The copy this app downloaded ({} MB) isn't used.",
+                size / 1_000_000
+            ),
+            (_, None) if used == "ffmpeg" => "Using the one installed on this computer.".to_string(),
+            (_, None) => format!("Using {used}"),
+        };
+        let section = div()
+            .mt(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("ffmpeg"))
+            .child(hint(text))
+            .children(self.f_error.clone().map(error_line));
+        Some(match downloaded {
+            Some(_) => section.child(
+                div().flex().child(
+                    chip("delete-ffmpeg".into(), "Delete downloaded ffmpeg", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.f_error = crate::getffmpeg::remove().err().map(|e| format!("{e:#}").into());
+                            if this.f_error.is_none() {
+                                this.check_ffmpeg(cx);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                ),
+            ),
+            None => section,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn render_ffmpeg_settings(&self, _: &mut Context<Self>) -> Option<Div> {
+        None
     }
 
     fn render_host_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2138,16 +2208,248 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = if self.watching.is_some() {
+            self.render_watching(window, cx).into_any_element()
+        } else if self.live.is_some() {
+            self.render_live(window, cx).into_any_element()
+        } else {
+            self.render_home(window, cx).into_any_element()
+        };
         let root = div()
             .size_full()
             .font_family(".SystemUIFont")
             .on_action(cx.listener(Self::toggle_fullscreen));
-        if self.watching.is_some() {
-            root.child(self.render_watching(window, cx).into_any_element())
-        } else if self.live.is_some() {
-            root.child(self.render_live(window, cx).into_any_element())
+        let chrome = Chrome::of(window);
+        if window.is_fullscreen() || matches!(chrome, Chrome::System) {
+            return root.child(page);
+        }
+        // Linux windows get a thin border while floating; Windows and macOS
+        // draw their own around the window.
+        let framed = match chrome {
+            Chrome::Linux(tiling) => !tiling.is_tiled() && !window.is_maximized(),
+            _ => false,
+        };
+        root.flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .when(framed, |d| d.border_1().border_color(rgb(0x2c2c34)))
+            .child(titlebar(chrome, window))
+            .child(div().flex_1().min_h_0().relative().child(page))
+            .when_some(
+                match chrome {
+                    Chrome::Linux(tiling) => Some(resize_edges(tiling)),
+                    _ => None,
+                },
+                |d, edges| d.child(edges),
+            )
+    }
+}
+
+/// Who draws the window's frame, and how the app's title bar works with it.
+#[derive(Clone, Copy)]
+enum Chrome {
+    /// The system draws the title bar (a Linux compositor that insists on
+    /// its own): the app draws none.
+    System,
+    /// The system title bar is hidden; Windows resizes the window from its
+    /// edges and is told which parts of the app's bar are which buttons.
+    Windows,
+    /// The system title bar is hidden but its traffic lights stay.
+    Mac,
+    /// The app draws everything (GNOME on Wayland, and wherever else the
+    /// compositor lets it), resize edges included.
+    Linux(Tiling),
+}
+
+impl Chrome {
+    fn of(window: &Window) -> Self {
+        if cfg!(windows) {
+            Chrome::Windows
+        } else if cfg!(target_os = "macos") {
+            Chrome::Mac
         } else {
-            root.child(self.render_home(window, cx).into_any_element())
+            match window.window_decorations() {
+                Decorations::Client { tiling } => Chrome::Linux(tiling),
+                Decorations::Server => Chrome::System,
+            }
         }
     }
+}
+
+const TITLEBAR: f32 = 34.;
+/// How far in from the window's edges a press resizes it (Linux).
+const EDGE: f32 = 6.;
+/// Room left for macOS's traffic lights.
+const TRAFFIC_LIGHTS: f32 = 78.;
+
+/// The app's title bar: the name, room to drag the window by, and minimize,
+/// maximize and close (macOS keeps its own traffic lights instead).
+fn titlebar(chrome: Chrome, window: &Window) -> Stateful<Div> {
+    let maximized = window.is_maximized();
+    let windows = matches!(chrome, Chrome::Windows);
+    let button = |id: &'static str, area: WindowControlArea, icon: Div| {
+        let b = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(MUTED))
+            .hover(|s| s.bg(rgb(PANEL)).text_color(rgb(TEXT)))
+            .child(icon);
+        if windows {
+            // Windows works these itself, so they get its snap layouts
+            // and the rest; a click never reaches the app.
+            b.w(px(46.)).h_full().window_control_area(area)
+        } else {
+            b.w(px(28.)).h(px(24.)).rounded(px(6.)).cursor_pointer().on_click(move |_, window, _| {
+                match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Close => window.remove_window(),
+                    WindowControlArea::Drag => {}
+                }
+            })
+        }
+    };
+    let outline = |s: f32| div().size(px(s)).border_1().border_color(rgb(MUTED));
+    let max_icon = if maximized {
+        // Two overlapping windows: restore.
+        div()
+            .size(px(10.))
+            .relative()
+            .child(outline(8.).absolute().top_0().right_0())
+            .child(outline(8.).absolute().bottom_0().left_0().bg(rgb(BG)))
+    } else {
+        outline(10.)
+    };
+    let drag = div()
+        .id("titlebar-drag")
+        .flex_1()
+        .h_full()
+        .flex()
+        .items_center()
+        .pl(px(if matches!(chrome, Chrome::Mac) { TRAFFIC_LIGHTS } else { 14. }))
+        .text_size(px(13.))
+        .text_color(rgb(MUTED))
+        .child("Shoulder");
+    let drag = match chrome {
+        Chrome::Windows => drag.window_control_area(WindowControlArea::Drag),
+        Chrome::Mac => drag.on_mouse_down(MouseButton::Left, |e, window, _| {
+            if e.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        }),
+        _ => drag
+            .on_mouse_down(MouseButton::Left, |e, window, _| {
+                if e.click_count == 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .on_mouse_down(MouseButton::Right, |e, window, _| window.show_window_menu(e.position)),
+    };
+    div()
+        .id("titlebar")
+        .h(px(TITLEBAR))
+        .flex_none()
+        .w_full()
+        .flex()
+        .items_center()
+        .when(!windows, |d| d.pr(px(6.)))
+        .bg(rgb(BG))
+        .child(drag)
+        .when(!matches!(chrome, Chrome::Mac), |d| {
+            d.child(
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .when(!windows, |d| d.gap(px(4.)))
+                    .child(button(
+                        "win-min",
+                        WindowControlArea::Min,
+                        div().w(px(10.)).h(px(1.)).bg(rgb(MUTED)),
+                    ))
+                    .child(button("win-max", WindowControlArea::Max, max_icon))
+                    .child(
+                        button("win-close", WindowControlArea::Close, div().text_size(px(14.)).child("✕"))
+                            .hover(|s| s.bg(rgb(LIVE)).text_color(rgb(TEXT))),
+                    ),
+            )
+        })
+}
+
+/// Resize handles along the window's free edges: the cursor shows them, and
+/// a press there resizes the window instead of reaching what's under it.
+fn resize_edges(tiling: Tiling) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            if window.is_maximized() {
+                return;
+            }
+            let size = window.viewport_size();
+            if let Some(edge) = resize_edge(window.mouse_position(), size, tiling) {
+                window.set_cursor_style(
+                    match edge {
+                        ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+                        ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
+                        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+                        ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+                    },
+                    &hitbox,
+                );
+            }
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || e.button != MouseButton::Left || window.is_maximized() {
+                    return;
+                }
+                if let Some(edge) = resize_edge(e.position, window.viewport_size(), tiling) {
+                    window.start_window_resize(edge);
+                    cx.stop_propagation();
+                }
+            });
+            // Moving the pointer changes the cursor near the edges.
+            window.on_mouse_event(|_: &MouseMoveEvent, phase, window, _| {
+                if phase == DispatchPhase::Bubble {
+                    let p = window.mouse_position();
+                    let s = window.viewport_size();
+                    if p.x < px(EDGE * 2.)
+                        || p.y < px(EDGE * 2.)
+                        || p.x > s.width - px(EDGE * 2.)
+                        || p.y > s.height - px(EDGE * 2.)
+                    {
+                        window.refresh();
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Which edge or corner `pos` is on, leaving out the tiled sides.
+fn resize_edge(pos: gpui::Point<Pixels>, size: gpui::Size<Pixels>, tiling: Tiling) -> Option<ResizeEdge> {
+    let e = px(EDGE);
+    let top = !tiling.top && pos.y < e;
+    let bottom = !tiling.bottom && pos.y > size.height - e;
+    let left = !tiling.left && pos.x < e;
+    let right = !tiling.right && pos.x > size.width - e;
+    Some(match (top, bottom, left, right) {
+        (true, _, true, _) => ResizeEdge::TopLeft,
+        (true, _, _, true) => ResizeEdge::TopRight,
+        (_, true, true, _) => ResizeEdge::BottomLeft,
+        (_, true, _, true) => ResizeEdge::BottomRight,
+        (true, ..) => ResizeEdge::Top,
+        (_, true, ..) => ResizeEdge::Bottom,
+        (_, _, true, _) => ResizeEdge::Left,
+        (_, _, _, true) => ResizeEdge::Right,
+        _ => return None,
+    })
 }
