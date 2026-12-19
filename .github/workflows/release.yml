@@ -11,6 +11,8 @@ permissions:
   contents: write
 
 env:
+  # Release builds replace themselves when a newer release is out (src/update.rs).
+  SHOULDER_UPDATER: "1"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -73,6 +75,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # The app checks what it downloads against this before it replaces itself.
+      - run: cd dist && sha256sum shoulder-* > SHA256SUMS && cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*

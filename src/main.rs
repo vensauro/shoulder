@@ -38,6 +38,10 @@ mod pipewire;
 mod win;
 #[cfg(all(feature = "client", windows))]
 mod getffmpeg;
+#[cfg(feature = "client")]
+mod update;
+#[cfg(all(feature = "client", target_os = "linux"))]
+mod desktop;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

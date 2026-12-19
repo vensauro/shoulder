@@ -24,7 +24,8 @@ use crate::proto::{normalize_nick, valid_nick};
 use crate::viewer::{Event, Shared, State, Watch, WatchParams};
 use anyhow::Result;
 use gpui::{
-    actions, canvas, div, img, prelude::*, px, rgb, size, AnyElement, App, Bounds, Context, CursorStyle,
+    actions, canvas, div, img, prelude::*, px, rgb, rgba, size, svg, AnyElement, App, AssetSource, Bounds,
+    Context, CursorStyle,
     Decorations, DispatchPhase, Div, Entity, FocusHandle, Focusable, HitboxBehavior, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, RenderImage, ResizeEdge, ScrollEvent,
     SharedString, Stateful, Task, Tiling, TitlebarOptions, Window, WindowBounds, WindowControlArea,
@@ -56,6 +57,46 @@ const LIVE_HOVER: u32 = 0xf05a5f;
 const PANEL: u32 = 0x1c1c22;
 const ERROR: u32 = 0xff7a7a;
 
+/// The app's icon, small, for the title bar.
+const LOGO_PNG: &[u8] = include_bytes!("../../assets/icon/shoulder-32.png");
+fn logo() -> Arc<gpui::Image> {
+    static LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, LOGO_PNG.to_vec())))
+        .clone()
+}
+
+/// An arrow into a tray: a new version can be installed.
+const UPDATE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2v7.6"/><path d="M4.6 6.6 8 10l3.4-3.4"/><path d="M2.6 11.2v1.4c0 .7.5 1.2 1.2 1.2h8.4c.7 0 1.2-.5 1.2-1.2v-1.4"/></svg>"##;
+
+/// Icons drawn by `svg()`, built into the program.
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        Ok(match path {
+            "icons/update.svg" => Some(UPDATE_SVG.as_bytes().into()),
+            _ => None,
+        })
+    }
+
+    fn list(&self, _: &str) -> Result<Vec<SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
+/// How often a running app looks for a newer version again.
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+/// A newer version of the app, and where installing it stands.
+enum Update {
+    /// Nothing newer (or not known yet).
+    None,
+    Available(String),
+    /// Bytes downloaded so far.
+    Installing(String, Arc<AtomicU64>),
+    Failed(String, String),
+}
+
 /// How long the controls stay up after the mouse moves or the volume changes.
 const CONTROLS_SHOWN: Duration = Duration::from_millis(3000);
 
@@ -73,7 +114,10 @@ pub fn run(launch: Launch) -> Result<()> {
     // Finding out what this computer decodes takes a moment: start now, so
     // watching starts at once.
     crate::decode::warm_up();
-    application().run(move |cx: &mut App| {
+    crate::update::clean_up();
+    #[cfg(target_os = "linux")]
+    crate::desktop::install();
+    application().with_assets(Assets).run(move |cx: &mut App| {
         text_input::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("enter", Submit, Some("Home")),
@@ -102,6 +146,12 @@ pub fn run(launch: Launch) -> Result<()> {
                     traffic_light_position: Some(gpui::point(px(12.), px(11.))),
                 }),
                 window_decorations: Some(WindowDecorations::Client),
+                // Windows takes the icon from the program file (build.rs);
+                // Linux from here (X11) or the desktop entry (Wayland).
+                #[cfg(target_os = "linux")]
+                app_id: Some(crate::desktop::APP_ID.into()),
+                #[cfg(target_os = "linux")]
+                icon: crate::desktop::window_icon(),
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| Shell::new(launch, window, cx)),
@@ -244,6 +294,11 @@ struct Shell {
     tab: Tab,
     ffmpeg: Ffmpeg,
     _ffmpeg_task: Option<Task<()>>,
+    update: Update,
+    /// Settings: what the last check found, when the user asked for one.
+    update_note: Option<SharedString>,
+    _update_check: Option<Task<()>>,
+    _update_task: Option<Task<()>>,
     // Watch tab
     nick: Entity<TextInput>,
     password: Entity<TextInput>,
@@ -333,6 +388,10 @@ impl Shell {
             tab: Tab::Watch,
             ffmpeg: Ffmpeg::Checking,
             _ffmpeg_task: None,
+            update: Update::None,
+            update_note: None,
+            _update_check: None,
+            _update_task: None,
             nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens", &nick, false)),
             password: cx.new(|cx| TextInput::new(cx, "only if the host set one", "", true)),
             my_nick: cx.new(|cx| TextInput::new(cx, "shown when watching", &my_nick, false)),
@@ -388,6 +447,196 @@ impl Shell {
         }
         window.set_window_title("shoulder");
         self.check_ffmpeg(cx);
+        self.watch_for_updates(cx);
+    }
+
+    /// Asks GitHub for a newer version now, then every few hours.
+    fn watch_for_updates(&mut self, cx: &mut Context<Self>) {
+        self._update_check = Some(cx.spawn(async move |this, cx| loop {
+            let found = cx.background_executor().spawn(async { crate::update::check() }).await;
+            let alive = this.update(cx, |s, cx| {
+                if let Ok(Some(tag)) = found {
+                    if matches!(s.update, Update::None) {
+                        s.update = Update::Available(tag);
+                        cx.notify();
+                    }
+                }
+            });
+            if alive.is_err() {
+                return;
+            }
+            cx.background_executor().timer(UPDATE_EVERY).await;
+        }));
+    }
+
+    /// Settings' "Check for updates".
+    fn check_update_now(&mut self, cx: &mut Context<Self>) {
+        self.update_note = Some("Checking…".into());
+        cx.notify();
+        self._update_task = Some(cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async { crate::update::check() }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.update_note = match found {
+                    Ok(Some(tag)) => {
+                        s.update = Update::Available(tag);
+                        None
+                    }
+                    Ok(None) => Some("You have the latest version.".into()),
+                    Err(e) => Some(format!("Couldn't check: {e:#}").into()),
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Streaming (hosting or watching): updating would cut it.
+    fn busy(&self) -> bool {
+        self.live.is_some() || self.watching.is_some()
+    }
+
+    /// Downloads the new version, puts it in place and restarts into it. A
+    /// build that can't replace itself opens the release page instead.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let tag = match &self.update {
+            Update::Available(t) | Update::Failed(t, _) => t.clone(),
+            _ => return,
+        };
+        if self.busy() {
+            return;
+        }
+        if !crate::update::can_install() {
+            cx.open_url(&crate::update::page(Some(&tag)));
+            return;
+        }
+        let got = Arc::new(AtomicU64::new(0));
+        self.update = Update::Installing(tag.clone(), got.clone());
+        cx.notify();
+        let (tx, rx) = async_channel::bounded(1);
+        let t = tag.clone();
+        std::thread::spawn(move || {
+            let r = crate::update::install(&t, |b| got.store(b, Relaxed))
+                .and_then(|exe| crate::update::relaunch(&exe));
+            let _ = tx.send_blocking(r.map_err(|e| format!("{e:#}")));
+        });
+        self._update_task = Some(cx.spawn(async move |this, cx| {
+            let result = loop {
+                match rx.try_recv() {
+                    Ok(r) => break r,
+                    Err(async_channel::TryRecvError::Closed) => break Err("the update stopped".into()),
+                    Err(async_channel::TryRecvError::Empty) => {}
+                }
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            };
+            let _ = this.update(cx, |s, cx| match result {
+                // The new version is starting: make room for it.
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    s.update = Update::Failed(tag, e);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The title bar's "new version" button; none while streaming.
+    fn update_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.busy() {
+            return None;
+        }
+        let (label, color, clickable) = match &self.update {
+            Update::None => return None,
+            Update::Available(t) => (format!("Update to {t}"), ACCENT, true),
+            Update::Installing(_, got) => {
+                (format!("Updating… {} MB", got.load(Relaxed) / 1_000_000), ACCENT, false)
+            }
+            Update::Failed(..) => ("Update failed · retry".to_string(), ERROR, true),
+        };
+        let badge = div()
+            .id("update")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(24.))
+            .px(px(9.))
+            .mr(px(6.))
+            .rounded(px(6.))
+            .bg(rgba((ACCENT << 8) | 0x26))
+            .text_size(px(12.))
+            .text_color(rgb(TEXT))
+            .child(svg().path("icons/update.svg").size(px(14.)).flex_none().text_color(rgb(color)))
+            .child(label);
+        Some(if clickable {
+            badge
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba((ACCENT << 8) | 0x44)))
+                .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+                .into_any_element()
+        } else {
+            badge.into_any_element()
+        })
+    }
+
+    /// Settings: this version, and a newer one when there is.
+    fn render_update_settings(&self, cx: &mut Context<Self>) -> Div {
+        let (text, error, button): (String, Option<String>, Option<(String, bool)>) = match &self.update {
+            Update::None => (format!("Shoulder {}.", crate::update::VERSION), None, None),
+            Update::Available(t) => (
+                format!("Shoulder {}. Version {} is out.", crate::update::VERSION, t.trim_start_matches('v')),
+                None,
+                Some((format!("Update to {t}"), true)),
+            ),
+            Update::Installing(t, got) => (
+                format!("Downloading {t}… {} MB. The app restarts when it's done.", got.load(Relaxed) / 1_000_000),
+                None,
+                None,
+            ),
+            Update::Failed(t, e) => (
+                format!("Shoulder {}. Updating to {t} didn't work.", crate::update::VERSION),
+                Some(e.clone()),
+                Some(("Try again".to_string(), true)),
+            ),
+        };
+        let busy = self.busy();
+        let mut buttons = div().flex().flex_wrap().gap(px(8.));
+        match button {
+            Some((label, _)) if !busy => {
+                buttons = buttons.child(
+                    chip("do-update".into(), label, true)
+                        .on_click(cx.listener(|this, _, _, cx| this.install_update(cx))),
+                );
+            }
+            _ => {}
+        }
+        if matches!(self.update, Update::None) {
+            buttons = buttons.child(
+                chip("check-update".into(), "Check for updates", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.check_update_now(cx))),
+            );
+        }
+        let tag = match &self.update {
+            Update::Available(t) | Update::Failed(t, _) | Update::Installing(t, _) => Some(t.clone()),
+            Update::None => None,
+        };
+        buttons = buttons.child(
+            chip("release-page".into(), "Open download page", false)
+                .on_click(move |_, _, cx| cx.open_url(&crate::update::page(tag.as_deref()))),
+        );
+        div()
+            .mt(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Version"))
+            .child(hint(text))
+            .children(error.map(|e| error_line(e.into())))
+            .children(self.update_note.clone().map(hint))
+            .when(busy && !matches!(self.update, Update::None), |d| {
+                d.child(hint("Updating waits until the stream ends: it restarts the app."))
+            })
+            .child(buttons)
     }
 
     fn check_ffmpeg(&mut self, cx: &mut Context<Self>) {
@@ -1309,6 +1558,7 @@ impl Shell {
             )
             .child(hint("Enter to save"))
             .children(self.render_ffmpeg_settings(cx))
+            .child(self.render_update_settings(cx))
             .child(
                 div()
                     .mt(px(14.))
@@ -2526,7 +2776,7 @@ impl Render for Shell {
             .flex_col()
             .bg(rgb(BG))
             .when(framed, |d| d.border_1().border_color(rgb(0x2c2c34)))
-            .child(titlebar(chrome, window))
+            .child(titlebar(chrome, window, self.update_badge(cx)))
             .child(div().flex_1().min_h_0().relative().child(page))
             .when_some(
                 match chrome {
@@ -2577,7 +2827,7 @@ const TRAFFIC_LIGHTS: f32 = 78.;
 
 /// The app's title bar: the name, room to drag the window by, and minimize,
 /// maximize and close (macOS keeps its own traffic lights instead).
-fn titlebar(chrome: Chrome, window: &Window) -> Stateful<Div> {
+fn titlebar(chrome: Chrome, window: &Window, update: Option<AnyElement>) -> Stateful<Div> {
     let maximized = window.is_maximized();
     let windows = matches!(chrome, Chrome::Windows);
     let button = |id: &'static str, area: WindowControlArea, icon: Div| {
@@ -2626,8 +2876,10 @@ fn titlebar(chrome: Chrome, window: &Window) -> Stateful<Div> {
         .flex()
         .items_center()
         .pl(px(if matches!(chrome, Chrome::Mac) { TRAFFIC_LIGHTS } else { 14. }))
+        .gap(px(8.))
         .text_size(px(13.))
         .text_color(rgb(MUTED))
+        .child(img(logo()).size(px(16.)).flex_none())
         .child("Shoulder");
     let drag = match chrome {
         Chrome::Windows => drag.window_control_area(WindowControlArea::Drag),
@@ -2658,6 +2910,7 @@ fn titlebar(chrome: Chrome, window: &Window) -> Stateful<Div> {
         .when(!windows, |d| d.pr(px(6.)))
         .bg(rgb(BG))
         .child(drag)
+        .children(update)
         .when(!matches!(chrome, Chrome::Mac), |d| {
             d.child(
                 div()
