@@ -52,6 +52,18 @@ Download the app from [Releases](https://github.com/vensauro/shoulder/releases/l
 `shoulder-windows-x86_64.exe`, `shoulder-linux-x86_64` (`chmod +x` it), and `shoulder-server-linux-x86_64`
 for a VPS. They are built by GitHub Actions when a `v*` tag is pushed. Or build with Rust 1.100+:
 
+**Updates:** when a newer release is out, the app shows **Update to vX** in its title bar (and in
+Settings → Version). One click downloads it next to the program, checks it against the release's
+`SHA256SUMS`, swaps it in and restarts; it never does this while you're live or watching. It's
+still one file you just run: no installer. Only the release builds replace themselves; one you
+built yourself opens the release page instead. `SHOULDER_NO_UPDATE=1` turns the check off.
+On Linux the app also adds itself to the app menu (`~/.local/share/applications/shoulder.desktop`),
+which is where Wayland desktops find its icon.
+
+**Removing it:** Settings → **Remove Shoulder…** lists everything the app keeps on the computer
+(settings, certificates, logs, the ffmpeg it downloaded, the Linux app-menu entry and icon) and
+the program itself, and deletes them all after you confirm. Anything else in the data folder stays.
+
 ```sh
 cargo build --release
 ```
@@ -280,6 +292,8 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
 | `src/config.rs` | Saved server, trusted certificates, nick tokens, Wayland permission |
 | `src/crypto.rs`, `src/tls.rs`, `src/proto.rs` | Encryption and key derivation, QUIC/TLS, wire format |
 | `src/audio.rs`, `src/flv.rs` | Audio capture/playback; reading ffmpeg's output frame by frame |
+| `src/update.rs`, `src/desktop.rs`, `src/remove.rs` | Updating from GitHub releases; the Linux desktop entry and icon; removing everything the app keeps |
+| `assets/icon/` | The app icon and the script that draws it (`node assets/icon/make-icon.mjs`); `build.rs` puts it in the Windows program |
 | `deploy/` | Dockerfile, compose file and systemd unit for the server |
 
 Settings live in `%APPDATA%\shoulder` or `~/.config/shoulder` (`SHOULDER_DATA` overrides it).
