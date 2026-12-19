@@ -172,6 +172,15 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            let cams = capture::cameras();
+            if cams.is_empty() {
+                println!("\ncameras: none found");
+            } else {
+                println!("\ncameras (--camera \"<name>\"):");
+                for c in cams {
+                    println!("  {}", c.name);
+                }
+            }
             Ok(())
         }
         #[cfg(feature = "client")]

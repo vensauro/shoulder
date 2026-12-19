@@ -2,7 +2,7 @@
 //!
 //! Every QUIC connection opens one bidirectional *control* stream carrying
 //! length-prefixed JSON messages. Media travels on unidirectional streams whose
-//! first byte says what they carry (video or audio), followed by length-prefixed
+//! first byte says what they carry (video, audio or camera), followed by length-prefixed
 //! records: `[flags u8][nonce 24][ciphertext]`. The relay only sees `flags`
 //! (keyframe / codec config), which it needs to let late or slow viewers resync.
 
@@ -14,6 +14,9 @@ pub const PROTO_VERSION: u32 = 2;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_AUDIO: u8 = 2;
+/// The host's webcam: a small H.264 video of its own, beside the screen.
+/// Only sent to viewers that said they show it (`cam` in their hello).
+pub const KIND_CAM: u8 = 3;
 
 /// Record is a keyframe: a viewer can start decoding here.
 pub const F_KEY: u8 = 1;
@@ -56,6 +59,10 @@ pub enum ClientMsg {
         /// bitrate. Older hosts leave it out, and are never sent one.
         #[serde(default)]
         adapts: bool,
+        /// Viewer only: it shows the host's camera ([`KIND_CAM`]). Older
+        /// viewers leave it out and are never sent one.
+        #[serde(default)]
+        cam: bool,
     },
     /// Viewer: the video arrives late because data is piling up on the way.
     /// The relay throws away what it has queued for this viewer and starts

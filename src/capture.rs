@@ -332,6 +332,9 @@ pub struct Opts {
     pub display: Option<String>,
     /// Linux/Wayland: frames arrive on stdin as raw BGRx of this size.
     pub raw_input: Option<(u32, u32)>,
+    /// Send this device (camera id, see [`Camera`]) instead of the screen,
+    /// opened the way [`device_mode`] found works.
+    pub device: Option<(String, usize)>,
 }
 
 /// `SHOULDER_TEST_PATTERN=1920x1080`: send a test pattern instead of the screen.
@@ -415,8 +418,32 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
     };
     let scale = o.height.map(|h| format!("scale=-2:{h},"));
 
+    // A camera-like device (OBS Virtual Camera, a capture card, NVIDIA
+    // Broadcast) instead of the screen. Its frames arrive in the CPU's memory.
+    let device_vf: Option<String> = o.device.as_ref().map(|(id, mode)| {
+        #[cfg(not(windows))]
+        if e == Encoder::Vaapi {
+            push(&mut a, &["-vaapi_device", VAAPI_DEVICE]);
+        }
+        a.extend(device_input(id, *mode, fps));
+        // Devices send at their own rate (OBS at its own fps): hold it to the chosen one.
+        let even = match o.height {
+            Some(h) => format!("fps={fps},scale=-2:{h}"),
+            None => format!("fps={fps},scale=trunc(iw/2)*2:trunc(ih/2)*2"),
+        };
+        match e {
+            Encoder::Nvenc | Encoder::Amf | Encoder::Qsv => {
+                format!("{even}:out_color_matrix=bt709:out_range=tv,format=nv12")
+            }
+            Encoder::X264 => format!("{even}:out_color_matrix=bt709:out_range=tv,format=yuv420p"),
+            Encoder::Vaapi => format!("{even}:out_color_matrix=bt709:out_range=tv,format=nv12,hwupload"),
+        }
+    });
+
     #[cfg(windows)]
-    let vf: Option<String> = if let Some(size) = test_pattern() {
+    let vf: Option<String> = if device_vf.is_some() {
+        device_vf
+    } else if let Some(size) = test_pattern() {
         // A moving picture at a steady rate, for measuring without a screen
         // that changes (benchmarks, a monitor that's asleep).
         push(&mut a, &["-re", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate={fps}")]);
@@ -512,7 +539,9 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
     };
 
     #[cfg(not(windows))]
-    let vf: Option<String> = {
+    let vf: Option<String> = if device_vf.is_some() {
+        device_vf
+    } else {
         let _ = o.monitor;
         if e == Encoder::Vaapi {
             push(&mut a, &["-vaapi_device", VAAPI_DEVICE]);
@@ -620,9 +649,296 @@ pub fn spawn(e: Encoder, o: &Opts, stdin: Stdio) -> Result<Child> {
     Ok(child)
 }
 
+// ---- Camera ----
+
+/// A webcam (or virtual camera) that can be sent beside the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Camera {
+    /// What ffmpeg opens: DirectShow's unique "alternative name" on Windows
+    /// (or the plain name when there is none), `/dev/videoN` on Linux.
+    pub id: String,
+    pub name: String,
+}
+
+/// The camera picture: small, since it sits in a corner of the screen.
+pub const CAM_HEIGHT: u32 = 360;
+pub const CAM_FPS: u32 = 30;
+pub const CAM_BITRATE: u64 = 800_000;
+
+/// The cameras on this computer.
+pub fn cameras() -> Vec<Camera> {
+    #[cfg(windows)]
+    {
+        let Ok(out) = ffmpeg()
+            .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        return parse_dshow(&String::from_utf8_lossy(&out.stderr));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cams: Vec<(u32, Camera)> = Vec::new();
+        let Ok(dir) = std::fs::read_dir("/sys/class/video4linux") else { return Vec::new() };
+        for e in dir.flatten() {
+            let node = e.file_name().to_string_lossy().into_owned();
+            let Some(n) = node.strip_prefix("video").and_then(|n| n.parse::<u32>().ok()) else { continue };
+            // A camera has several nodes; the one with index 0 gives the picture.
+            let index = std::fs::read_to_string(e.path().join("index")).unwrap_or_default();
+            if index.trim().parse::<u32>().unwrap_or(0) != 0 {
+                continue;
+            }
+            let name = std::fs::read_to_string(e.path().join("name")).unwrap_or_default().trim().to_string();
+            let id = format!("/dev/{node}");
+            cams.push((n, Camera { name: if name.is_empty() { id.clone() } else { name }, id }));
+        }
+        cams.sort_by_key(|c| c.0);
+        return cams.into_iter().map(|c| c.1).collect();
+    }
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
+/// Reads ffmpeg's DirectShow device list: the video devices, with their
+/// unique names when ffmpeg gives them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_dshow(text: &str) -> Vec<Camera> {
+    let mut cams: Vec<Camera> = Vec::new();
+    // Older ffmpeg lists video devices under a heading instead of tagging each.
+    let mut in_video = false;
+    let mut last_was_video = false;
+    for line in text.lines() {
+        let Some(rest) = line.split_once("] ").map(|(_, r)| r.trim()) else { continue };
+        if !line.contains("[dshow") {
+            continue;
+        }
+        if rest.starts_with("DirectShow video devices") {
+            in_video = true;
+            continue;
+        }
+        if rest.starts_with("DirectShow audio devices") {
+            in_video = false;
+            continue;
+        }
+        if let Some(alt) = rest.strip_prefix("Alternative name ") {
+            if last_was_video {
+                if let Some(c) = cams.last_mut() {
+                    c.id = alt.trim_matches('"').to_string();
+                }
+            }
+            last_was_video = false;
+            continue;
+        }
+        last_was_video = false;
+        let Some(after) = rest.strip_prefix('"') else { continue };
+        let Some((name, tail)) = after.split_once('"') else { continue };
+        let tail = tail.trim();
+        if tail == "(video)" || (tail.is_empty() && in_video) {
+            cams.push(Camera { id: name.to_string(), name: name.to_string() });
+            last_was_video = true;
+        }
+    }
+    cams
+}
+
+/// Finds a camera by id, name or part of its name.
+pub fn resolve_camera(query: &str) -> Result<Camera> {
+    let q = query.trim();
+    if q.starts_with("@device") || q.starts_with("/dev/") {
+        return Ok(Camera { id: q.to_string(), name: q.to_string() });
+    }
+    let cams = cameras();
+    let lower = q.to_lowercase();
+    cams.iter()
+        .find(|c| c.id == q || c.name.to_lowercase() == lower)
+        .or_else(|| cams.iter().find(|c| c.name.to_lowercase().contains(&lower)))
+        .cloned()
+        .with_context(|| {
+            let names: Vec<_> = cams.iter().map(|c| c.name.as_str()).collect();
+            if names.is_empty() {
+                format!("no camera called {q:?}: this computer has none (see `shoulder devices`)")
+            } else {
+                format!("no camera called {q:?}; there are: {}", names.join(", "))
+            }
+        })
+}
+
+/// The ffmpeg input for a device sent as the main picture. Modes, tried in
+/// order by [`device_mode`]: 1080p at `fps`, its own size at `fps`, then
+/// whatever it offers by itself.
+fn device_input(id: &str, mode: usize, fps: u32) -> Vec<String> {
+    let fps = fps.to_string();
+    let mut a: Vec<String> = Vec::new();
+    let push = |a: &mut Vec<String>, xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
+    #[cfg(windows)]
+    {
+        push(&mut a, &["-f", "dshow", "-rtbufsize", "256M"]);
+        match mode {
+            0 => push(&mut a, &["-video_size", "1920x1080", "-framerate", &fps]),
+            1 => push(&mut a, &["-framerate", &fps]),
+            _ => {}
+        }
+        push(&mut a, &["-i", &format!("video={id}")]);
+    }
+    #[cfg(not(windows))]
+    {
+        push(&mut a, &["-f", "v4l2"]);
+        match mode {
+            0 => push(&mut a, &["-video_size", "1920x1080", "-framerate", &fps]),
+            1 => push(&mut a, &["-framerate", &fps]),
+            _ => {}
+        }
+        push(&mut a, &["-i", id]);
+    }
+    a
+}
+
+/// Finds a way to open a device as the main picture (see [`device_input`]),
+/// by reading one frame each way. Takes a second or two.
+pub fn device_mode(id: &str, fps: u32) -> Result<usize> {
+    let mut why = String::new();
+    for mode in 0..CAM_MODES {
+        let mut child = ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+            .args(device_input(id, mode, fps))
+            .args(["-frames:v", "1", "-f", "null", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("starting ffmpeg")?;
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait()? {
+                break Some(s);
+            }
+            if start.elapsed() > std::time::Duration::from_secs(8) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if status.is_some_and(|s| s.success()) {
+            return Ok(mode);
+        }
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            use std::io::Read;
+            let _ = e.read_to_string(&mut err);
+        }
+        why = err
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.contains("[VCAMDS]"))
+            .last()
+            .unwrap_or(if status.is_none() { "no picture within 8 s" } else { "it would not open" })
+            .trim()
+            .to_string();
+    }
+    bail!("could not open it: {why} (is another app using it?)")
+}
+
+/// How many ways [`camera_args`] knows to open a camera: 720p30, 480p30,
+/// then whatever the camera offers by itself.
+pub const CAM_MODES: usize = 3;
+
+/// The ffmpeg command for the camera: H.264 on the CPU (a small picture
+/// costs little there and leaves the GPU's encoder to the screen).
+pub fn camera_args(id: &str, mode: usize) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-nostdin"].map(String::from).to_vec();
+    let push = |a: &mut Vec<String>, xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
+    let fps = CAM_FPS.to_string();
+    #[cfg(windows)]
+    {
+        push(&mut a, &["-f", "dshow", "-rtbufsize", "64M"]);
+        match mode {
+            0 => push(&mut a, &["-video_size", "1280x720", "-framerate", &fps]),
+            1 => push(&mut a, &["-video_size", "640x480", "-framerate", &fps]),
+            _ => {}
+        }
+        push(&mut a, &["-i", &format!("video={id}")]);
+    }
+    #[cfg(not(windows))]
+    {
+        push(&mut a, &["-f", "v4l2"]);
+        match mode {
+            0 => push(&mut a, &["-input_format", "mjpeg", "-video_size", "1280x720", "-framerate", &fps]),
+            1 => push(&mut a, &["-video_size", "640x480", "-framerate", &fps]),
+            _ => {}
+        }
+        push(&mut a, &["-i", id]);
+    }
+    let b = CAM_BITRATE.to_string();
+    let buf = (CAM_BITRATE / CAM_FPS as u64 * 2).to_string();
+    push(&mut a, &[
+        "-vf",
+        &format!("fps={fps},scale=-2:{CAM_HEIGHT}:out_color_matrix=bt709:out_range=tv,format=yuv420p"),
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-b:v", &b, "-maxrate", &b, "-bufsize", &buf, "-g", &fps, "-bf", "0",
+        "-an", "-f", "flv", "-flvflags", "no_duration_filesize", "-flush_packets", "1", "pipe:1",
+    ]);
+    a
+}
+
+/// Starts the camera's ffmpeg. The string holds the last thing it printed.
+pub fn spawn_camera(id: &str, mode: usize) -> Result<(Child, std::sync::Arc<std::sync::Mutex<String>>)> {
+    let args = camera_args(id, mode);
+    if std::env::var_os("SHOULDER_DEBUG").is_some() {
+        eprintln!("ffmpeg {}", args.join(" "));
+    }
+    let mut child = ffmpeg()
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting ffmpeg for the camera")?;
+    let last = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let err = child.stderr.take().unwrap();
+    let l = last.clone();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+            // Some virtual cameras chat on stderr; only ffmpeg's own lines matter.
+            let line = line.trim();
+            if line.is_empty() || line.contains("[VCAMDS]") || line.contains("deprecated pixel format") {
+                continue;
+            }
+            crate::diag!("camera", "ffmpeg: {line}");
+            *l.lock().unwrap() = line.to_string();
+        }
+    });
+    Ok((child, last))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dshow_cameras() {
+        let new = r#"[dshow @ 01] "UGREEN Camera" (video)
+[dshow @ 01]   Alternative name "@device_pnp_\\?\usb#vid_0c45\global"
+I2026 [INFO] [VCAMDS] noise
+[dshow @ 01] "OBS Virtual Camera" (video)
+[dshow @ 01]   Alternative name "@device_sw_{860B}\{A3FC}"
+[dshow @ 01] "Microfone (Fifine)" (audio)
+[dshow @ 01]   Alternative name "@device_cm_{33D9}\wave_{C4AF}""#;
+        assert_eq!(
+            parse_dshow(new),
+            vec![
+                Camera { id: r"@device_pnp_\\?\usb#vid_0c45\global".into(), name: "UGREEN Camera".into() },
+                Camera { id: r"@device_sw_{860B}\{A3FC}".into(), name: "OBS Virtual Camera".into() },
+            ]
+        );
+        let old = r#"[dshow @ 01] DirectShow video devices
+[dshow @ 01]  "Integrated Webcam"
+[dshow @ 01] DirectShow audio devices
+[dshow @ 01]  "Microphone""#;
+        assert_eq!(parse_dshow(old), vec![Camera { id: "Integrated Webcam".into(), name: "Integrated Webcam".into() }]);
+    }
 
     #[test]
     fn encoder_failures() {

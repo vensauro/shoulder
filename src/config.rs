@@ -53,6 +53,18 @@ pub struct Config {
     pub watch_volume: Option<f32>,
     #[serde(default)]
     pub watch_muted: bool,
+    /// The camera sent beside the screen (its name), if any.
+    #[serde(default)]
+    pub host_camera: Option<String>,
+    /// The device last sent instead of the screen (its name).
+    #[serde(default)]
+    pub host_device: Option<String>,
+    /// Watching: the host's camera is hidden; which corner it sits in
+    /// (0 bottom right, 1 bottom left, 2 top left, 3 top right).
+    #[serde(default)]
+    pub watch_cam_hidden: bool,
+    #[serde(default)]
+    pub watch_cam_corner: u8,
 }
 
 /// What sound the Host tab sends.

@@ -238,9 +238,24 @@ pub struct Shared {
     pub skipped: AtomicU64,
     pub rtt_ms: AtomicU64,
     pub jitter_ms: AtomicU64,
+    /// The host's camera: the newest picture, and when the last one came.
+    cam: Mutex<Option<Frame>>,
+    cam_at: Mutex<Option<Instant>>,
 }
 
+/// No camera picture for this long: the host turned it off (or paused).
+const CAM_GONE: Duration = Duration::from_millis(1500);
+
 impl Shared {
+    pub fn take_cam(&self) -> Option<Frame> {
+        self.cam.lock().unwrap().take()
+    }
+
+    /// Whether the host's camera is showing.
+    pub fn cam_live(&self) -> bool {
+        self.cam_at.lock().unwrap().is_some_and(|t| t.elapsed() < CAM_GONE)
+    }
+
     pub fn take_frame(&self) -> Option<Frame> {
         let f = self.frame.lock().unwrap().take();
         if f.is_some() {
@@ -281,6 +296,8 @@ impl Shared {
 #[derive(Debug, Clone, Copy)]
 pub enum Event {
     Frame,
+    /// A camera picture (see [`Shared::take_cam`]).
+    Cam,
     State,
 }
 
@@ -291,6 +308,7 @@ pub struct Watch {
     pub shared: Arc<Shared>,
     rt: Option<tokio::runtime::Runtime>,
     decoder: Arc<Mutex<Option<Child>>>,
+    cam_decoder: Arc<Mutex<Option<Child>>>,
     player: Option<Arc<Player>>,
 }
 
@@ -299,8 +317,10 @@ impl Drop for Watch {
         if let Some(rt) = self.rt.take() {
             rt.shutdown_background();
         }
-        if let Some(mut c) = self.decoder.lock().unwrap().take() {
-            let _ = c.kill();
+        for d in [&self.decoder, &self.cam_decoder] {
+            if let Some(mut c) = d.lock().unwrap().take() {
+                let _ = c.kill();
+            }
         }
         self.shared.diag.stop.store(true, Relaxed);
     }
@@ -337,6 +357,12 @@ impl Watch {
             let (gpu, bt601) = (!p.swdec, p.bt601);
             std::thread::spawn(move || decode_loop(drx, shared, notify, decoder, gpu, bt601));
         }
+        let cam_decoder: Arc<Mutex<Option<Child>>> = Arc::default();
+        let (ctx, crx) = sync_channel::<DecMsg>(CAM_QUEUE);
+        {
+            let (shared, notify, holder) = (shared.clone(), notify.clone(), cam_decoder.clone());
+            std::thread::spawn(move || cam_decode_loop(crx, shared, notify, holder));
+        }
         let player = if p.audio {
             match Player::start() {
                 Ok(pl) => Some(pl),
@@ -349,8 +375,8 @@ impl Watch {
             None
         };
         let rt = crate::runtime()?;
-        rt.spawn(net_loop(p, dtx, player.clone(), shared.clone(), notify));
-        Ok(Watch { shared, rt: Some(rt), decoder, player })
+        rt.spawn(net_loop(p, dtx, ctx, player.clone(), shared.clone(), notify));
+        Ok(Watch { shared, rt: Some(rt), decoder, cam_decoder, player })
     }
 
     /// Sound volume from 0 (muted) to 1. Does nothing when there is no sound.
@@ -393,6 +419,7 @@ type KeyCell = watch::Sender<Option<Arc<Sealer>>>;
 async fn net_loop(
     p: WatchParams,
     dtx: SyncSender<DecMsg>,
+    cam_tx: SyncSender<DecMsg>,
     player: Option<Arc<Player>>,
     shared: Arc<Shared>,
     notify: Notify,
@@ -400,7 +427,7 @@ async fn net_loop(
     let (keys, _) = watch::channel::<Option<Arc<Sealer>>>(None);
     loop {
         set_state(&shared, &notify, State::Connecting);
-        let r = session(&p, &keys, &dtx, &player, &shared, &notify).await;
+        let r = session(&p, &keys, &dtx, &cam_tx, &player, &shared, &notify).await;
         if matches!(shared.state(), State::NeedPassword | State::WrongPassword) {
             return; // retrying can't help; the UI asks for the password
         }
@@ -417,6 +444,7 @@ async fn session(
     p: &WatchParams,
     keys: &KeyCell,
     dtx: &SyncSender<DecMsg>,
+    cam_tx: &SyncSender<DecMsg>,
     player: &Option<Arc<Player>>,
     shared: &Arc<Shared>,
     notify: &Notify,
@@ -435,6 +463,7 @@ async fn session(
         viewer_nick: p.viewer_nick.clone(),
         codecs: Some(Codec::names(&codecs)),
         adapts: false,
+        cam: true,
     })
     .await?;
     match read_msg::<ServerMsg>(&mut r).await? {
@@ -486,6 +515,12 @@ async fn session(
                                 set_state(&shared, &notify, State::WrongPassword);
                             }
                         }
+                    });
+                }
+                KIND_CAM => {
+                    let ctx = cam_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = cam_reader(u, keys, ctx, &shared).await;
                     });
                 }
                 KIND_AUDIO => {
@@ -699,6 +734,139 @@ async fn audio_reader(
     }
 }
 
+/// Camera frames waiting for its decoder (a second at 30 fps).
+const CAM_QUEUE: usize = 30;
+
+/// Reads the host's camera stream and hands it to the camera's decoder. A
+/// frame that doesn't fit is dropped with the rest up to the next keyframe.
+async fn cam_reader(
+    mut u: quinn::RecvStream,
+    mut keys: watch::Receiver<Option<Arc<Sealer>>>,
+    tx: SyncSender<DecMsg>,
+    shared: &Shared,
+) -> Result<()> {
+    let mut need_key = false;
+    while let Some(rec) = read_record(&mut u).await? {
+        shared.bytes.fetch_add(rec.len() as u64, Relaxed);
+        let Ok((flags, pt)) = current_key(&mut keys).await?.open(&rec) else { continue };
+        if pt.len() < 4 {
+            continue;
+        }
+        let ts = u32::from_be_bytes(pt[..4].try_into().unwrap());
+        let body = pt[4..].to_vec();
+        if flags & F_CONFIG != 0 {
+            tokio::task::block_in_place(|| tx.send(DecMsg::Config(body)))?;
+            continue;
+        }
+        let key = flags & F_KEY != 0;
+        if need_key && !key {
+            continue;
+        }
+        match tx.try_send(DecMsg::Frame { key, ts, body, received_at: Instant::now() }) {
+            Ok(()) => need_key = false,
+            Err(TrySendError::Full(_)) => need_key = true,
+            Err(TrySendError::Disconnected(_)) => bail!("camera decoder stopped"),
+        }
+    }
+    Ok(())
+}
+
+/// Decodes the camera on the CPU (the picture is small) in its own ffmpeg.
+fn cam_decode_loop(rx: Receiver<DecMsg>, shared: Arc<Shared>, notify: Notify, holder: Arc<Mutex<Option<Child>>>) {
+    let mut config: Option<Vec<u8>> = None;
+    let mut stdin: Option<ChildStdin> = None;
+    let mut waiting_key = true;
+    // Starts in a row that died before a picture: then stop trying.
+    let mut dead_starts = 0;
+    let stop = |stdin: &mut Option<ChildStdin>| {
+        *stdin = None;
+        if let Some(mut c) = holder.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    };
+    for msg in rx {
+        match msg {
+            DecMsg::Config(c) => {
+                if config.as_ref() != Some(&c) {
+                    stop(&mut stdin);
+                    config = Some(c);
+                    waiting_key = true;
+                    dead_starts = 0;
+                }
+            }
+            DecMsg::Frame { key, ts, body, .. } => {
+                if waiting_key && !key {
+                    continue;
+                }
+                if stdin.is_none() {
+                    let Some(c) = config.as_ref().filter(|_| key && dead_starts < 5) else { continue };
+                    let Some((codec, _)) = flv::video_packet(c) else { continue };
+                    match start_cam_decoder(codec, shared.clone(), notify.clone()) {
+                        Ok((child, mut si)) => {
+                            let ok = si.write_all(flv::HEADER_VIDEO_ONLY).is_ok()
+                                && flv::write_tag(&mut si, flv::TAG_VIDEO, 0, c).is_ok();
+                            *holder.lock().unwrap() = Some(child);
+                            if ok {
+                                stdin = Some(si);
+                            }
+                            crate::diag!(shared.diag.tag(), "camera decoder started: {}", codec.label());
+                        }
+                        Err(e) => {
+                            crate::diag!(shared.diag.tag(), "camera decoder: {e:#}");
+                            dead_starts += 1;
+                            continue;
+                        }
+                    }
+                }
+                let Some(si) = stdin.as_mut() else { continue };
+                waiting_key = false;
+                if flv::write_tag(si, flv::TAG_VIDEO, ts, &body).and_then(|_| si.flush()).is_err() {
+                    crate::diag!(shared.diag.tag(), "camera decoder stopped");
+                    if !shared.cam_live() {
+                        dead_starts += 1;
+                    }
+                    stop(&mut stdin);
+                    waiting_key = true;
+                }
+            }
+        }
+    }
+    stop(&mut stdin);
+}
+
+fn start_cam_decoder(codec: Codec, shared: Arc<Shared>, notify: Notify) -> Result<(Child, ChildStdin)> {
+    let mut args = decode::decoder_args(codec, Method::Cpu);
+    // One thread, one frame in and one out: no frames held back.
+    if let Some(i) = args.iter().position(|a| a == "-threads") {
+        args[i + 1] = "1".into();
+        args.splice(i..i, ["-flags".to_string(), "low_delay".to_string()]);
+    }
+    let mut child = ffmpeg()
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("starting ffmpeg: {e}"))?;
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        let mut r = BufReader::with_capacity(1 << 20, stdout);
+        let Ok(Some((w, h, full))) = decode::read_y4m_header(&mut r) else { return };
+        let mut yuv = vec![0u8; w * h + 2 * w.div_ceil(2) * h.div_ceil(2)];
+        let colors = Colors::new(full, false);
+        while let Ok(true) = decode::read_y4m_frame(&mut r, &mut yuv) {
+            let (ow, oh, bgra) = decode::to_bgra(&yuv, w, h, 1, colors);
+            let frame = Frame { w: ow as u32, h: oh as u32, bgra, source: (w as u32, h as u32), received_at: None };
+            *shared.cam.lock().unwrap() = Some(frame);
+            *shared.cam_at.lock().unwrap() = Some(Instant::now());
+            notify(Event::Cam);
+        }
+    });
+    Ok((child, stdin))
+}
+
 /// The decoder for the stream's current codec, and the ways left to try.
 struct Decoding {
     codec: Codec,
@@ -898,10 +1066,11 @@ pub fn run_headless(p: WatchParams) -> Result<()> {
     loop {
         std::thread::sleep(Duration::from_secs(2));
         if let Some(_f) = w.shared.take_frame() {}
+        let cam = w.shared.take_cam().map(|f| format!(" | camera {}x{}", f.w, f.h)).filter(|_| w.shared.cam_live());
         let d = w.shared.decoded.swap(0, Relaxed);
         let b = w.shared.bytes.swap(0, Relaxed);
         println!(
-            "{:?} | {} | {:.0} fps decoded, {:.1} Mbps, {} skipped, {} ms late{}",
+            "{:?} | {} | {:.0} fps decoded, {:.1} Mbps, {} skipped, {} ms late{}{}",
             w.shared.state(),
             w.shared.decoder().unwrap_or_else(|| "no decoder yet".into()),
             d as f64 / 2.0,
@@ -909,6 +1078,7 @@ pub fn run_headless(p: WatchParams) -> Result<()> {
             w.shared.skipped.swap(0, Relaxed),
             w.shared.jitter_ms.load(Relaxed),
             w.shared.problem().map(|p| format!(" | {p}")).unwrap_or_default(),
+            cam.unwrap_or_default(),
         );
         if matches!(w.shared.state(), State::NeedPassword | State::WrongPassword) {
             std::process::exit(2);

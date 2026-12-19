@@ -24,6 +24,8 @@ type Rec = Arc<Vec<u8>>;
 
 const VIDEO_QUEUE: usize = 24;
 const AUDIO_QUEUE: usize = 64;
+/// Camera frames (30 fps): half a second.
+const CAM_QUEUE: usize = 16;
 /// A video frame that waited this long for a slow viewer is dropped, with the
 /// frames after it up to the next keyframe.
 const MAX_AGE: Duration = Duration::from_millis(300);
@@ -94,6 +96,8 @@ struct Room {
     viewers: HashMap<u64, ViewerSlot>,
     /// Latest codec config, sent to each viewer before its first keyframe.
     config: Option<Rec>,
+    /// The same for the camera.
+    cam_config: Option<Rec>,
     protected: bool,
 }
 
@@ -112,6 +116,9 @@ struct ViewerSlot {
     /// Video records with the time they arrived here.
     video: mpsc::Sender<(Instant, Rec)>,
     audio: mpsc::Sender<Rec>,
+    /// Camera records, for viewers that show it.
+    cam: Option<mpsc::Sender<(Instant, Rec)>>,
+    cam_need_key: bool,
     ctrl: mpsc::UnboundedSender<ServerMsg>,
     need_key: bool,
     /// What got through to it lately, kbit/s (0: not known yet).
@@ -211,6 +218,35 @@ impl Room {
                     let _ = v.audio.try_send(rec.clone());
                 }
             }
+            KIND_CAM => {
+                if flags & F_CONFIG != 0 {
+                    self.cam_config = Some(rec);
+                    for v in self.viewers.values_mut() {
+                        v.cam_need_key = true;
+                    }
+                    return true;
+                }
+                // The camera is extra: a viewer that can't keep up loses it
+                // to the next keyframe, and nobody tells the host.
+                let key = flags & F_KEY != 0;
+                for v in self.viewers.values_mut() {
+                    let Some(cam) = &v.cam else { continue };
+                    if v.cam_need_key {
+                        if !key {
+                            continue;
+                        }
+                        if let Some(c) = &self.cam_config {
+                            if cam.try_send((now, c.clone())).is_err() {
+                                continue;
+                            }
+                        }
+                        v.cam_need_key = false;
+                    }
+                    if cam.try_send((now, rec.clone())).is_err() {
+                        v.cam_need_key = true;
+                    }
+                }
+            }
             _ => {}
         }
         true
@@ -268,7 +304,7 @@ impl Relay {
     async fn handle(self: Arc<Self>, inc: quinn::Incoming) -> Result<()> {
         let conn = inc.await?;
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let Some(ClientMsg::Hello { v, room, role, host_token, password, protected, viewer_nick, codecs, adapts }) =
+        let Some(ClientMsg::Hello { v, room, role, host_token, password, protected, viewer_nick, codecs, adapts, cam }) =
             read_msg::<ClientMsg>(&mut recv).await?
         else {
             bail!("no hello");
@@ -328,8 +364,15 @@ impl Relay {
                         .unwrap_or_else(|| "a friend".into());
                     let (vtx, vrx) = mpsc::channel::<(Instant, Rec)>(VIDEO_QUEUE);
                     let (atx, arx) = mpsc::channel::<Rec>(AUDIO_QUEUE);
+                    let (ctx_cam, crx_cam) = match cam {
+                        true => {
+                            let (t, r) = mpsc::channel::<(Instant, Rec)>(CAM_QUEUE);
+                            (Some(t), Some(r))
+                        }
+                        false => (None, None),
+                    };
                     let kbps = Arc::new(AtomicU64::new(0));
-                    viewer_rx = Some((vrx, arx, vnick.clone(), kbps.clone()));
+                    viewer_rx = Some((vrx, arx, crx_cam, vnick.clone(), kbps.clone()));
                     let _ = ctx.send(ServerMsg::Welcome);
                     let _ = ctx.send(if r.host.is_some() {
                         ServerMsg::HostOnline { protected: r.protected }
@@ -344,6 +387,8 @@ impl Relay {
                             codecs: codecs.unwrap_or_else(|| vec![Codec::H264.name().to_string()]),
                             video: vtx,
                             audio: atx,
+                            cam: ctx_cam,
+                            cam_need_key: true,
                             ctrl: ctx.clone(),
                             need_key: true,
                             kbps,
@@ -393,7 +438,7 @@ impl Relay {
                     r.broadcast(ServerMsg::HostOffline);
                 }
             }
-            Some((mut vrx, mut arx, vnick, kbps)) => {
+            Some((mut vrx, mut arx, crx_cam, vnick, kbps)) => {
                 let struggling = || room_arc.lock().unwrap().struggling(id);
                 let behind = Notify::new();
                 // The viewer's side of the control stream: it may say it's behind.
@@ -481,7 +526,15 @@ impl Relay {
                         }
                         anyhow::Ok(())
                     };
-                    tokio::try_join!(video, audio)?;
+                    let cam = async {
+                        if let Some(rx) = crx_cam {
+                            forward_cam(&conn, rx, &room_arc).await;
+                        }
+                        // The camera stopping never ends the viewer's session.
+                        std::future::pending::<()>().await;
+                        anyhow::Ok(())
+                    };
+                    tokio::try_join!(video, audio, cam)?;
                     anyhow::Ok(())
                 };
                 // How sending to this viewer goes: in the log every 5 s, and
@@ -542,6 +595,43 @@ async fn open_video(conn: &quinn::Connection) -> Result<quinn::SendStream> {
     let mut s = conn.open_uni().await?;
     s.write_all(&[KIND_VIDEO]).await?;
     Ok(s)
+}
+
+/// Sends the camera to one viewer, on a stream opened at its first record.
+/// Frames that waited too long here are dropped up to the next keyframe.
+async fn forward_cam(conn: &quinn::Connection, mut rx: mpsc::Receiver<(Instant, Rec)>, room: &Mutex<Room>) {
+    let mut s: Option<quinn::SendStream> = None;
+    let mut skipping = false;
+    while let Some((at, rec)) = rx.recv().await {
+        let flags = rec[0];
+        let mut out = vec![rec];
+        if flags & F_CONFIG == 0 {
+            if at.elapsed() > MAX_AGE || (skipping && flags & F_KEY == 0) {
+                skipping = true;
+                continue;
+            }
+            if skipping {
+                if let Some(c) = room.lock().unwrap().cam_config.clone() {
+                    out.insert(0, c);
+                }
+                skipping = false;
+            }
+        }
+        if s.is_none() {
+            let Ok(mut new) = conn.open_uni().await else { return };
+            if new.write_all(&[KIND_CAM]).await.is_err() {
+                return;
+            }
+            // Below the screen: when the link is short, the camera gives way.
+            let _ = new.set_priority(-1);
+            s = Some(new);
+        }
+        for r in out {
+            if write_record(s.as_mut().unwrap(), &r).await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 async fn host_media(room: Arc<Mutex<Room>>, host_id: u64, kind: u8, mut r: quinn::RecvStream) {
