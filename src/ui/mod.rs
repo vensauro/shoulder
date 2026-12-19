@@ -299,6 +299,9 @@ struct Shell {
     update_note: Option<SharedString>,
     _update_check: Option<Task<()>>,
     _update_task: Option<Task<()>>,
+    /// Settings: "Remove Shoulder…" was pressed, showing what would go.
+    remove_confirm: bool,
+    remove_error: Option<SharedString>,
     // Watch tab
     nick: Entity<TextInput>,
     password: Entity<TextInput>,
@@ -392,6 +395,8 @@ impl Shell {
             update_note: None,
             _update_check: None,
             _update_task: None,
+            remove_confirm: false,
+            remove_error: None,
             nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens", &nick, false)),
             password: cx.new(|cx| TextInput::new(cx, "only if the host set one", "", true)),
             my_nick: cx.new(|cx| TextInput::new(cx, "shown when watching", &my_nick, false)),
@@ -577,6 +582,74 @@ impl Shell {
         } else {
             badge.into_any_element()
         })
+    }
+
+    /// Settings: deletes what the app keeps on this computer, and the app,
+    /// after showing exactly what that is.
+    fn render_remove_settings(&self, cx: &mut Context<Self>) -> Div {
+        let section = div()
+            .mt(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Remove from this computer"));
+        if !self.remove_confirm {
+            return section
+                .child(hint(format!(
+                    "Shoulder is one program, but it keeps settings, logs and downloads in {}{}. \
+                     This deletes all of it, and the program.",
+                    crate::tls::data_dir().display(),
+                    if cfg!(target_os = "linux") { " and an app menu entry" } else { "" },
+                )))
+                .child(
+                    div().flex().child(
+                        chip("remove-ask".into(), "Remove Shoulder…", false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.remove_confirm = true;
+                                this.remove_error = None;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+                );
+        }
+        let rows = crate::remove::items().into_iter().map(|i| {
+            div()
+                .flex()
+                .flex_col()
+                .child(div().text_size(px(13.)).text_color(rgb(TEXT)).child(i.what))
+                .child(hint(i.path.display().to_string()))
+        });
+        section
+            .child(hint("This deletes, and can't be undone:"))
+            .child(div().flex().flex_col().gap(px(6.)).pl(px(10.)).children(rows))
+            .children(self.remove_error.clone().map(error_line))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        big_button("remove-do", "Remove everything and quit", LIVE, LIVE_HOVER).px(px(18.)).on_click(
+                            cx.listener(|this, _, _, cx| match crate::remove::remove_all() {
+                                Ok(()) => cx.quit(),
+                                Err(e) => {
+                                    this.remove_error = Some(format!("{e:#}").into());
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        div().mt(px(4.)).flex().items_center().child(
+                            chip("remove-cancel".into(), "Cancel", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.remove_confirm = false;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                    ),
+            )
     }
 
     /// Settings: this version, and a newer one when there is.
@@ -1559,6 +1632,7 @@ impl Shell {
             .child(hint("Enter to save"))
             .children(self.render_ffmpeg_settings(cx))
             .child(self.render_update_settings(cx))
+            .child(self.render_remove_settings(cx))
             .child(
                 div()
                     .mt(px(14.))

@@ -40,6 +40,8 @@ mod win;
 mod getffmpeg;
 #[cfg(feature = "client")]
 mod update;
+#[cfg(feature = "client")]
+mod remove;
 #[cfg(all(feature = "client", target_os = "linux"))]
 mod desktop;
 

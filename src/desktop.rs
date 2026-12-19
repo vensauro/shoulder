@@ -17,12 +17,20 @@ fn data_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))
 }
 
+/// The icon and the desktop entry, where the app writes them.
+pub fn files() -> Vec<PathBuf> {
+    let Some(home) = data_home() else { return Vec::new() };
+    vec![
+        home.join("icons/hicolor/256x256/apps").join(format!("{APP_ID}.png")),
+        home.join("applications").join(format!("{APP_ID}.desktop")),
+    ]
+}
+
 /// Writes the desktop entry and icon when they're missing or out of date.
 /// Failing only costs the icon.
 pub fn install() {
-    let (Some(home), Ok(exe)) = (data_home(), std::env::current_exe()) else { return };
-    let icon = home.join("icons/hicolor/256x256/apps").join(format!("{APP_ID}.png"));
-    let entry = home.join("applications").join(format!("{APP_ID}.desktop"));
+    let files = files();
+    let (Ok(exe), [icon, entry]) = (std::env::current_exe(), files.as_slice()) else { return };
     let exe = exe.display().to_string().replace('"', "");
     let text = format!(
         "[Desktop Entry]\nType=Application\nName=Shoulder\n\
