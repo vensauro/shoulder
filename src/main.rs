@@ -246,10 +246,16 @@ fn hide_own_console() {
         unsafe extern "system" {
             fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
             fn FreeConsole() -> i32;
+            fn SetStdHandle(which: u32, handle: *mut core::ffi::c_void) -> i32;
         }
         let mut pids = [0u32; 4];
         if GetConsoleProcessList(pids.as_mut_ptr(), 4) == 1 {
             FreeConsole();
+            // The std handles still name the console that is gone: a child given them
+            // (Stdio::inherit) fails to start with "invalid handle". With none, it gets none.
+            for which in [-10i32, -11, -12] {
+                SetStdHandle(which as u32, core::ptr::null_mut());
+            }
         }
     }
 }
