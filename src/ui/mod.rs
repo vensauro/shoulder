@@ -17,7 +17,7 @@ macro_rules! MOD {
 mod text_input;
 
 use crate::audio::SoundApp;
-use crate::capture::{Screen, WindowTarget};
+use crate::capture::{Camera, Screen, WindowTarget};
 use crate::config::{Config, Quality, Server, SoundChoice, SoundMode};
 use crate::host::{HostArgs, HostEvent, Hosting};
 use crate::proto::{normalize_nick, valid_nick};
@@ -39,7 +39,10 @@ use text_input::TextInput;
 
 actions!(
     shoulder,
-    [Submit, Back, ToggleFullscreen, FocusNext, Quit, ToggleMute, VolumeUp, VolumeDown, TogglePause, ToggleStats]
+    [
+        Submit, Back, ToggleFullscreen, FocusNext, Quit, ToggleMute, VolumeUp, VolumeDown, TogglePause, ToggleStats,
+        ToggleCamera
+    ]
 );
 
 const BG: u32 = 0x141418;
@@ -83,6 +86,8 @@ pub fn run(launch: Launch) -> Result<()> {
             KeyBinding::new("down", VolumeDown, Some("Watching")),
             KeyBinding::new("i", ToggleStats, Some("Watching")),
             KeyBinding::new("p", TogglePause, Some("Live")),
+            KeyBinding::new("c", ToggleCamera, Some("Live")),
+            KeyBinding::new("c", ToggleCamera, Some("Watching")),
             KeyBinding::new(concat!(MOD!(), "-q"), Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -108,7 +113,9 @@ pub fn run(launch: Launch) -> Result<()> {
         })
         .detach_and_log_err(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
-        cx.activate(true);
+        // No `cx.activate(true)`: forcing the window to the front pushes a
+        // fullscreen game back, and some games crash on that. The system
+        // already brings forward an app the user starts.
     });
     Ok(())
 }
@@ -137,7 +144,34 @@ struct Watching {
     jitter_ms: u64,
     dropped: u64,
     dropped_s: u64,
+    cam: CamImage,
     _events: Task<()>,
+}
+
+/// The host's camera picture, while watching.
+#[derive(Default)]
+struct CamImage {
+    image: Option<Arc<RenderImage>>,
+    /// Its width / height.
+    aspect: f32,
+}
+
+impl CamImage {
+    /// Takes the newest camera picture, if there is one; the old image goes to `stale`.
+    fn update(&mut self, shared: &Shared, stale: &mut Vec<Arc<RenderImage>>) -> bool {
+        let Some(f) = shared.take_cam() else { return false };
+        let Some(buf) = image::RgbaImage::from_raw(f.w, f.h, f.bgra) else { return false };
+        self.aspect = f.w as f32 / f.h.max(1) as f32;
+        if let Some(old) = self.image.replace(Arc::new(RenderImage::new([image::Frame::new(buf)]))) {
+            stale.push(old);
+        }
+        true
+    }
+
+    /// The picture while the host's camera is on.
+    fn showing(&self, shared: &Shared) -> Option<(Arc<RenderImage>, f32)> {
+        self.image.clone().filter(|_| shared.cam_live()).map(|i| (i, self.aspect))
+    }
 }
 
 /// Your own stream, watched back through the server.
@@ -145,6 +179,7 @@ struct Preview {
     watch: Watch,
     image: Option<Arc<RenderImage>>,
     stale: Vec<Arc<RenderImage>>,
+    cam: CamImage,
     _events: Task<()>,
 }
 
@@ -170,6 +205,10 @@ struct Live {
     /// Why the bitrate is below the chosen one, when it is.
     bitrate_note: Option<String>,
     audio: Option<Result<String, String>>,
+    /// A camera was chosen; whether it's on; it sends (its name) or why not.
+    has_cam: bool,
+    cam_on: bool,
+    cam_status: Option<Result<String, String>>,
     viewers: usize,
     fps: f64,
     mbps: f64,
@@ -234,6 +273,16 @@ struct Shell {
     window_id: Option<String>,
     /// Apps with sound, for "All except…" and "Only…".
     apps: Vec<SoundApp>,
+    /// Cameras to pick from (None until looked for), and the one picked (by name).
+    cameras: Option<Vec<Camera>>,
+    camera: Option<String>,
+    _cameras_task: Option<Task<()>>,
+    /// "Device…": send a camera-like device (OBS, a capture card) instead of the screen.
+    pick_device: bool,
+    device: Option<String>,
+    /// Watching: the host's camera is hidden; its corner (see `Config::watch_cam_corner`).
+    cam_hidden: bool,
+    cam_corner: u8,
     pause_hotkey: bool,
     show_quality: bool,
     h_error: Option<SharedString>,
@@ -306,6 +355,13 @@ impl Shell {
             pick_window: false,
             window_id: None,
             apps: Vec::new(),
+            cameras: None,
+            camera: cfg.host_camera.clone(),
+            _cameras_task: None,
+            pick_device: false,
+            device: cfg.host_device.clone(),
+            cam_hidden: cfg.watch_cam_hidden,
+            cam_corner: cfg.watch_cam_corner % 4,
             pause_hotkey: cfg.host_pause_hotkey,
             show_quality: false,
             h_error: None,
@@ -331,7 +387,6 @@ impl Shell {
             self.focus_first(window, cx);
         }
         window.set_window_title("shoulder");
-        cx.activate(true);
         self.check_ffmpeg(cx);
     }
 
@@ -470,6 +525,7 @@ impl Shell {
             self.tab = tab;
             if tab == Tab::Host {
                 self.refresh_devices();
+                self.refresh_cameras(cx);
             }
             self.focus_first(window, cx);
             cx.notify();
@@ -484,6 +540,18 @@ impl Shell {
         }
         self.apps = crate::audio::sound_apps();
         self.windows = crate::capture::windows();
+    }
+
+    /// Looks for cameras in the background (on Windows that asks ffmpeg, which takes a moment).
+    fn refresh_cameras(&mut self, cx: &mut Context<Self>) {
+        let found = cx.background_executor().spawn(async { crate::capture::cameras() });
+        self._cameras_task = Some(cx.spawn(async move |this, cx| {
+            let cams = found.await;
+            let _ = this.update(cx, |s, cx| {
+                s.cameras = Some(cams);
+                cx.notify();
+            });
+        }));
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
@@ -616,6 +684,7 @@ impl Shell {
             jitter_ms: 0,
             dropped: 0,
             dropped_s: 0,
+            cam: CamImage::default(),
             _events: events,
         });
         window.focus(&self.focus, cx);
@@ -640,6 +709,11 @@ impl Shell {
                     cx.notify();
                 }
             }
+            Event::Cam => {
+                if w.cam.update(&w.watch.shared, &mut w.stale) && !self.cam_hidden {
+                    cx.notify();
+                }
+            }
             Event::State => {
                 match w.watch.shared.state() {
                     State::NeedPassword => self.stop_watch("This stream has a password. Type it below."),
@@ -657,6 +731,31 @@ impl Shell {
             c.watch_volume = Some(v);
             c.watch_muted = m;
         });
+    }
+
+    /// Watching: C hides or shows the host's camera. Live: C turns yours off or on.
+    fn toggle_camera(&mut self, _: &ToggleCamera, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(l) = self.live.as_mut() {
+            if l.has_cam {
+                l.cam_on = !l.cam_on;
+                l.cam_status = None;
+                l.hosting.set_camera(l.cam_on);
+                cx.notify();
+            }
+            return;
+        }
+        self.cam_hidden = !self.cam_hidden;
+        let hidden = self.cam_hidden;
+        let _ = Config::update(|c| c.watch_cam_hidden = hidden);
+        self.show_controls(cx);
+    }
+
+    /// Moves the host's camera to the next corner.
+    fn move_camera(&mut self, cx: &mut Context<Self>) {
+        self.cam_corner = (self.cam_corner + 1) % 4;
+        let corner = self.cam_corner;
+        let _ = Config::update(|c| c.watch_cam_corner = corner);
+        cx.notify();
     }
 
     fn apply_volume(&mut self, cx: &mut Context<Self>) {
@@ -772,6 +871,21 @@ impl Shell {
             }
             SoundMode::Only => crate::audio::AppAudio::Only(self.sound.only.clone()),
         };
+        let device = if self.pick_device {
+            let Some(d) = self.device.clone() else {
+                self.h_error = Some("Pick the device to send, or switch back to the screen.".into());
+                cx.notify();
+                return;
+            };
+            if self.camera.as_ref() == Some(&d) {
+                self.h_error = Some("That device is also picked as the camera: pick another, or turn the camera off.".into());
+                cx.notify();
+                return;
+            }
+            Some(d)
+        } else {
+            None
+        };
         let window_target = if self.pick_window {
             let Some(id) = self.window_id.clone() else {
                 self.h_error = Some("Pick a window to share, or switch back to Screen.".into());
@@ -784,9 +898,13 @@ impl Shell {
         };
         let q = self.quality;
         let pause_hotkey = self.pause_hotkey;
+        let camera = self.camera.clone();
         {
-            let (pw, sound, monitor) = (password.clone(), self.sound.clone(), self.monitor);
+            let (pw, sound, monitor, camera) = (password.clone(), self.sound.clone(), self.monitor, camera.clone());
+            let dev = self.device.clone();
             let _ = Config::update(|c| {
+                c.host_camera = camera;
+                c.host_device = dev;
                 c.host_password = (!pw.is_empty()).then_some(pw);
                 c.host_quality = Some(q);
                 c.host_sound = Some(sound);
@@ -821,6 +939,8 @@ impl Shell {
                 crate::audio::AppAudio::Except(v) => v.clone(),
                 _ => Vec::new(),
             },
+            camera: camera.clone(),
+            device,
         };
         let (tx, rx) = async_channel::unbounded::<HostMsg>();
         #[cfg(windows)]
@@ -868,6 +988,9 @@ impl Shell {
             codec_note: None,
             bitrate_note: None,
             audio: None,
+            has_cam: camera.is_some(),
+            cam_on: camera.is_some(),
+            cam_status: None,
             viewers: 0,
             fps: 0.0,
             mbps: 0.0,
@@ -915,7 +1038,7 @@ impl Shell {
                             "Sending {mbps:.1} Mbps for now ({why}). It goes back up to {chosen_mbps:.0} by itself when things get better."
                         )
                     });
-                    if self.screens.len() > 1 && !self.pick_window {
+                    if self.screens.len() > 1 && !self.pick_window && !self.pick_device {
                         s.push_str(&format!(" · screen {}", self.monitor + 1));
                     }
                     if let Some(d) = detail {
@@ -932,6 +1055,10 @@ impl Shell {
                     });
                 }
                 HostEvent::Audio(a) => l.audio = Some(a),
+                HostEvent::Camera(c) => {
+                    l.cam_on = c.is_ok();
+                    l.cam_status = Some(c);
+                }
                 HostEvent::Viewers(n) => l.viewers = n,
                 HostEvent::ViewerJoined(nick) if nick != "(preview)" => {
                     l.viewer_notice = Some((Instant::now(), format!("{nick} joined")));
@@ -987,7 +1114,7 @@ impl Shell {
                         }
                     }
                 });
-                l.preview = Some(Preview { watch, image: None, stale: Vec::new(), _events: events });
+                l.preview = Some(Preview { watch, image: None, stale: Vec::new(), cam: CamImage::default(), _events: events });
             }
             Err(e) => l.restarted = Some((Instant::now(), format!("preview failed: {e:#}"))),
         }
@@ -1004,6 +1131,9 @@ impl Shell {
                     p.stale.push(old);
                 }
             }
+        }
+        if let Event::Cam = ev {
+            p.cam.update(&p.watch.shared, &mut p.stale);
         }
         cx.notify();
     }
@@ -1308,9 +1438,11 @@ impl Shell {
                 .map(|s| {
                     let i = s.index;
                     let label = format!("Screen {} · {}×{}{}", i + 1, s.width, s.height, if s.primary { " · main" } else { "" });
-                    chip(SharedString::from(format!("screen-{i}")), label, !self.pick_window && self.monitor == i)
+                    let on = !self.pick_window && !self.pick_device && self.monitor == i;
+                    chip(SharedString::from(format!("screen-{i}")), label, on)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.pick_window = false;
+                            this.pick_device = false;
                             this.monitor = i;
                             this.h_error = None;
                             cx.notify();
@@ -1318,9 +1450,10 @@ impl Shell {
                 })
                 .collect()
         } else {
-            vec![chip(SharedString::from("screen-0"), "Entire screen", !self.pick_window).on_click(
+            vec![chip(SharedString::from("screen-0"), "Entire screen", !self.pick_window && !self.pick_device).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.pick_window = false;
+                    this.pick_device = false;
                     this.h_error = None;
                     cx.notify();
                 }),
@@ -1332,6 +1465,7 @@ impl Shell {
                 chip(SharedString::from("capture-window"), "Window…", self.pick_window).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.pick_window = true;
+                        this.pick_device = false;
                         this.windows = crate::capture::windows();
                         this.h_error = None;
                         cx.notify();
@@ -1339,8 +1473,20 @@ impl Shell {
                 )),
             );
         }
+        capture_chips.push(
+            chip(SharedString::from("capture-device"), "Device…", self.pick_device).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.pick_device = true;
+                    this.pick_window = false;
+                    this.h_error = None;
+                    cx.notify();
+                },
+            )),
+        );
         let window_picker = self.render_window_picker(cx);
+        let device_picker = self.render_device_picker(cx);
         let apps = self.render_app_picker(cx);
+        let camera = self.render_camera_picker(cx);
         #[cfg(windows)]
         let pause_opt = Some(group(
             "Pause shortcut",
@@ -1443,8 +1589,10 @@ impl Shell {
             .child(self.server_line(cx))
             .children((capture_chips.len() > 1).then(|| group_list("Capture", capture_chips)))
             .children(window_picker)
+            .children(device_picker)
             .child(group_list("Sound", sound))
             .children(apps)
+            .child(camera)
             .child(quality_drawer)
             .children(self.h_error.clone().map(error_line))
             .child(
@@ -1452,6 +1600,86 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.go_live(window, cx))),
             )
             .child(hint("Enter to go live · Stream password encrypts video end-to-end"))
+    }
+
+    /// "Camera": off, or one of the cameras, sent in a corner of the screen.
+    fn render_camera_picker(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut chips = vec![chip("cam-off".into(), "Off", self.camera.is_none()).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.camera = None;
+                cx.notify();
+            },
+        ))];
+        match &self.cameras {
+            None => chips.push(chip("cam-looking".into(), "Looking for cameras…", false)),
+            Some(cams) => {
+                // A camera picked before that isn't plugged in now still shows, so it can be unpicked.
+                let mut names: Vec<String> = cams.iter().map(|c| c.name.clone()).collect();
+                if let Some(c) = self.camera.as_ref().filter(|c| !names.contains(c)) {
+                    names.push(c.clone());
+                }
+                for (i, name) in names.into_iter().enumerate() {
+                    let on = self.camera.as_ref() == Some(&name);
+                    let missing = !cams.iter().any(|c| c.name == name);
+                    let label = if missing { format!("{name} (not found)") } else { name.clone() };
+                    chips.push(chip(SharedString::from(format!("cam-{i}")), label, on).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.camera = Some(name.clone());
+                            cx.notify();
+                        },
+                    )));
+                }
+                if cams.is_empty() {
+                    chips.push(chip("cam-none".into(), "No camera found", false));
+                }
+                chips.push(chip("cam-refresh".into(), "↻", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.cameras = None;
+                    this.refresh_cameras(cx);
+                    cx.notify();
+                })));
+            }
+        }
+        group_list("Camera", chips)
+    }
+
+    /// For "Device…": the camera-like devices (OBS Virtual Camera, capture cards), as chips.
+    fn render_device_picker(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.pick_device {
+            return None;
+        }
+        let mut chips: Vec<Stateful<Div>> = Vec::new();
+        match &self.cameras {
+            None => chips.push(chip("dev-looking".into(), "Looking for devices…", false)),
+            Some(cams) => {
+                for (i, c) in cams.iter().enumerate() {
+                    let name = c.name.clone();
+                    let on = self.device.as_ref() == Some(&name);
+                    chips.push(chip(SharedString::from(format!("dev-{i}")), name.clone(), on).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.device = Some(name.clone());
+                            this.h_error = None;
+                            cx.notify();
+                        },
+                    )));
+                }
+                if cams.is_empty() {
+                    chips.push(chip("dev-none".into(), "No device found", false));
+                }
+                chips.push(chip("dev-refresh".into(), "↻ Refresh", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.cameras = None;
+                    this.refresh_cameras(cx);
+                    cx.notify();
+                })));
+            }
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(group_list("Send instead of the screen", chips))
+                .child(hint("OBS Virtual Camera, a capture card, NVIDIA Broadcast… Friends see it full size.")),
+        )
     }
 
     /// For "Window…": the open windows, as chips.
@@ -1673,10 +1901,22 @@ impl Shell {
                 None => screen.child("Preview off"),
                 Some(p) => {
                     let screen = screen.relative().child(view_meter(p.watch.shared.clone()));
-                    match &p.image {
+                    let screen = match &p.image {
                         Some(i) => screen.child(img(i.clone()).size_full().object_fit(ObjectFit::Contain)),
                         None => screen.child("Starting the preview…"),
-                    }
+                    };
+                    screen.children(p.cam.showing(&p.watch.shared).map(|(i, aspect)| {
+                        let w = 120.;
+                        div()
+                            .absolute()
+                            .right(px(8.))
+                            .bottom(px(8.))
+                            .w(px(w))
+                            .h(px(w / aspect.max(0.1)))
+                            .rounded(px(6.))
+                            .overflow_hidden()
+                            .child(img(i).size_full().object_fit(ObjectFit::Cover))
+                    }))
                 }
             };
             let label = if l.preview.is_some() { "Hide preview" } else { "Show preview" };
@@ -1693,6 +1933,19 @@ impl Shell {
                 )
                 .child(hint("Watches your own stream through the server (counts as 1 viewer)."))
         };
+        let camera_line = l.has_cam.then(|| match (&l.cam_status, l.cam_on) {
+            (Some(Err(e)), _) => format!("Camera off: {e}"),
+            (_, false) => "Camera: off (C turns it on)".to_string(),
+            (Some(Ok(name)), true) => format!("Camera: {name}"),
+            (None, true) => "Camera: starting…".to_string(),
+        });
+        let camera_button = l.has_cam.then(|| {
+            let label = if l.cam_on { "Camera off (C)" } else { "Camera on (C)" };
+            div().flex_1().child(
+                big_button("camera", label, 0x2a2a32, 0x34343e)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(&ToggleCamera, window, cx))),
+            )
+        });
         let pause_label = if l.paused { "Resume (P)" } else { "Pause (P)" };
         let (pause_bg, pause_hover) = if l.paused { (0xb8741e, 0xd18828) } else { (0x2a2a32, 0x34343e) };
         let paused = l.paused;
@@ -1708,6 +1961,7 @@ impl Shell {
             .key_context("Live")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::toggle_pause))
+            .on_action(cx.listener(Self::toggle_camera))
             .size_full()
             .flex()
             .items_center()
@@ -1747,6 +2001,7 @@ impl Shell {
                     .children(l.codec_note.clone().map(|e| hint(e)))
                     .children(l.bitrate_note.clone().map(|e| hint(e)))
                     .children(audio_line.map(hint))
+                    .children(camera_line.map(hint))
                     .children(restarted.map(hint))
                     .children(slow.then(|| {
                         div()
@@ -1766,6 +2021,7 @@ impl Shell {
                                         })),
                                 ),
                             )
+                            .children(camera_button)
                             .child(
                                 div().flex_1().child(
                                     big_button("stop", "Stop", 0x2a2a32, 0x34343e)
@@ -1851,12 +2107,42 @@ impl Shell {
         let nick = w.nick.clone();
         let image = w.image.clone();
         let shared = w.watch.shared.clone();
+        let cam = w.cam.showing(&shared).filter(|_| status.is_none());
+        let has_cam = cam.is_some();
         // Up after a mouse move, while hovered, and whenever there is no picture.
         let show = self.controls_hovered
             || status.is_some()
             || self.controls_shown.is_some_and(|t| t.elapsed() < CONTROLS_SHOWN);
+        let cam_box = cam.filter(|_| !self.cam_hidden).map(|(i, aspect)| {
+            // A fifth of the window across, within reason.
+            let vw = f32::from(window.viewport_size().width);
+            let cw = (vw * 0.2).clamp(160., 420.);
+            let ch = cw / aspect.max(0.1);
+            let margin = px(16.);
+            // Clear of the controls while they're up.
+            let bottom = if show { px(72.) } else { margin };
+            let b = div()
+                .id("cam")
+                .absolute()
+                .w(px(cw))
+                .h(px(ch))
+                .rounded(px(10.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(gpui::rgba(0xffffff30))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| this.move_camera(cx)))
+                .child(img(i).size_full().object_fit(ObjectFit::Cover));
+            match self.cam_corner {
+                1 => b.left(margin).bottom(bottom),
+                2 => b.left(margin).top(margin),
+                3 => b.right(margin).top(margin),
+                _ => b.right(margin).bottom(bottom),
+            }
+        });
         let controls = show.then(|| {
-            self.render_controls(nick, live_stats, has_sound, window.is_fullscreen(), cx)
+            self.render_controls(nick, live_stats, has_sound, has_cam, window.is_fullscreen(), cx)
         });
         div()
             .key_context("Watching")
@@ -1866,6 +2152,7 @@ impl Shell {
             .on_action(cx.listener(Self::volume_up))
             .on_action(cx.listener(Self::volume_down))
             .on_action(cx.listener(Self::toggle_stats))
+            .on_action(cx.listener(Self::toggle_camera))
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
                 let dy = e.delta.pixel_delta(px(20.)).y;
                 if dy > px(0.) {
@@ -1912,6 +2199,7 @@ impl Shell {
                     .child(div().text_size(px(18.)).child(s))
                     .child(div().text_size(px(13.)).text_color(rgb(0x8a8a96)).child("Esc to go back"))
             }))
+            .children(cam_box)
             .children(stats_panel)
             .children(controls)
     }
@@ -1922,6 +2210,7 @@ impl Shell {
         nick: String,
         live_stats: Option<String>,
         has_sound: bool,
+        has_cam: bool,
         fullscreen: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -2009,6 +2298,10 @@ impl Shell {
             )
             .child(div().flex_1())
             .child(sound)
+            .children(has_cam.then(|| {
+                bar_button("camera", if self.cam_hidden { "Show camera (C)" } else { "Hide camera (C)" }, false)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(&ToggleCamera, window, cx)))
+            }))
             .child(
                 bar_button("stats", "Stats (I)", self.show_stats)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_stats(&ToggleStats, window, cx))),

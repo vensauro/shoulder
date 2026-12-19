@@ -81,6 +81,13 @@ pub struct HostArgs {
     /// Windows/Linux: send everything except this app's sound, e.g. --audio-except Discord.exe (repeat for more apps)
     #[arg(long, value_name = "EXE", conflicts_with = "audio_only")]
     pub audio_except: Vec<String>,
+    /// Send this webcam beside the screen (its name, or part of it; `shoulder devices` lists them)
+    #[arg(long, value_name = "NAME")]
+    pub camera: Option<String>,
+    /// Send this device instead of the screen: OBS Virtual Camera, a capture card,
+    /// NVIDIA Broadcast… (its name, or part of it; `shoulder devices` lists them)
+    #[arg(long, value_name = "NAME", conflicts_with = "window")]
+    pub device: Option<String>,
 }
 
 impl HostArgs {
@@ -122,6 +129,9 @@ pub enum HostEvent {
         detail: Option<String>,
     },
     Audio(std::result::Result<String, String>),
+    /// The camera sends frames (its name), or why it can't. After an error it
+    /// stays off until turned on again.
+    Camera(std::result::Result<String, String>),
     Viewers(usize),
     ViewerJoined(String),
     ViewerLeft(String),
@@ -140,7 +150,31 @@ pub async fn run(a: HostArgs) -> Result<()> {
     let stop = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    session(a, report, stop, Duration::from_secs(10), Arc::default()).await
+    session(a, report, stop, Duration::from_secs(10), Arc::default(), CamControl::new()).await
+}
+
+/// Turns the camera on and off while live.
+pub struct CamControl {
+    on: std::sync::atomic::AtomicBool,
+    proc: CaptureProc,
+}
+
+impl CamControl {
+    fn new() -> Arc<Self> {
+        Arc::new(CamControl { on: true.into(), proc: CaptureProc::default() })
+    }
+
+    fn is_on(&self) -> bool {
+        self.on.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set(&self, on: bool) {
+        self.on.store(on, std::sync::atomic::Ordering::SeqCst);
+        if !on {
+            // Frees the camera (its light goes off) at once.
+            self.proc.interrupt();
+        }
+    }
 }
 
 fn print_event(e: HostEvent) {
@@ -181,6 +215,8 @@ fn print_event(e: HostEvent) {
         }
         HostEvent::Audio(Ok(name)) => println!("  audio: {name}"),
         HostEvent::Audio(Err(e)) => eprintln!("  audio disabled: {e}"),
+        HostEvent::Camera(Ok(name)) => println!("  camera: {name}"),
+        HostEvent::Camera(Err(e)) => eprintln!("  camera off: {e}"),
         HostEvent::Viewers(n) => println!("  {n} watching"),
         HostEvent::ViewerJoined(nick) => println!("  + {nick} joined"),
         HostEvent::ViewerLeft(nick) => println!("  - {nick} left"),
@@ -200,6 +236,7 @@ pub struct Hosting {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
     paused: Arc<std::sync::atomic::AtomicBool>,
+    camera: Arc<CamControl>,
 }
 
 impl Hosting {
@@ -213,18 +250,25 @@ impl Hosting {
         let (stx, srx) = tokio::sync::oneshot::channel::<()>();
         let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let p = paused.clone();
+        let camera = CamControl::new();
+        let c = camera.clone();
         let task = rt.spawn(async move {
             let stop = async {
                 let _ = srx.await;
             };
-            let r = session(a, report, stop, Duration::from_secs(1), p).await;
+            let r = session(a, report, stop, Duration::from_secs(1), p, c).await;
             ended(r.err().map(|e| format!("{e:#}")));
         });
-        Ok(Hosting { rt: Some(rt), stop: Some(stx), task: Some(task), paused })
+        Ok(Hosting { rt: Some(rt), stop: Some(stx), task: Some(task), paused, camera })
     }
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Turns the camera on or off (when one was chosen).
+    pub fn set_camera(&self, on: bool) {
+        self.camera.set(on);
     }
 }
 
@@ -564,6 +608,7 @@ async fn session(
     stop: impl std::future::Future<Output = ()>,
     stats_every: Duration,
     paused: Arc<std::sync::atomic::AtomicBool>,
+    cam: Arc<CamControl>,
 ) -> Result<()> {
     // What the bitrate should follow (see `Adapt`).
     let (notice_tx, mut notice_rx) = mpsc::unbounded_channel::<Notice>();
@@ -661,6 +706,7 @@ async fn session(
         viewer_nick: None,
         codecs: None,
         adapts: true,
+        cam: false,
     })
     .await?;
     match read_msg::<ServerMsg>(&mut crecv).await? {
@@ -709,6 +755,23 @@ async fn session(
         Some(q) => Some(capture::resolve_window(q)?),
         None => None,
     };
+    let device = match a.device.as_deref().filter(|q| !q.trim().is_empty()) {
+        None => None,
+        Some(q) => {
+            let fps = a.fps;
+            let found = tokio::task::block_in_place(|| -> Result<_> {
+                let c = capture::resolve_camera(q)?;
+                let mode = capture::device_mode(&c.id, fps).with_context(|| format!("{}", c.name))?;
+                Ok((c, mode))
+            })?;
+            if let Some(cam) = a.camera.as_deref().filter(|c| !c.trim().is_empty()) {
+                if tokio::task::block_in_place(|| capture::resolve_camera(cam)).is_ok_and(|c| c.id == found.0.id) {
+                    bail!("{} can't be both the main picture and the camera", found.0.name);
+                }
+            }
+            Some(found)
+        }
+    };
     let mut opts = Opts {
         codec: choice.current(),
         fps: a.fps,
@@ -718,10 +781,14 @@ async fn session(
         window: window.as_ref().map(|w| w.id.clone()),
         display: a.display.clone(),
         raw_input: None,
+        device: device.as_ref().map(|(c, mode)| (c.id.clone(), *mode)),
     };
     let (mut source, mut detail) = open_source(&mut opts, &a.capture).await?;
     if detail.is_none() {
         detail = window.map(|w| format!("window: {}", w.title));
+    }
+    if let Some((c, _)) = &device {
+        detail = Some(format!("device: {}", c.name));
     }
     choice.apply(&mut opts);
     let mut child = source.spawn(encoder, &opts).await?;
@@ -997,6 +1064,41 @@ async fn session(
         }
     };
 
+    // The webcam, on its own stream (opened at its first frame).
+    let _cam_reap = Reap(cam.proc.clone());
+    let camera = {
+        let (conn, query) = (conn.clone(), a.camera.clone());
+        let (sealer, report, paused) = (sealer.clone(), report.clone(), paused.clone());
+        async move {
+            if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+                match tokio::task::block_in_place(|| capture::resolve_camera(&q)) {
+                    Err(e) => report(HostEvent::Camera(Err(format!("{e:#}")))),
+                    Ok(c) => {
+                        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
+                        std::thread::spawn(move || camera_thread(c, sealer, tx, report, paused, cam));
+                        let mut s: Option<quinn::SendStream> = None;
+                        while let Some(rec) = rx.recv().await {
+                            if s.is_none() {
+                                let Ok(mut new) = conn.open_uni().await else { break };
+                                if new.write_all(&[KIND_CAM]).await.is_err() {
+                                    break;
+                                }
+                                // When the upload is short, the camera gives way to the screen.
+                                let _ = new.set_priority(-1);
+                                s = Some(new);
+                            }
+                            if write_record(s.as_mut().unwrap(), &rec).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // The camera never ends the session.
+            std::future::pending::<()>().await;
+        }
+    };
+
     // Our side of the link to the server, every 2 s.
     let net = {
         let conn = conn.clone();
@@ -1011,6 +1113,7 @@ async fn session(
     let result = tokio::select! {
         r = video => r.and(Err(anyhow!("video stream closed"))),
         _ = net => Ok(()),
+        _ = camera => Ok(()),
         r = audio => r,
         r = switcher => r,
         r = adapter => r,
@@ -1020,6 +1123,7 @@ async fn session(
         _ = stop => Ok(()),
     };
     drop(_reap);
+    drop(_cam_reap);
     audio::stop_capture();
     conn.close(0u32.into(), b"host stopped");
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1038,7 +1142,7 @@ async fn open_source(opts: &mut Opts, mode: &str) -> Result<(Source, Option<Stri
             "x11" => false,
             other => bail!("--capture must be auto, wayland or x11 (got {other:?})"),
         };
-        if wayland {
+        if wayland && opts.device.is_none() {
             let cap = crate::wayland::start(opts.fps, opts.height).await?;
             opts.raw_input = Some((cap.width, cap.height));
             let detail = format!("Wayland portal, {}x{}", cap.width, cap.height);
@@ -1193,6 +1297,128 @@ fn video_pump(
         }
     }
     Ok(())
+}
+
+/// Runs the camera's ffmpeg while the camera is on, and starts it again when
+/// it stops. A camera that won't open is tried at smaller sizes, then at
+/// whatever it offers; one that keeps failing is turned off (and reported).
+fn camera_thread(
+    cam: capture::Camera,
+    sealer: Arc<Sealer>,
+    tx: mpsc::Sender<Vec<u8>>,
+    report: Report,
+    paused: Arc<std::sync::atomic::AtomicBool>,
+    ctl: Arc<CamControl>,
+) {
+    let mut mode = 0;
+    let mut failures = 0;
+    let mut clock = Clock { offset: None, last: 0, epoch: Instant::now() };
+    loop {
+        if ctl.proc.stopped() || tx.is_closed() {
+            return;
+        }
+        if !ctl.is_on() {
+            failures = 0;
+            std::thread::sleep(Duration::from_millis(150));
+            continue;
+        }
+        let (mut child, last) = match capture::spawn_camera(&cam.id, mode) {
+            Ok(c) => c,
+            Err(e) => {
+                report(HostEvent::Camera(Err(format!("{e:#}"))));
+                ctl.set(false);
+                continue;
+            }
+        };
+        let stdout = child.stdout.take().expect("piped");
+        ctl.proc.set(child);
+        let name = cam.name.clone();
+        let sent = camera_pump(stdout, &sealer, &tx, &paused, &ctl, &mut clock, || {
+            report(HostEvent::Camera(Ok(name.clone())))
+        });
+        clock.offset = None;
+        ctl.proc.interrupt();
+        if ctl.proc.stopped() || tx.is_closed() {
+            return;
+        }
+        if !ctl.is_on() {
+            continue; // turned off
+        }
+        std::thread::sleep(Duration::from_millis(200)); // let its last words arrive
+        let why = match last.lock().unwrap().clone() {
+            w if w.is_empty() => "ffmpeg stopped".to_string(),
+            w => w,
+        };
+        crate::diag!("camera", "stopped after {sent} frames (size {mode}): {why}");
+        if sent == 0 && mode + 1 < capture::CAM_MODES {
+            mode += 1;
+            continue;
+        }
+        failures = if sent > 0 { 1 } else { failures + 1 };
+        if failures >= 3 {
+            report(HostEvent::Camera(Err(why)));
+            ctl.set(false);
+            continue;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Reads the camera's FLV, seals each frame and queues it. Frames that don't
+/// fit in the queue are dropped up to the next keyframe. Returns how many
+/// frames went out; calls `first` when the first one does.
+fn camera_pump(
+    stdout: std::process::ChildStdout,
+    sealer: &Sealer,
+    tx: &mpsc::Sender<Vec<u8>>,
+    paused: &std::sync::atomic::AtomicBool,
+    ctl: &CamControl,
+    clock: &mut Clock,
+    first: impl Fn(),
+) -> u32 {
+    let Ok(Some(mut rd)) = flv::Reader::new(BufReader::with_capacity(1 << 18, stdout)) else { return 0 };
+    let mut need_key = true;
+    let mut sent = 0u32;
+    while let Ok(Some(tag)) = rd.next_tag() {
+        if !ctl.is_on() {
+            break;
+        }
+        if tag.kind != flv::TAG_VIDEO || tag.body.len() < 2 {
+            continue;
+        }
+        let Some((_, packet)) = flv::video_packet(&tag.body) else { continue };
+        let (flags, key) = match packet {
+            flv::Packet::Config => (F_CONFIG, false),
+            flv::Packet::Frame { key: true } => (F_KEY, true),
+            flv::Packet::Frame { key: false } => (0, false),
+            flv::Packet::Other => continue,
+        };
+        let mut pt = Vec::with_capacity(4 + tag.body.len());
+        pt.extend_from_slice(&clock.stamp(tag.ts).to_be_bytes());
+        pt.extend_from_slice(&tag.body);
+        if flags & F_CONFIG != 0 {
+            if tx.blocking_send(sealer.seal(flags, &pt)).is_err() {
+                break;
+            }
+            continue;
+        }
+        if paused.load(std::sync::atomic::Ordering::Relaxed) || (need_key && !key) {
+            need_key = true;
+            continue;
+        }
+        match tx.try_send(sealer.seal(flags, &pt)) {
+            Ok(()) => {
+                need_key = false;
+                sent += 1;
+                if sent == 1 {
+                    first();
+                }
+            }
+            Err(TrySendError::Full(_)) => need_key = true,
+            Err(TrySendError::Closed(_)) => break,
+        }
+    }
+    sent
 }
 
 /// Encoded frames waiting to go out; more and the network is too slow.

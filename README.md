@@ -70,7 +70,9 @@ Run `shoulder` (double-click it on Windows). It has three tabs:
   Watch and Host tabs show it with a **Change** link.
 - **Watch**: type the host's **nick**, and the stream **password** if they set one. Press Enter.
 - **Host**: your nick, an optional stream password, resolution (native, 1080p, 720p), 30 or 60 fps,
-  6 to 20 Mbps, which screen or **Window…** to capture, and the sound: **All**, **All except…** the apps you pick
+  6 to 20 Mbps, which screen or **Window…** to capture (or **Device…**: OBS Virtual Camera, a capture
+  card, NVIDIA Broadcast… sent full size instead of the screen), a **Camera** shown in a corner of the
+  picture, and the sound: **All**, **All except…** the apps you pick
   (pick Discord so friends don't hear themselves), **Only…** the apps you pick (your game), or **Off**
   (picking apps needs Windows 10 2004 or later, or Linux with PipeWire; apps that start after you go
   live are picked up too). Press **Go live**. The live screen shows what friends type,
@@ -78,7 +80,8 @@ Run `shoulder` (double-click it on Windows). It has three tabs:
   because a friend's connection (or your upload) can't keep up.
   **Show preview** watches your own stream back through the server, so you see what friends see
   (with the real delay); it counts as one more viewer for the server. **Pause** (**P**, or optional
-  **Ctrl+Shift+P** global shortcut on Windows) freezes the picture and mutes sound; **Stop** ends the stream.
+  **Ctrl+Shift+P** global shortcut on Windows) freezes the picture and mutes sound; **Camera off/on**
+  (**C**) frees the camera and brings it back; **Stop** ends the stream.
   You can minimize the window while you play.
 
 Everything you type is remembered in the settings file (passwords included, in plain text).
@@ -93,6 +96,8 @@ In the app's **Watch** tab, type the host's nick (and the stream password, if an
 - Moving the mouse shows a bar with **Back**, **Mute**, the volume (click a level, or scroll),
   **Stats** and **Fullscreen**. Keys: **M** mute, **↑ / ↓** volume, **I** stats (delay, dropped frames, Mbps).
   Volume and mute are remembered.
+- The host's camera, if they send one, sits in a corner: **click** it to move it to the next corner,
+  **C** (or **Hide camera** on the bar) hides it. Both are remembered.
 - If the host isn't live yet, the app waits and starts by itself when they are.
 - From a terminal: `shoulder watch ivens --server play.example.com`.
 
@@ -120,10 +125,12 @@ The server and nick are remembered, so next time `shoulder host` is enough. Opti
 | `--monitor` | `0` | Which monitor (Windows). |
 | `--capture` | `auto` | Linux: `wayland` (portal) or `x11`. Auto picks Wayland in a Wayland session. |
 | `--window` | | Capture a specific window (title, app name, or id) instead of the whole screen (Windows, Linux X11). |
+| `--device` | | Send a camera-like device instead of the screen: OBS Virtual Camera, a capture card, NVIDIA Broadcast (name or part of it). Encoded like the screen, at `--fps` and `--height`. |
+| `--camera` | | Send this webcam beside the screen, shown in a corner (640×360, 30 fps, ~0.8 Mbps more per friend, H.264 on the CPU). `shoulder devices` lists cameras. |
 | `--no-audio` | | Don't send sound. |
 | `--audio-source` | default monitor | Linux PulseAudio/PipeWire source (`pactl list short sources`). |
 | `--audio-except` | | Send everything except this app (repeat for more), e.g. `Discord.exe`. Windows, or Linux with PipeWire. |
-| `--audio-only` | | Send only this app (repeat for more), e.g. `game.exe`. `shoulder devices` lists monitors and apps with sound. |
+| `--audio-only` | | Send only this app (repeat for more), e.g. `game.exe`. `shoulder devices` lists monitors, apps with sound and cameras. |
 
 **On Wayland** the desktop asks once which screen or window to share; the choice is remembered.
 
@@ -239,8 +246,12 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
 - No browser viewer yet (planned: WebTransport + WebCodecs served by the relay).
 - **Windows host:** exclusive-fullscreen games can capture black on some drivers; use borderless windowed.
 - **Audio** is Opus-compressed (~0.1 Mbps) and includes the whole system's sound unless you pick apps.
-- Not ported from Overshoulder: voice/text chat, webcam overlay, accounts, invitations and
+- Not ported from Overshoulder: voice/text chat, accounts, invitations and
   moderation, recording. Use Discord or similar for voice alongside it.
+- **Camera and devices:** only the host sends a camera. A device sent instead of the screen
+  (`--device`) brings its picture only: its sound still comes from the PC's. A camera that another app
+  (Discord, OBS) already uses may not open; the live screen says why. Friends need this version to see
+  the camera, and the server too.
 - The video still passes through the CPU once on its way to the window (GPUI can't show a GPU
   texture directly on Windows and Linux); it is shrunk to the window's size first.
 - If a friend's connection (or your upload) is slower than the bitrate, the server tells the host,
