@@ -4,7 +4,8 @@
 //! The app is one program you just run; what it keeps elsewhere is:
 //! settings (`config.json`: servers, nicks, passwords), certificates (`host/`,
 //! and `server/` when this PC ran a relay), the diagnostic `logs/`, the ffmpeg
-//! it downloaded (`ffmpeg/`), and on Linux its app-menu entry and icon. Only
+//! it downloaded (`ffmpeg/`), on Windows the registry key that sends it
+//! `shoulder://` links, and on Linux its app-menu entry and icon. Only
 //! these are deleted, one by one, so a shared `SHOULDER_DATA` folder keeps
 //! anything else that is in it.
 
@@ -44,7 +45,7 @@ pub fn items() -> Vec<Item> {
 
 /// The program's own file, as a plain path: `canonicalize` on Windows gives
 /// `\\?\C:\…`, which `cmd`'s `del` can't use (and reads badly).
-fn program() -> Option<PathBuf> {
+pub fn program() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let s = exe.to_string_lossy();
@@ -75,6 +76,9 @@ pub fn remove_all() -> Result<()> {
     }
     // The data folder goes too, unless something else is in it.
     let _ = std::fs::remove_dir(crate::tls::data_dir());
+    // shoulder:// links stop opening it.
+    #[cfg(windows)]
+    crate::handler::unregister();
     if let Some(exe) = exe {
         remove_program(&exe)?;
     }

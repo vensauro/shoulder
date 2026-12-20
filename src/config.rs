@@ -231,6 +231,21 @@ impl Server {
             .to_string()
     }
 
+    /// The server a watch link names, pinned to the link's certificate. With
+    /// no server set yet, it becomes this computer's server, so next time the
+    /// nick is enough; one already set stays.
+    pub fn from_link(l: &crate::link::WatchLink) -> Server {
+        let srv = Server { addr: l.addr.clone(), fp: Some(l.fp) };
+        let shown = srv.display();
+        let _ = Config::update(|c| {
+            if c.default_server().is_none() {
+                c.server = Some(shown);
+                c.known_servers.insert(l.addr.clone(), hex::encode(l.fp));
+            }
+        });
+        srv
+    }
+
     /// Connects, trusting the server's certificate the first time it is seen
     /// (like SSH) and insisting on the same certificate afterwards.
     pub async fn connect(&self) -> Result<(quinn::Endpoint, quinn::Connection)> {

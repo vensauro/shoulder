@@ -1,0 +1,27 @@
+# The browser viewer's decryption (web/app.js loads it as crypto.wasm): the
+# same XChaCha20-Poly1305 and Argon2id as the app (src/crypto.rs).
+#
+#   cargo build --release --target wasm32-unknown-unknown
+#   cp target/wasm32-unknown-unknown/release/shoulder_crypto.wasm ../crypto.wasm
+[package]
+name = "shoulder-crypto"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# Not part of the app's build.
+[workspace]

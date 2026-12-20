@@ -143,6 +143,10 @@ pub enum HostEvent {
     Struggling(String),
     /// The screen capture stopped (why) and was started again.
     Restarted(String),
+    /// Links friends can open to watch: `web` in a browser (when the server
+    /// takes browsers), `app` straight in the app. Comes after `Live`, and
+    /// again when the server's certificates for browsers change.
+    Share { web: Option<String>, app: String },
 }
 
 pub type Report = Arc<dyn Fn(HostEvent) + Send + Sync>;
@@ -231,6 +235,12 @@ fn print_event(e: HostEvent) {
         // The bitrate notes already say who; the app shows it by their name.
         HostEvent::Struggling(_) => {}
         HostEvent::Restarted(why) => eprintln!("  screen capture restarted ({why})"),
+        HostEvent::Share { web, app } => {
+            match web {
+                Some(w) => println!("  Link for friends (browser, or the app if they have it):\n  {w}\n"),
+                None => println!("  Link for friends with the app:  {app}\n  (this server is too old for browsers)\n"),
+            }
+        }
     }
 }
 
@@ -678,9 +688,11 @@ async fn session(
             (srv, shown, None)
         }
         None => {
-            let id = tls::load_or_create(&tls::data_dir().join("host"))?;
-            let ep = tls::server_endpoint(&id, a.listen)?;
-            tokio::spawn(Relay::new(None, Some(nick.clone())).run(ep.clone()));
+            let dir = tls::data_dir().join("host");
+            let id = tls::load_or_create(&dir)?;
+            let web = tls::WebCerts::new(dir.join("web"), None);
+            let ep = tls::server_endpoint(&id, web.clone(), a.listen)?;
+            tokio::spawn(Relay::new(None, Some(nick.clone()), Some(web)).run(ep.clone()));
             let port = a.listen.port();
             let public = match &a.public {
                 Some(p) => with_port(p, port),
@@ -712,26 +724,63 @@ async fn session(
         codecs: None,
         adapts: true,
         cam: false,
+        share: true,
     })
     .await?;
-    match read_msg::<ServerMsg>(&mut crecv).await? {
+    match read_msg::<ServerMsg, _>(&mut crecv).await? {
         Some(ServerMsg::Welcome) => {}
         Some(ServerMsg::Error { msg }) => bail!("the server refused: {msg}"),
         other => bail!("unexpected answer from the server: {other:?}"),
     }
     // The server says right away who is watching and what they can decode, so
     // the first codec already suits them. An older server says nothing of codecs.
-    let first = tokio::time::timeout(Duration::from_secs(1), read_msg::<ServerMsg>(&mut crecv)).await;
+    // A newer one first says how browsers reach it, for the share link.
     let mut early: Option<ServerMsg> = None;
     let mut viewers_can = vec![Codec::H264];
-    if let Ok(m) = first {
-        if let Some(m @ ServerMsg::Viewers { .. }) = m? {
-            if let ServerMsg::Viewers { codecs, .. } = &m {
-                viewers_can = viewer_codecs(codecs);
+    let mut share: Option<(Vec<String>, Option<String>, Option<String>)> = None;
+    for _ in 0..2 {
+        let Ok(m) = tokio::time::timeout(Duration::from_secs(1), read_msg::<ServerMsg, _>(&mut crecv)).await else {
+            break;
+        };
+        match m? {
+            Some(ServerMsg::Share { web, domain, page }) => share = Some((web, domain, page)),
+            Some(m @ ServerMsg::Viewers { .. }) => {
+                if let ServerMsg::Viewers { codecs, .. } = &m {
+                    viewers_can = viewer_codecs(codecs);
+                }
+                early = Some(m);
+                break;
             }
-            early = Some(m);
+            _ => break,
         }
     }
+    // The link carries the server's certificate, as this computer met it.
+    let server_fp = server.fp.or_else(|| {
+        Config::load()
+            .known_servers
+            .get(&server.addr)
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+    });
+    // With a domain the server has a real certificate for, links name the
+    // domain (on the server's port) and its page; otherwise the address
+    // friends type, with the hashes of the server's short-lived certificates.
+    let share_event = {
+        let (nick, addr) = (nick.clone(), with_port(&friends_server, crate::link::DEFAULT_PORT));
+        move |(web, domain, page): (Vec<String>, Option<String>, Option<String>)| {
+            server_fp.map(|fp| {
+                let port = addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(crate::link::DEFAULT_PORT);
+                let l = crate::link::WatchLink {
+                    addr: domain.as_deref().map(|d| with_port(d, port)).unwrap_or_else(|| addr.clone()),
+                    fp,
+                    nick: nick.clone(),
+                    web,
+                    trusted: domain.is_some(),
+                };
+                HostEvent::Share { web: l.web(&crate::link::web_base(page.as_deref())), app: l.app() }
+            })
+        }
+    };
     let choice = Arc::new(CodecChoice {
         want: std::sync::Mutex::new(Codec::H264),
         bitrate: bitrate.into(),
@@ -748,6 +797,9 @@ async fn session(
         protected: password.is_some(),
         lan_only_port: (a.local && a.public.is_none()).then_some(a.listen.port()),
     });
+    if let Some(e) = share_event(share.unwrap_or_default()) {
+        report(e);
+    }
 
     let sealer = Arc::new(Sealer::new(&key, &nick));
     let mut vstream = conn.open_uni().await?;
@@ -981,7 +1033,11 @@ async fn session(
         let report = report.clone();
         async move {
             let on_msg = |m: ServerMsg| {
-                if let ServerMsg::Struggling { nick, kbps } = m {
+                if let ServerMsg::Share { web, domain, page } = m {
+                    if let Some(e) = share_event((web, domain, page)) {
+                        report(e);
+                    }
+                } else if let ServerMsg::Struggling { nick, kbps } = m {
                     report(HostEvent::Struggling(nick.clone()));
                     let _ = notice_tx.send(Notice::Struggling { nick, kbps });
                 } else if let ServerMsg::Viewers { n, joined, left, codecs } = m {
@@ -1004,7 +1060,7 @@ async fn session(
             if let Some(m) = early {
                 on_msg(m);
             }
-            while let Some(m) = read_msg::<ServerMsg>(&mut crecv).await? {
+            while let Some(m) = read_msg::<ServerMsg, _>(&mut crecv).await? {
                 on_msg(m);
             }
             anyhow::Ok(())

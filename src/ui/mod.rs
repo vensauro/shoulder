@@ -174,6 +174,7 @@ pub fn run(launch: Launch) -> Result<()> {
     // watching starts at once.
     crate::decode::warm_up();
     crate::update::clean_up();
+    crate::handler::register();
     #[cfg(target_os = "linux")]
     crate::desktop::install();
     application().with_assets(Assets).run(move |cx: &mut App| {
@@ -316,6 +317,12 @@ struct Live {
     server: Option<String>,
     protected: bool,
     lan_only_port: Option<u16>,
+    /// Links to watch this stream: in a browser (when the server takes
+    /// browsers) and in the app.
+    share_web: Option<String>,
+    share_app: Option<String>,
+    /// When "Copy link" was last pressed.
+    copied_at: Option<Instant>,
     encoder: Option<String>,
     /// Why the codec is not the best this PC could send, when it isn't.
     codec_note: Option<String>,
@@ -501,7 +508,7 @@ impl Shell {
             _update_task: None,
             remove_confirm: false,
             remove_error: None,
-            nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens", &nick, false).named("nick")),
+            nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens, or a link they sent", &nick, false).named("nick")),
             password: cx.new(|cx| TextInput::new(cx, "only if the host set one", "", true).named("password")),
             my_nick: cx.new(|cx| TextInput::new(cx, "what friends type to watch you", &my_nick, false).named("my_nick")),
             server: cx.new(|cx| TextInput::new(cx, "e.g. play.example.com:4433", &server, false).named("server")),
@@ -1335,6 +1342,21 @@ impl Shell {
     // ---- Watching ----
 
     fn submit_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A share link pasted where the nick goes: its nick, on its server.
+        if let Some(link) = crate::link::WatchLink::parse(&self.nick.read(cx).text()) {
+            match link {
+                Ok(l) => {
+                    let nick = l.nick.clone();
+                    self.nick.update(cx, |f, cx| f.set_text(&nick, cx));
+                    self.watch_link(l, window, cx);
+                }
+                Err(e) => {
+                    self.nick.update(cx, |f, cx| f.set_error(format!("This link can't be read: {e}"), cx));
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let nick = normalize_nick(&self.nick.read(cx).text());
         let password = self.password.read(cx).text();
         let server_text = self.server.read(cx).text();
@@ -1368,6 +1390,38 @@ impl Shell {
         let p = WatchParams {
             server,
             nick,
+            viewer_nick: (!my_nick.is_empty()).then_some(my_nick),
+            password: (!password.is_empty()).then_some(password),
+            swdec: self.launch.swdec,
+            audio: self.launch.audio,
+            bt601: self.launch.bt601,
+        };
+        self.start_watch(p, window, cx);
+    }
+
+    /// Watches the host a share link names, on its server.
+    fn watch_link(&mut self, l: crate::link::WatchLink, window: &mut Window, cx: &mut Context<Self>) {
+        let server = Server::from_link(&l);
+        // The link's server may have just become this computer's.
+        if self.server.read(cx).text().trim().is_empty() {
+            if let Some(s) = Config::load().server {
+                self.server.update(cx, |f, cx| f.set_text(&s, cx));
+            }
+        }
+        let my_nick = normalize_nick(&self.my_nick.read(cx).text());
+        let mut recent = Vec::new();
+        if Config::update(|c| {
+            c.watched(&l.nick);
+            recent = c.recent();
+        })
+        .is_ok()
+        {
+            self.recent = recent;
+        }
+        let password = self.password.read(cx).text();
+        let p = WatchParams {
+            server,
+            nick: l.nick,
             viewer_nick: (!my_nick.is_empty()).then_some(my_nick),
             password: (!password.is_empty()).then_some(password),
             swdec: self.launch.swdec,
@@ -1754,6 +1808,9 @@ impl Shell {
             server: None,
             protected: false,
             lan_only_port: None,
+            share_web: None,
+            share_app: None,
+            copied_at: None,
             encoder: None,
             codec_note: None,
             bitrate_note: None,
@@ -1794,6 +1851,10 @@ impl Shell {
                     l.server = Some(server);
                     l.protected = protected;
                     l.lan_only_port = lan_only_port;
+                }
+                HostEvent::Share { web, app } => {
+                    l.share_web = web;
+                    l.share_app = Some(app);
                 }
                 HostEvent::Capture { encoder, codec, best, fps, mbps, chosen_mbps, lowered, detail } => {
                     let res = match self.quality.height {
@@ -3084,6 +3145,53 @@ impl Shell {
                             "none".to_string()
                         },
                     ));
+                if let Some(link) = l.share_web.clone().or_else(|| l.share_app.clone()) {
+                    let copied = l.copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    let note = if l.share_web.as_deref().is_some_and(|w| w.ends_with("&tls=ca")) {
+                        "Opens in the app if they have it, otherwise in their browser."
+                    } else if l.share_web.is_some() {
+                        "Opens in the app if they have it, otherwise in their browser. It works for about a week."
+                    } else {
+                        "Only for friends who have the app: this server is too old to take browsers."
+                    };
+                    tell = tell.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .pt(px(6.))
+                            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Or send them this link"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(13.))
+                                            .text_color(rgb(FAINT))
+                                            .child(link.clone())
+                                            .tag("text", "share-link", link.clone()),
+                                    )
+                                    .child(
+                                        chip("copy-link".into(), if copied { "Copied ✓" } else { "Copy link" }, copied)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
+                                                if let Some(l) = this.live.as_mut() {
+                                                    l.copied_at = Some(Instant::now());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(hint(note)),
+                    );
+                }
                 if let Some(port) = l.lan_only_port {
                     tell = tell.child(
                         div().text_size(px(13.)).text_color(rgb(0xffc46b)).child(format!(

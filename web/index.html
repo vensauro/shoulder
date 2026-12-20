@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Watch on shoulder</title>
+<link rel="icon" href="icon.png">
+<style>
+  :root {
+    --bg: #141418; --text: #f2f2f2; --muted: #9a9aa6; --faint: #6c6c78;
+    --accent: #6c5cff; --accent-hover: #7f71ff; --live: #e5484d;
+    --panel: #1c1c22; --card: #18181d; --border: #26262e; --error: #ff7a7a; --warn: #ffc46b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  [hidden] { display: none !important; }
+  button, .button { font: inherit; border: 0; border-radius: 10px; cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+  input { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 11px; width: 100%; caret-color: var(--text); }
+  input:focus { outline: none; border-color: var(--accent); }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 0 0 6px; }
+
+  /* Before watching */
+  .page { min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .card { width: 100%; max-width: 440px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 26px; display: flex; flex-direction: column; gap: 16px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 14px; }
+  .brand img { width: 22px; height: 22px; }
+  h1 { margin: 0; font-size: 26px; line-height: 1.2; }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); font-size: 13px; }
+  .error { color: var(--error); font-size: 14px; }
+  .primary { background: var(--accent); color: white; padding: 13px 18px; font-size: 16px; font-weight: 600; }
+  .primary:hover { background: var(--accent-hover); }
+  .secondary { background: var(--panel); color: var(--text); padding: 11px 16px; border: 1px solid var(--border); }
+  .secondary:hover { border-color: var(--accent); }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .row > * { flex: 1 1 160px; }
+
+  /* Watching */
+  #stage { position: fixed; inset: 0; background: black; }
+  #video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  #cam { position: absolute; width: 22%; max-width: 320px; border-radius: 8px; cursor: pointer;
+    box-shadow: 0 2px 12px rgba(0,0,0,.6); }
+  #cam.c0 { right: 14px; bottom: 70px; } #cam.c1 { left: 14px; bottom: 70px; }
+  #cam.c2 { left: 14px; top: 14px; } #cam.c3 { right: 14px; top: 14px; }
+  #status { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: 24px; text-align: center; color: var(--muted); font-size: 17px; pointer-events: none;
+    text-shadow: 0 1px 3px black; }
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-wrap: wrap; align-items: center;
+    gap: 8px; padding: 12px 14px; background: linear-gradient(transparent, rgba(0,0,0,.75));
+    transition: opacity .25s; }
+  #stage.idle #bar { opacity: 0; } #stage.idle { cursor: none; }
+  #bar button, #bar a { background: rgba(28,28,34,.9); color: var(--text); padding: 8px 12px; font-size: 14px;
+    border: 1px solid var(--border); }
+  #bar button:hover, #bar a:hover { border-color: var(--accent); }
+  #bar .spacer { flex: 1; }
+  #bar .who { font-size: 14px; color: var(--muted); }
+  #bar .who b { color: var(--text); }
+  #vol { width: 110px; accent-color: var(--accent); }
+  #stats { position: absolute; top: 12px; left: 12px; background: rgba(0,0,0,.7); border-radius: 8px;
+    padding: 8px 11px; font: 12px/1.5 ui-monospace, Consolas, monospace; white-space: pre; color: #ddd; }
+</style>
+</head>
+<body>
+
+<!-- Opened without a stream in the link -->
+<div class="page" id="nolink" hidden>
+  <div class="card">
+    <div class="brand"><img src="icon.png" alt="">shoulder</div>
+    <h1>Watch friends play</h1>
+    <p class="muted" style="margin:0">This page plays a shoulder stream from a link someone sends you.
+      To share your own screen, or for the smoothest picture, get the app.</p>
+    <a class="button primary" id="get-app-1" href="#">Get the app</a>
+  </div>
+</div>
+
+<!-- A stream to watch -->
+<div class="page" id="intro" hidden>
+  <form class="card" id="start">
+    <div class="brand"><img src="icon.png" alt="">shoulder</div>
+    <div>
+      <h1>Watch <span id="host"></span></h1>
+      <div class="faint" id="server-line"></div>
+    </div>
+    <div>
+      <label for="me">Your nick (they see it)</label>
+      <input id="me" maxlength="32" autocomplete="nickname" placeholder="optional">
+    </div>
+    <div id="pw-box" hidden>
+      <label for="pw">Stream password</label>
+      <input id="pw" type="password" autocomplete="off">
+    </div>
+    <div class="error" id="error" hidden></div>
+    <button class="primary" id="watch-here" type="submit">Watch here</button>
+    <div class="row">
+      <a class="button secondary" id="open-app" href="#">Open in the app</a>
+      <a class="button secondary" id="get-app-2" href="#">Get the app</a>
+    </div>
+    <div class="faint" id="hint">Have the shoulder app? "Open in the app" plays it there, smoother.</div>
+  </form>
+</div>
+
+<div id="stage" hidden>
+  <canvas id="video"></canvas>
+  <canvas id="cam" class="c0" hidden title="Click: move · C: hide"></canvas>
+  <div id="status"></div>
+  <pre id="stats" hidden></pre>
+  <div id="bar">
+    <button id="back" title="Esc">Back</button>
+    <span class="who">Watching <b id="bar-host"></b></span>
+    <span class="spacer"></span>
+    <button id="mute" title="M">Mute</button>
+    <input id="vol" type="range" min="0" max="1" step="0.05" value="1" title="Volume (↑ ↓)">
+    <button id="cam-toggle" title="C" hidden>Hide camera</button>
+    <button id="stats-toggle" title="I">Stats</button>
+    <button id="full" title="F or double-click">Fullscreen</button>
+  </div>
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

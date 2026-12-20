@@ -8,6 +8,7 @@
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const ALPN: &[u8] = b"shoulder/1";
 pub const PROTO_VERSION: u32 = 2;
@@ -63,6 +64,10 @@ pub enum ClientMsg {
         /// viewers leave it out and are never sent one.
         #[serde(default)]
         cam: bool,
+        /// Host only: it makes share links, so send it [`ServerMsg::Share`].
+        /// Older hosts leave it out and are never sent one.
+        #[serde(default)]
+        share: bool,
     },
     /// Viewer: the video arrives late because data is piling up on the way.
     /// The relay throws away what it has queued for this viewer and starts
@@ -97,6 +102,22 @@ pub enum ServerMsg {
         /// overhead together), when the relay knows.
         #[serde(default)]
         kbps: Option<u32>,
+    },
+    /// To a host that said it makes share links: what a browser needs to reach
+    /// this relay. Sent after [`ServerMsg::Welcome`], and again when it changes.
+    Share {
+        /// SHA-256 of the certificates browsers may meet here (WebTransport's
+        /// `serverCertificateHashes`), base64url: the one in use now, then the next.
+        /// Empty when `domain` is set.
+        web: Vec<String>,
+        /// The server has a real certificate for this domain: browsers reach
+        /// it there and trust it like any website, so links don't expire.
+        #[serde(default)]
+        domain: Option<String>,
+        /// Where the browser viewer page is, when the server says
+        /// (else the app's default).
+        #[serde(default)]
+        page: Option<String>,
     },
 }
 
@@ -148,7 +169,7 @@ impl Codec {
     }
 }
 
-pub async fn write_record(s: &mut quinn::SendStream, body: &[u8]) -> Result<()> {
+pub async fn write_record<W: AsyncWrite + Unpin>(s: &mut W, body: &[u8]) -> Result<()> {
     let mut buf = Vec::with_capacity(4 + body.len());
     buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
     buf.extend_from_slice(body);
@@ -157,13 +178,12 @@ pub async fn write_record(s: &mut quinn::SendStream, body: &[u8]) -> Result<()> 
 }
 
 /// Reads one record; `None` when the peer finished the stream cleanly.
-pub async fn read_record(r: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
+pub async fn read_record<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
-    match r.read_exact(&mut len).await {
-        Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(e) => return Err(e.into()),
+    if r.read(&mut len[..1]).await? == 0 {
+        return Ok(None);
     }
+    r.read_exact(&mut len[1..]).await?;
     let len = u32::from_be_bytes(len) as usize;
     if len > MAX_RECORD {
         bail!("record too large ({len} bytes)");
@@ -173,12 +193,12 @@ pub async fn read_record(r: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
     Ok(Some(body))
 }
 
-pub async fn write_msg<T: Serialize>(s: &mut quinn::SendStream, m: &T) -> Result<()> {
+pub async fn write_msg<T: Serialize, W: AsyncWrite + Unpin>(s: &mut W, m: &T) -> Result<()> {
     write_record(s, &serde_json::to_vec(m)?).await
 }
 
-pub async fn read_msg<T: for<'de> Deserialize<'de>>(
-    r: &mut quinn::RecvStream,
+pub async fn read_msg<T: for<'de> Deserialize<'de>, R: AsyncRead + Unpin>(
+    r: &mut R,
 ) -> Result<Option<T>> {
     match read_record(r).await? {
         Some(b) => Ok(Some(serde_json::from_slice(&b)?)),

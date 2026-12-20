@@ -2,3 +2,6 @@
 /dist
 /deploy/.env
 /tools/devtools-mcp/target
+/web/crypto/target
+# Built from web/crypto by the pages workflow (see web/crypto/Cargo.toml).
+/web/crypto.wasm

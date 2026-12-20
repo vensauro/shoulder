@@ -42,6 +42,102 @@ impl Link {
     }
 }
 
+/// Where the browser viewer lives. A share link is this page with the stream
+/// in its `#` part, which browsers never send to the page's server.
+/// `SHOULDER_WEB_URL` points links at another copy of it; else the one the
+/// server names (`server_page`), else the project's.
+pub fn web_base(server_page: Option<&str>) -> String {
+    std::env::var("SHOULDER_WEB_URL")
+        .ok()
+        .or(server_page.map(String::from))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://vensauro.github.io/shoulder/".into())
+}
+
+/// A link to watch someone: their nick, and the server they're on (with its
+/// certificate, so nobody has to set it up first).
+///
+/// - In the browser: `https://…/shoulder/#n=<nick>&s=<server>&fp=<hex>&wt=<hash>,<hash>`.
+///   `wt` are the hashes of the certificates browsers meet on the server (see
+///   `tls::WebCerts`). A server with a real certificate for its domain gets
+///   `tls=ca` instead, and `s` is that domain. With neither, the page can
+///   only offer the app.
+/// - For the app: `shoulder://<server>/<nick>#fp=<hex>`, which the system
+///   hands to the app once it is installed (and the page opens).
+///
+/// The app takes either.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchLink {
+    /// With its port.
+    pub addr: String,
+    pub fp: [u8; 32],
+    pub nick: String,
+    pub web: Vec<String>,
+    /// The server has a certificate browsers trust by themselves.
+    pub trusted: bool,
+}
+
+impl WatchLink {
+    /// The address as short as it goes: without the usual port.
+    fn short_addr(&self) -> &str {
+        self.addr.strip_suffix(&format!(":{DEFAULT_PORT}")).unwrap_or(&self.addr)
+    }
+
+    pub fn app(&self) -> String {
+        format!("{SCHEME}{}/{}#fp={}", self.short_addr(), self.nick, hex::encode(self.fp))
+    }
+
+    /// The browser link, when the server can take browsers.
+    pub fn web(&self, base: &str) -> Option<String> {
+        let (nick, s, fp) = (&self.nick, self.short_addr(), hex::encode(self.fp));
+        if self.trusted {
+            Some(format!("{base}#n={nick}&s={s}&fp={fp}&tls=ca"))
+        } else {
+            (!self.web.is_empty()).then(|| format!("{base}#n={nick}&s={s}&fp={fp}&wt={}", self.web.join(",")))
+        }
+    }
+
+    /// Reads either kind of link; `None` when `s` isn't a watch link at all.
+    pub fn parse(s: &str) -> Option<Result<WatchLink>> {
+        let s = s.trim().trim_matches('"');
+        if let Some(rest) = s.strip_prefix(SCHEME) {
+            let (main, frag) = rest.split_once('#').unwrap_or((rest, ""));
+            let (addr, nick) = main.split_once('/').unwrap_or((main, ""));
+            let nick = nick.trim_matches('/');
+            if nick.is_empty() {
+                return None; // a server link
+            }
+            return Some(Self::from_parts(addr, nick, frag.split('&').find_map(|kv| kv.strip_prefix("fp=")), None, false));
+        }
+        if !(s.starts_with("https://") || s.starts_with("http://")) {
+            return None;
+        }
+        let (_, frag) = s.split_once('#')?;
+        let get = |k: &str| frag.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')));
+        let nick = get("n")?;
+        Some(Self::from_parts(get("s").unwrap_or(""), nick, get("fp"), get("wt"), get("tls") == Some("ca")))
+    }
+
+    fn from_parts(addr: &str, nick: &str, fp: Option<&str>, wt: Option<&str>, trusted: bool) -> Result<WatchLink> {
+        if addr.is_empty() {
+            bail!("the link has no server address");
+        }
+        let nick = crate::proto::normalize_nick(nick);
+        if !crate::proto::valid_nick(&nick) {
+            bail!("the link's nick ({nick:?}) isn't valid");
+        }
+        let fp = fp.ok_or_else(|| anyhow!("the link has no server fingerprint (fp=)"))?;
+        let fp = hex::decode(fp).context("bad server fingerprint in the link")?;
+        Ok(WatchLink {
+            addr: with_port(addr, DEFAULT_PORT),
+            fp: <[u8; 32]>::try_from(fp.as_slice()).map_err(|_| anyhow!("the fingerprint must be 32 bytes"))?,
+            nick,
+            web: wt.map(|w| w.split(',').filter(|h| !h.is_empty()).map(String::from).collect()).unwrap_or_default(),
+            trusted,
+        })
+    }
+}
+
 /// Appends `:port` unless the address already has one (IPv6 needs `[..]`).
 pub fn with_port(addr: &str, port: u16) -> String {
     let has_port = if addr.starts_with('[') {
@@ -70,5 +166,29 @@ mod tests {
         assert_eq!(srv.fp, fp);
         assert_eq!(with_port("1.2.3.4:5000", 1), "1.2.3.4:5000");
         assert_eq!(with_port("::1", 1), "[::1]:1");
+    }
+
+    #[test]
+    fn watch_links() {
+        let l = WatchLink { addr: "play.example.com:4433".into(), fp: [7; 32], nick: "ivens".into(), web: vec!["aa".into(), "bb".into()], trusted: false };
+        let app = l.app();
+        assert_eq!(app, format!("shoulder://play.example.com/ivens#fp={}", hex::encode([7u8; 32])));
+        let back = WatchLink::parse(&app).unwrap().unwrap();
+        assert_eq!((back.addr.as_str(), back.nick.as_str(), back.fp), ("play.example.com:4433", "ivens", [7; 32]));
+        let web = l.web("https://x.test/shoulder/").unwrap();
+        assert!(web.starts_with("https://x.test/shoulder/#n=ivens&s=play.example.com&fp="));
+        assert_eq!(WatchLink::parse(&web).unwrap().unwrap(), l);
+        // A server link, a nick and a page without a stream aren't watch links.
+        assert!(WatchLink::parse(&Link::server("a.b", &[1; 32])).is_none());
+        assert!(WatchLink::parse("ivens").is_none());
+        assert!(WatchLink::parse("https://x.test/shoulder/").is_none());
+        assert!(WatchLink::parse("shoulder://a.b/ivens").unwrap().is_err());
+        // A server with a real certificate: no hashes, no expiry.
+        let ca = WatchLink { web: vec![], trusted: true, ..l.clone() };
+        let w = ca.web("https://play.example.com/").unwrap();
+        assert!(w.ends_with("&tls=ca"), "{w}");
+        assert_eq!(WatchLink::parse(&w).unwrap().unwrap(), ca);
+        // An old server: no browser link, the app link still works.
+        assert!(WatchLink { web: vec![], ..l }.web("https://x.test/").is_none());
     }
 }

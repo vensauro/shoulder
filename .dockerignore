@@ -1,0 +1,6 @@
+target
+web/crypto/target
+tools/devtools-mcp/target
+dist
+.git
+deploy/.env
