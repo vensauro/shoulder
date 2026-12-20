@@ -101,6 +101,22 @@ Checked in the app through devtools: the three tabs at 1280 × 760 and at 600 ×
 Not checked:
 - "slow connection" for a viewer whose network really is too slow (only the false alarm from fix 36 was seen).
 
+## Fifth pass: the live screen
+
+| # | Where | Issue | Heuristic | Sev | Fix |
+|---|-------|-------|-----------|-----|-----|
+| 37 | Live | The two columns were centred up and down separately, so the preview floated halfway down beside the status, and the page didn't line up with the other tabs. | 8 Aesthetic design; 4 Consistency | 2 | The live screen uses the page width (960 px) and the same cards as the tabs, top-aligned in two columns that stack when narrow. |
+| 38 | Live | The state (live or paused), the controls and Stop were at the bottom, under a pile of faint lines. There was no way to see for how long you'd been live. | 1 Visibility of system status | 2 | A status bar at the top: a LIVE / PAUSED / CONNECTING badge, "You're live as *nick*", "Sharing Screen 1 · 12:34" (time since the server accepted), and Pause, Camera and Stop with their keys. Pause turns amber as Resume; Stop is red-tinted so it isn't mistaken for Pause. |
+| 39 | Live | The nick showed twice ("You're live as ivens", then "ivens" again), and the link, the main way to invite, came last and was cut off. | 8 Minimalist design; Hick's Law | 1 | "Invite friends" leads with the link and a primary Copy link button; the nick, server and password follow, as "Or, in the app, they type". |
+| 40 | Live | Warnings (paused, upload too slow, LAN only, no sound, camera error, capture restarted, lowered bitrate or codec) were grey or amber text lines mixed in with the settings. | 1 Visibility; 9 Recover from errors | 2 | They are banners under the status bar, amber for what needs the host and grey for information. |
+| 41 | Live | Viewers were chips with no sense of when they came. | 1 Visibility | 1 | "Watching" is a list with a count: each friend's initial in a coloured circle, their nick, and "just joined" / "5 min", or "slow connection". An empty list says what to do. |
+| 42 | Live | fps and Mbps were bare numbers; encoder, sound and camera were faint hints. | 1 Visibility; 6 Recognition over recall | 1 | A "Stream" card: fps and Mbps tiles, Mbps with a graph of the last ~50 readings, then Sharing, Video, Sound and Camera as labelled rows. |
+| 43 | Live | A switched-off preview took a full 16:9 black box. | 8 Minimalist design | 1 | Switched off, it's a short box with a Show preview button; Hide sits in the card's title once it's on. The Stream card comes first. |
+
+Checked in the app through devtools at 1280 × 760, live on this PC with a second copy watching: the status bar, the LAN-only banner, Copy link, a viewer joining, the graph filling, Pause (amber bar, banner, Resume) and the preview turned on.
+
+Not checked: a narrow window (the columns stack through the same `columns` helper as the tabs), the camera button (no camera chosen), and the clock past an hour.
+
 ## Proposals (not done)
 
 None open. P10 became fix 28.

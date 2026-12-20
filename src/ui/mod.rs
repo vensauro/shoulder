@@ -107,6 +107,11 @@ const ICON_CAMERA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16"
 const ICON_CAMERA_OFF: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="4.2" width="9" height="7.6" rx="1.6"/><path d="M10.8 7 14.2 5v6l-3.4-2"/><path d="M1.5 1.5l13 13"/></svg>"##;
 const ICON_CHECK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-6.5"/></svg>"##;
 
+const ICON_PAUSE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="#000"><rect x="3.5" y="2.8" width="3.2" height="10.4" rx="1"/><rect x="9.3" y="2.8" width="3.2" height="10.4" rx="1"/></svg>"##;
+const ICON_PLAY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="#000"><path d="M4.5 2.6v10.8c0 .6.6.9 1.1.6l8.3-5.4c.5-.3.5-1 0-1.3L5.6 2c-.5-.3-1.1 0-1.1.6z"/></svg>"##;
+const ICON_STOP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="#000"><rect x="3" y="3" width="10" height="10" rx="1.6"/></svg>"##;
+const ICON_LINK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6.8 9.2a3 3 0 0 0 4.2 0l2.2-2.2a3 3 0 0 0-4.2-4.2l-.9.9"/><path d="M9.2 6.8a3 3 0 0 0-4.2 0L2.8 9a3 3 0 0 0 4.2 4.2l.9-.9"/></svg>"##;
+
 /// Icons drawn by `svg()`, built into the program.
 struct Assets;
 
@@ -123,6 +128,10 @@ impl AssetSource for Assets {
             "icons/camera.svg" => Some(ICON_CAMERA.as_bytes().into()),
             "icons/camera-off.svg" => Some(ICON_CAMERA_OFF.as_bytes().into()),
             "icons/check.svg" => Some(ICON_CHECK.as_bytes().into()),
+            "icons/pause.svg" => Some(ICON_PAUSE.as_bytes().into()),
+            "icons/play.svg" => Some(ICON_PLAY.as_bytes().into()),
+            "icons/stop.svg" => Some(ICON_STOP.as_bytes().into()),
+            "icons/link.svg" => Some(ICON_LINK.as_bytes().into()),
             _ => None,
         })
     }
@@ -153,6 +162,8 @@ const QUALITY_PRESETS: [(&str, Quality); 3] = [
 ];
 
 /// How long the controls stay up after the mouse moves or the volume changes.
+/// How many upload-rate samples the live screen's graph keeps.
+const MBPS_HISTORY: usize = 48;
 const CONTROLS_SHOWN: Duration = Duration::from_millis(3000);
 /// How long the title bar stays after the mouse leaves the top.
 const BAR_LINGER: Duration = Duration::from_millis(1200);
@@ -345,6 +356,12 @@ struct Live {
     /// When the capture last had to be restarted, and why.
     restarted: Option<(Instant, String)>,
     started: Instant,
+    /// When the server first accepted us: the clock on the status bar.
+    live_since: Option<Instant>,
+    /// What is shared, in words ("Screen 1", "Firefox", "a device").
+    sharing: String,
+    /// The last minute or so of upload rates (Mbps), oldest first.
+    mbps_history: Vec<f32>,
     /// How to watch this stream, for the preview.
     preview_params: WatchParams,
     preview: Option<Preview>,
@@ -1827,6 +1844,9 @@ impl Shell {
             lagging: HashMap::new(),
             restarted: None,
             started: Instant::now(),
+            live_since: None,
+            sharing: self.share_label(),
+            mbps_history: Vec::new(),
             preview_params,
             preview: None,
             #[cfg(windows)]
@@ -1849,6 +1869,7 @@ impl Shell {
             HostMsg::Event(e) => match e {
                 HostEvent::Live { server, protected, lan_only_port, .. } => {
                     l.server = Some(server);
+                    l.live_since.get_or_insert_with(Instant::now);
                     l.protected = protected;
                     l.lan_only_port = lan_only_port;
                 }
@@ -1871,9 +1892,6 @@ impl Shell {
                             "Sending {mbps:.1} Mbps for now ({why}). It goes back up to {chosen_mbps:.0} by itself when things get better."
                         )
                     });
-                    if self.screens.len() > 1 && !self.pick_window && !self.pick_device {
-                        s.push_str(&format!(" · screen {}", self.monitor + 1));
-                    }
                     if let Some(d) = detail {
                         s.push_str(&format!(" · {d}"));
                     }
@@ -1914,6 +1932,10 @@ impl Shell {
                 HostEvent::Sending { fps, mbps, .. } => {
                     l.fps = fps;
                     l.mbps = mbps;
+                    l.mbps_history.push(mbps as f32);
+                    if l.mbps_history.len() > MBPS_HISTORY {
+                        l.mbps_history.remove(0);
+                    }
                 }
                 HostEvent::Slow => l.slow_at = Some(Instant::now()),
                 HostEvent::Restarted(why) => l.restarted = Some((Instant::now(), why)),
@@ -2525,8 +2547,9 @@ impl Shell {
 
     /// The Host tab's Go live button, pinned to the bottom of the window so it
     /// is in reach however long the choices above get; what's wrong sits on it.
-    fn render_go_live_bar(&mut self, cx: &mut Context<Self>) -> Div {
-        let share = if self.pick_device {
+    /// What is shared, in words, for the go-live bar and the live screen.
+    fn share_label(&self) -> String {
+        if self.pick_device {
             "a device".to_string()
         } else if self.pick_window {
             self.window_id
@@ -2538,7 +2561,11 @@ impl Shell {
             format!("Screen {}", self.monitor + 1)
         } else {
             "your screen".into()
-        };
+        }
+    }
+
+    fn render_go_live_bar(&mut self, cx: &mut Context<Self>) -> Div {
+        let share = self.share_label();
         let options = self.sound_options();
         let sound = match self.picked_sound(&options) {
             Some(i) => options[i].title.clone(),
@@ -3101,50 +3128,153 @@ impl Shell {
         let l = self.live.as_ref().unwrap();
         // The preview is a viewer too; count friends only.
         let friends = l.viewers.saturating_sub(l.preview.is_some() as usize);
+        let connected = l.server.is_some();
         let title = match friends {
-            _ if l.server.is_none() => "Going live… — shoulder".to_string(),
+            _ if !connected => "Going live… — shoulder".to_string(),
             1 if l.paused => "⏸ Paused · 1 watching — shoulder".to_string(),
             n if l.paused => format!("⏸ Paused · {n} watching — shoulder"),
             1 => "● Live · 1 watching — shoulder".to_string(),
             n => format!("● Live · {n} watching — shoulder"),
         };
         window.set_window_title(&title);
-        let header: AnyElement = match &l.server {
-            None => div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(div().text_size(px(26.)).font_weight(gpui::FontWeight::BOLD).child("Going live…"))
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .text_color(rgb(MUTED))
-                        .child(if l.started.elapsed() > Duration::from_secs(3) {
-                            "Connecting to the server and starting the capture. On Linux/Wayland, pick the screen to share in the dialog."
-                        } else {
-                            "Connecting to the server…"
-                        }),
-                )
-                .into_any_element(),
-            Some(server) => {
-                let mut tell = div()
+
+        // ---- The status bar: the state, for how long, and the controls ----
+        let (state, state_bg, state_fg) = if !connected {
+            ("CONNECTING", 0x2a2a32, MUTED)
+        } else if l.paused {
+            ("PAUSED", 0x3a2a12, WARN)
+        } else {
+            ("LIVE", LIVE, 0xffffff)
+        };
+        let badge = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(rgb(state_bg))
+            .text_color(rgb(state_fg))
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::BOLD)
+            .child(div().size(px(7.)).rounded_full().bg(rgb(state_fg)))
+            .child(state)
+            .tag("text", "live-state", state);
+        let headline = if !connected {
+            "Going live…".to_string()
+        } else if l.paused {
+            "Paused".to_string()
+        } else {
+            format!("You're live as {}", l.nick)
+        };
+        let subline = match l.live_since {
+            Some(t) => format!("Sharing {} · {}", l.sharing, clock(t.elapsed())),
+            None if l.started.elapsed() > Duration::from_secs(3) => {
+                "Connecting and starting the capture. On Linux/Wayland, pick the screen in the dialog.".to_string()
+            }
+            None => "Connecting to the server…".to_string(),
+        };
+        let pause = {
+            let (icon, label, tone) =
+                if l.paused { ("icons/play.svg", "Resume", TONE_WARN) } else { ("icons/pause.svg", "Pause", TONE_PLAIN) };
+            live_button("pause", icon, label, "P", tone)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_pause(&TogglePause, window, cx)))
+        };
+        let camera = l.has_cam.then(|| {
+            let (icon, label, tone) = if l.cam_on {
+                ("icons/camera.svg", "Camera on", TONE_ON)
+            } else {
+                ("icons/camera-off.svg", "Camera off", TONE_PLAIN)
+            };
+            live_button("camera", icon, label, "C", tone)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(&ToggleCamera, window, cx)))
+        });
+        let stop = live_button("stop", "icons/stop.svg", "Stop", "", TONE_STOP)
+            .on_click(cx.listener(|this, _, window, cx| this.stop_live(window, cx)));
+        let status = div()
+            .w_full()
+            .p(px(16.))
+            .rounded(px(12.))
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(if l.paused { 0x5a4218 } else { CARD_BORDER }))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(14.))
+            .child(
+                div()
                     .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .p(px(18.))
-                    .rounded(px(12.))
-                    .bg(rgb(PANEL))
-                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Friends open shoulder and type"))
-                    .child(div().text_size(px(34.)).font_weight(gpui::FontWeight::BOLD).child(l.nick.clone()))
-                    .child(kv("Server (first time only)", server.clone()))
-                    .child(kv(
-                        "Password",
-                        if l.protected {
-                            "the one you set · video is end-to-end encrypted".to_string()
-                        } else {
-                            "none".to_string()
-                        },
-                    ));
+                    .items_center()
+                    .gap(px(14.))
+                    .min_w_0()
+                    .child(badge)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(19.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(headline.clone())
+                                    .tag("text", "", headline),
+                            )
+                            .child(hint(subline)),
+                    ),
+            )
+            .child(div().flex().flex_wrap().items_center().gap(px(8.)).child(pause).children(camera).child(stop));
+
+        // ---- Things that need the host's attention, most urgent first ----
+        let slow = l.slow_at.is_some_and(|t| t.elapsed() < Duration::from_secs(8));
+        let restarted = l
+            .restarted
+            .as_ref()
+            .filter(|(t, _)| t.elapsed() < Duration::from_secs(10))
+            .map(|(_, why)| format!("The screen capture was interrupted and restarted ({why})."));
+        let mut banners: Vec<Div> = Vec::new();
+        if l.paused {
+            banners.push(banner(
+                "Friends see a frozen picture and hear nothing until you resume (P).".into(),
+                true,
+            ));
+        }
+        if slow {
+            banners.push(banner(
+                "Your upload can't keep up: friends may see skips until the bitrate comes down.".into(),
+                true,
+            ));
+        }
+        if let Some(port) = l.lan_only_port.filter(|_| connected) {
+            banners.push(banner(
+                format!(
+                    "This PC is the server, reachable on your local network only. For friends elsewhere, \
+                     forward UDP port {port} on your router, or use a server."
+                ),
+                true,
+            ));
+        }
+        if let Some(Err(e)) = &l.audio {
+            banners.push(banner(format!("No sound: {e}"), true));
+        }
+        if let Some(Err(e)) = &l.cam_status {
+            banners.push(banner(format!("Camera off: {e}"), true));
+        }
+        banners.extend(restarted.map(|s| banner(s, false)));
+        banners.extend(l.bitrate_note.clone().map(|s| banner(s, false)));
+        banners.extend(l.codec_note.clone().map(|s| banner(s, false)));
+
+        // ---- Left: inviting friends, and who came ----
+        let invite = match &l.server {
+            None => live_card("Getting ready".into(), None).child(hint(
+                "Friends can join as soon as the server accepts you. This usually takes a second or two.",
+            )),
+            Some(server) => {
+                let mut c = live_card("Invite friends".into(), None);
                 if let Some(link) = l.share_web.clone().or_else(|| l.share_app.clone()) {
                     let copied = l.copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                     let note = if l.share_web.as_deref().is_some_and(|w| w.ends_with("&tls=ca")) {
@@ -3154,154 +3284,186 @@ impl Shell {
                     } else {
                         "Only for friends who have the app: this server is too old to take browsers."
                     };
-                    tell = tell.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .pt(px(6.))
-                            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Or send them this link"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(13.))
-                                            .text_color(rgb(FAINT))
-                                            .child(link.clone())
-                                            .tag("text", "share-link", link.clone()),
-                                    )
-                                    .child(
-                                        chip("copy-link".into(), if copied { "Copied ✓" } else { "Copy link" }, copied)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
-                                                if let Some(l) = this.live.as_mut() {
-                                                    l.copied_at = Some(Instant::now());
-                                                }
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(hint(note)),
-                    );
+                    let (icon, label) =
+                        if copied { ("icons/check.svg", "Copied") } else { ("icons/link.svg", "Copy link") };
+                    c = c
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(38.))
+                                        .px(px(12.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(8.))
+                                        .bg(rgb(PANEL))
+                                        .border_1()
+                                        .border_color(rgb(0x2a2a32))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(13.))
+                                                .text_color(rgb(MUTED))
+                                                .child(link.clone())
+                                                .tag("text", "share-link", link.clone()),
+                                        ),
+                                )
+                                .child(live_button("copy-link", icon, label, "", if copied { TONE_ON } else { TONE_ACCENT }).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
+                                        if let Some(l) = this.live.as_mut() {
+                                            l.copied_at = Some(Instant::now());
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(hint(note))
+                        .child(div().h(px(1.)).w_full().bg(rgb(CARD_BORDER)));
                 }
-                if let Some(port) = l.lan_only_port {
-                    tell = tell.child(
-                        div().text_size(px(13.)).text_color(rgb(0xffc46b)).child(format!(
-                            "This PC is the server, reachable on your local network only. For friends \
-                             elsewhere, forward UDP port {port} on your router, or use a server."
+                c.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Or, in the app, they type"))
+                        .child(
+                            div()
+                                .text_size(px(28.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child(l.nick.clone())
+                                .tag("text", "", l.nick.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(detail_row("Server", format!("{server}  (first time only)")))
+                        .child(detail_row(
+                            "Password",
+                            if l.protected {
+                                "the one you set · end-to-end encrypted".to_string()
+                            } else {
+                                "none".to_string()
+                            },
                         )),
-                    );
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(div().size(px(12.)).rounded_full().bg(rgb(LIVE)))
-                            .child(
-                                div()
-                                    .text_size(px(26.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(format!("You're live as {}", l.nick)),
-                            ),
-                    )
-                    .child(tell)
-                    .into_any_element()
+                )
             }
         };
-        let stats = div()
-            .flex()
-            .gap(px(12.))
-            .child(stat("watching", format!("{friends}")))
-            .child(stat("fps sent", if l.fps > 0.0 { format!("{:.0}", l.fps) } else { "–".into() }))
-            .child(stat("Mbps up", if l.mbps > 0.0 { format!("{:.1}", l.mbps) } else { "–".into() }));
-        let slow = l.slow_at.is_some_and(|t| t.elapsed() < Duration::from_secs(8));
-        // Only "left" needs a line: who joined shows in the list, lit up for a moment.
-        let viewer_notice = l
+        let left_notice = l
             .viewer_notice
             .as_ref()
             .filter(|(t, msg)| t.elapsed() < Duration::from_secs(8) && msg.ends_with(" left"))
             .map(|(_, msg)| msg.clone());
-        let watchers = (l.server.is_some()).then(|| {
+        let watching = connected.then(|| {
             let lagging = |n: &str| l.lagging.get(n).is_some_and(|t| t.elapsed() < Duration::from_secs(15));
-            let mut chips: Vec<Div> = l
+            let count = div()
+                .px(px(8.))
+                .py(px(1.))
+                .rounded(px(10.))
+                .bg(rgb(if friends > 0 { 0x2a2550 } else { PANEL }))
+                .text_size(px(12.))
+                .text_color(rgb(if friends > 0 { TEXT } else { MUTED }))
+                .child(format!("{friends}"))
+                .tag("text", "", format!("{friends} watching"));
+            let mut rows: Vec<Div> = l
                 .watchers
                 .iter()
                 .map(|(nick, joined)| {
                     let new = joined.elapsed() < Duration::from_secs(8);
                     let slow = lagging(nick);
+                    let (side, side_color) = if slow {
+                        ("slow connection".to_string(), WARN)
+                    } else {
+                        (since(joined.elapsed()), FAINT)
+                    };
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .px(px(10.))
-                        .py(px(4.))
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(rgb(if new { ACCENT } else { 0x2a2a32 }))
-                        .bg(rgb(if new { 0x2a2550 } else { PANEL }))
-                        .text_size(px(13.))
-                        .child(div().size(px(7.)).rounded_full().bg(rgb(if slow { 0xffc46b } else { 0x46c46b })))
-                        .child(nick.clone())
-                        .children(slow.then(|| div().text_color(rgb(0xffc46b)).child("slow connection")))
+                        .gap(px(10.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .when(new, |d| d.bg(rgb(0x2a2550)))
+                        .child(avatar(nick))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(14.))
+                                .child(nick.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(rgb(side_color))
+                                .children(slow.then(|| div().size(px(7.)).rounded_full().bg(rgb(WARN))))
+                                .child(side),
+                        )
                         .tag("text", "", if slow { format!("{nick} (slow connection)") } else { nick.clone() })
                 })
                 .collect();
             // Friends who were there before we knew their names (after a reconnect).
             let unnamed = friends.saturating_sub(l.watchers.len());
             if unnamed > 0 {
-                chips.push(div().text_size(px(13.)).text_color(rgb(MUTED)).child(format!("+{unnamed} more")));
+                rows.push(div().px(px(8.)).child(hint(format!("+{unnamed} more"))));
             }
-            let list = div().flex().flex_wrap().items_center().gap(px(6.));
-            let list = if chips.is_empty() {
-                list.child(hint("No one yet."))
+            let card = live_card("Watching".into(), Some(count.into_any_element()));
+            let card = if rows.is_empty() {
+                card.child(
+                    div()
+                        .py(px(10.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().text_size(px(14.)).text_color(rgb(MUTED)).child("No one yet"))
+                        .child(hint("Send them the link: they show up here as they join.")),
+                )
             } else {
-                list.children(chips)
+                card.child(div().flex().flex_col().gap(px(2.)).mx(px(-8.)).children(rows))
             };
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Watching"))
-                .child(list)
+            card.children(left_notice.map(|m| hint(m)))
         });
-        let restarted = l
-            .restarted
-            .as_ref()
-            .filter(|(t, _)| t.elapsed() < Duration::from_secs(10))
-            .map(|(_, why)| format!("The screen capture was interrupted and restarted ({why})."));
-        let audio_line = match &l.audio {
-            Some(Ok(name)) => Some(format!("Sound: {name}")),
-            Some(Err(e)) => Some(format!("No sound: {e}")),
-            None if self.sound.mode == SoundMode::Off => Some("Sound: off".into()),
-            None => None,
-        };
-        let preview_box = {
+
+        // ---- Right: the preview, and how the stream is doing ----
+        let preview = {
             let screen = div()
                 .w_full()
-                .aspect_ratio(16. / 9.)
-                .rounded(px(10.))
+                .when(l.preview.is_some(), |d| d.aspect_ratio(16. / 9.))
+                .when(l.preview.is_none(), |d| d.h(px(120.)))
+                .rounded(px(8.))
                 .overflow_hidden()
                 .bg(gpui::black())
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .text_size(px(14.))
+                .gap(px(10.))
+                .text_size(px(13.))
                 .text_color(rgb(FAINT));
             let screen = match &l.preview {
-                None => screen.child("Preview off"),
+                None => screen.child("See what your friends see").child(
+                    live_button("preview", "icons/fullscreen.svg", "Show preview", "", TONE_PLAIN)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
+                ),
                 Some(p) => {
                     let screen = screen.relative().child(view_meter(p.watch.shared.clone()));
                     let screen = match &p.image {
@@ -3309,7 +3471,7 @@ impl Shell {
                         None => screen.child("Starting the preview…"),
                     };
                     screen.children(p.cam.showing(&p.watch.shared).map(|(i, aspect)| {
-                        let w = 120.;
+                        let w = 110.;
                         div()
                             .absolute()
                             .right(px(8.))
@@ -3322,123 +3484,69 @@ impl Shell {
                     }))
                 }
             };
-            let label = if l.preview.is_some() { "Hide preview" } else { "Show preview" };
-            div()
-                .w_full()
-                .max_w(px(480.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("What your friends see"))
+            let hide = l.preview.is_some().then(|| {
+                chip("preview-hide".into(), "Hide", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
+                    .into_any_element()
+            });
+            live_card("Preview".into(), hide)
                 .child(screen)
-                .child(
-                    big_button("preview", label, 0x2a2a32, 0x34343e)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
-                )
-                .child(hint("Watches your own stream through the server (counts as 1 viewer)."))
+                .child(hint("Your own stream, through the server. It counts as one more viewer."))
         };
-        let camera_line = l.has_cam.then(|| match (&l.cam_status, l.cam_on) {
-            (Some(Err(e)), _) => format!("Camera off: {e}"),
-            (_, false) => "Camera: off (C turns it on)".to_string(),
-            (Some(Ok(name)), true) => format!("Camera: {name}"),
-            (None, true) => "Camera: starting…".to_string(),
-        });
-        let camera_button = l.has_cam.then(|| {
-            let label = if l.cam_on { "Camera off (C)" } else { "Camera on (C)" };
-            div().flex_1().child(
-                big_button("camera", label, 0x2a2a32, 0x34343e)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(&ToggleCamera, window, cx))),
-            )
-        });
-        let pause_label = if l.paused { "Resume (P)" } else { "Pause (P)" };
-        let (pause_bg, pause_hover) = if l.paused { (0xb8741e, 0xd18828) } else { (0x2a2a32, 0x34343e) };
-        let paused = l.paused;
-        #[cfg(windows)]
-        let pause_hint = if self.pause_hotkey {
-            "You can minimize this window and play. Press P (or Ctrl+Shift+P anywhere) to pause. Closing it stops the stream."
-        } else {
-            "You can minimize this window and play. Press P here to pause. Closing it stops the stream."
+        let fps_tile = live_stat("fps sent", if l.fps > 0.0 { format!("{:.0}", l.fps) } else { "–".into() }, None);
+        let mbps_tile = live_stat(
+            "Mbps up",
+            if l.mbps > 0.0 { format!("{:.1}", l.mbps) } else { "–".into() },
+            (l.mbps_history.len() >= 2).then(|| sparkline(&l.mbps_history)),
+        );
+        let video = l.encoder.clone().unwrap_or_else(|| "starting…".into());
+        let sound = match &l.audio {
+            Some(Ok(name)) => name.clone(),
+            Some(Err(_)) => "none (see above)".into(),
+            None if self.sound.mode == SoundMode::Off => "off".into(),
+            None => "starting…".into(),
         };
-        #[cfg(not(windows))]
-        let pause_hint = "You can minimize this window and play. Press P here to pause. Closing it stops the stream.";
-        // Side by side when the window is wide enough; otherwise the preview
-        // goes under the status, and the page scrolls.
-        let columns = div()
-            .w_full()
-            .min_h_full()
-            .p(px(24.))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_center()
-            .gap(px(48.))
-            .gap_y(px(28.))
+        let cam = l.has_cam.then(|| match (&l.cam_status, l.cam_on) {
+            (Some(Err(_)), _) => "off (see above)".to_string(),
+            (_, false) => "off · C turns it on".to_string(),
+            (Some(Ok(name)), true) => name.clone(),
+            (None, true) => "starting…".to_string(),
+        });
+        let stream = live_card("Stream".into(), None)
+            .child(div().flex().gap(px(10.)).child(fps_tile).child(mbps_tile))
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(500.))
                     .flex()
                     .flex_col()
-                    .gap(px(18.))
-                    .child(header)
-                    .child(stats)
-                    .children(watchers)
-                    .children(viewer_notice.map(|msg| {
-                        div()
-                            .px(px(12.))
-                            .py(px(6.))
-                            .rounded(px(8.))
-                            .bg(rgb(PANEL))
-                            .text_size(px(13.))
-                            .text_color(rgb(TEXT))
-                            .child(msg)
-                    }))
-                    .children(paused.then(|| {
-                        div()
-                            .px(px(12.))
-                            .py(px(8.))
-                            .rounded(px(8.))
-                            .bg(rgb(0x2a2114))
-                            .text_size(px(14.))
-                            .text_color(rgb(0xffc46b))
-                            .child("Stream paused — picture is frozen and sound is muted.")
-                    }))
-                    .children(l.encoder.clone().map(|e| hint(e)))
-                    .children(l.codec_note.clone().map(|e| hint(e)))
-                    .children(l.bitrate_note.clone().map(|e| hint(e)))
-                    .children(audio_line.map(hint))
-                    .children(camera_line.map(hint))
-                    .children(restarted.map(hint))
-                    .children(slow.then(|| {
-                        div()
-                            .text_size(px(14.))
-                            .text_color(rgb(0xffc46b))
-                            .child("Your upload can't keep up: friends may see skips until the bitrate comes down.")
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(12.))
-                            .child(
-                                div().flex_1().child(
-                                    big_button("pause", pause_label, pause_bg, pause_hover)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_pause(&TogglePause, window, cx)
-                                        })),
-                                ),
-                            )
-                            .children(camera_button)
-                            .child(
-                                div().flex_1().child(
-                                    big_button("stop", "Stop", 0x2a2a32, 0x34343e)
-                                        .on_click(cx.listener(|this, _, window, cx| this.stop_live(window, cx))),
-                                ),
-                            ),
-                    )
-                    .child(hint(pause_hint)),
-            )
-            .child(preview_box);
+                    .gap(px(6.))
+                    .child(detail_row("Sharing", l.sharing.clone()))
+                    .child(detail_row("Video", video))
+                    .child(detail_row("Sound", sound))
+                    .children(cam.map(|c| detail_row("Camera", c))),
+            );
+
+        #[cfg(windows)]
+        let pause_hint = if self.pause_hotkey {
+            "You can minimize this window and play: P here (or Ctrl+Shift+P anywhere) pauses. Closing the window stops the stream."
+        } else {
+            "You can minimize this window and play: P here pauses. Closing the window stops the stream."
+        };
+        #[cfg(not(windows))]
+        let pause_hint = "You can minimize this window and play: P here pauses. Closing the window stops the stream.";
+
+        let page = div()
+            .w_full()
+            .max_w(px(PAGE_W))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(status)
+            .children(banners)
+            .child(columns(
+                div().flex().flex_col().gap(px(16.)).child(invite).children(watching),
+                div().flex().flex_col().gap(px(16.)).child(stream).child(preview),
+            ))
+            .child(div().flex().justify_center().child(hint(pause_hint)));
         div()
             .id("live-scroll")
             .key_context("Live")
@@ -3449,7 +3557,7 @@ impl Shell {
             .overflow_y_scroll()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .child(columns)
+            .child(div().w_full().p(px(24.)).flex().justify_center().child(page))
     }
 
     fn render_watching(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4177,19 +4285,195 @@ fn kv(k: &'static str, v: String) -> Div {
         .child(div().child(v))
 }
 
-fn stat(label: &'static str, value: String) -> Div {
+// ---- Live screen widgets ----
+
+const WARN: u32 = 0xffc46b;
+
+/// A button's colours: background, background on hover, text.
+type Tone = (u32, u32, u32);
+const TONE_PLAIN: Tone = (0x2a2a32, 0x34343e, TEXT);
+const TONE_ON: Tone = (0x2a2550, 0x342d66, TEXT);
+const TONE_ACCENT: Tone = (ACCENT, ACCENT_HOVER, 0xffffff);
+const TONE_WARN: Tone = (0xb8741e, 0xd18828, 0xffffff);
+const TONE_STOP: Tone = (0x3a1d20, 0x4d2428, 0xff8a8d);
+
+/// A compact button with an icon, and the key that does the same, if any.
+fn live_button(id: &'static str, icon: &'static str, label: &'static str, key: &'static str, tone: Tone) -> Stateful<Div> {
+    let (bg, hover, fg) = tone;
+    let el = div()
+        .id(id)
+        .flex_none()
+        .h(px(38.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .rounded(px(8.))
+        .bg(rgb(bg))
+        .hover(move |s| s.bg(rgb(hover)))
+        .cursor_pointer()
+        .text_size(px(14.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(fg))
+        .child(svg().path(icon).size(px(14.)).flex_none().text_color(rgb(fg)))
+        .child(label)
+        .when(!key.is_empty(), |d| {
+            d.child(
+                div()
+                    .px(px(5.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgba(0xffffff26))
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .text_color(rgba(0xffffffa0))
+                    .child(key),
+            )
+        })
+        .tag("button", id, label);
+    keyboard(el, &SharedString::from(id))
+}
+
+/// A card whose title can change, with something on the right of the title.
+fn live_card(title: SharedString, action: Option<AnyElement>) -> Div {
+    div()
+        .w_full()
+        .p(px(18.))
+        .rounded(px(12.))
+        .bg(rgb(CARD))
+        .border_1()
+        .border_color(rgb(CARD_BORDER))
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(15.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .children(action),
+        )
+}
+
+/// A notice across the page: `warn` for what needs the host, else plain information.
+fn banner(text: String, warn: bool) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .px(px(14.))
+        .py(px(10.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(rgb(if warn { 0x4a3818 } else { CARD_BORDER }))
+        .bg(rgb(if warn { 0x2a2114 } else { CARD }))
+        .text_size(px(13.))
+        .text_color(rgb(if warn { WARN } else { MUTED }))
+        .child(div().mt(px(5.)).size(px(6.)).flex_none().rounded_full().bg(rgb(if warn { WARN } else { FAINT })))
+        .child(div().flex_1().min_w_0().child(text.clone()))
+        .tag("text", "", text)
+}
+
+/// A label and its value on one line, labels lined up.
+fn detail_row(label: &'static str, value: String) -> Div {
     let said = format!("{label}: {value}");
     div()
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .text_size(px(13.))
+        .child(div().w(px(70.)).flex_none().text_color(rgb(FAINT)).child(label))
+        .child(div().flex_1().min_w_0().text_color(rgb(TEXT)).child(value))
         .tag("text", "", said)
+}
+
+/// A number with its label, and a small graph under it when there is one.
+fn live_stat(label: &'static str, value: String, graph: Option<Div>) -> Div {
+    let said = format!("{label}: {value}");
+    div()
         .flex_1()
+        .min_w_0()
+        .p(px(12.))
+        .rounded(px(10.))
+        .bg(rgb(PANEL))
         .flex()
         .flex_col()
         .gap(px(2.))
-        .p(px(14.))
-        .rounded(px(10.))
-        .bg(rgb(PANEL))
-        .child(div().text_size(px(24.)).font_weight(gpui::FontWeight::BOLD).child(value))
+        .child(
+            div()
+                .flex()
+                .items_end()
+                .justify_between()
+                .gap(px(8.))
+                .child(div().text_size(px(22.)).font_weight(gpui::FontWeight::BOLD).child(value))
+                .children(graph),
+        )
         .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(label))
+        .tag("text", "", said)
+}
+
+/// Bars for recent values, the newest on the right, scaled to the highest.
+fn sparkline(values: &[f32]) -> Div {
+    const H: f32 = 26.;
+    let max = values.iter().copied().fold(0.5_f32, f32::max);
+    let n = values.len();
+    div().flex().items_end().gap(px(1.)).h(px(H)).children(values.iter().enumerate().map(|(i, v)| {
+        let h = (v / max * H).clamp(1., H);
+        div().w(px(3.)).h(px(h)).rounded(px(1.)).bg(rgb(if i + 1 == n { ACCENT_HOVER } else { 0x3d3580 }))
+    }))
+}
+
+/// A round mark with a friend's first letter, its colour picked from the nick.
+fn avatar(nick: &str) -> Div {
+    const COLORS: [u32; 6] = [0x6c5cff, 0x2f9e72, 0xc2563e, 0x2f7fc2, 0xa34fb0, 0x9a8a2a];
+    let sum: usize = nick.bytes().map(usize::from).sum();
+    let letter = nick.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+    div()
+        .size(px(26.))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(COLORS[sum % COLORS.len()]))
+        .text_size(px(12.))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(rgb(0xffffff))
+        .child(letter)
+}
+
+/// How long the stream has been live: "4:05", or "1:02:33".
+fn clock(d: Duration) -> String {
+    let s = d.as_secs();
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// How long a friend has been watching, in words.
+fn since(d: Duration) -> String {
+    let m = d.as_secs() / 60;
+    match m {
+        0 => "just joined".into(),
+        1..=59 => format!("{m} min"),
+        _ => format!("{} h {} min", m / 60, m % 60),
+    }
 }
 
 // ---- Keyboard ----
