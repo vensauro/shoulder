@@ -15,7 +15,7 @@ Two parts:
 
 `app_start` (builds into `target/devtools`, then opens the app; again after code
 changes), `app_stop`, `app_snapshot`, `app_click`, `app_type`, `app_key`,
-`app_scroll`, `app_action`, `app_actions`, `app_screenshot` (Windows only),
+`app_scroll`, `app_hover`, `app_action`, `app_actions`, `app_screenshot` (Windows only),
 `app_logs`.
 
 ## Without MCP
@@ -34,7 +34,7 @@ echo '{"cmd":"quit"}' >&3; head -1 <&3
 
 ## Making new UI reachable
 
-Clickable things built with `big_button`, `chip`, `tab_button` or `bar_button`
+Clickable things built with `big_button`, `chip`, `tab_button`, `icon_button` or `pin_box`
 are tagged already. Anything else clickable needs
 `.tag("button", "some-id", "What it says")` (the `Tagged` trait in
 `src/ui/mod.rs`); it does nothing in normal builds.

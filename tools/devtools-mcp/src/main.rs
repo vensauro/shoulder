@@ -97,6 +97,7 @@ fn tools() -> Value {
     let mut click = target.clone();
     click["count"] = json!({ "type": "integer", "description": "2 for a double click" });
     click["button"] = json!({ "type": "string", "enum": ["left", "right", "middle"] });
+    let hover = target.clone();
     let mut scroll = target;
     scroll["dy"] = json!({ "type": "number", "description": "Pixels; negative scrolls down (default -200)" });
     scroll["dx"] = json!({ "type": "number" });
@@ -153,6 +154,12 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": scroll },
         },
         {
+            "name": "app_hover",
+            "description": "Move the mouse over an element or a point without clicking, then wait a moment: \
+                shows hover styles and tooltips (take app_screenshot after).",
+            "inputSchema": { "type": "object", "properties": hover },
+        },
+        {
             "name": "app_action",
             "description": "Dispatch a GPUI action by name to the focused element, e.g. \"shoulder::Back\". \
                 app_actions lists them.",
@@ -200,6 +207,7 @@ impl App {
             "app_type" => forward("type", args),
             "app_key" => forward("key", args),
             "app_scroll" => forward("scroll", args),
+            "app_hover" => forward("hover", args),
             "app_action" => forward("action", args),
             "app_actions" => send(json!({ "cmd": "actions" })).map(|v| {
                 let names: Vec<&str> =

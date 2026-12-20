@@ -77,6 +77,9 @@ pub struct Config {
     pub watch_cam_hidden: bool,
     #[serde(default)]
     pub watch_cam_corner: u8,
+    /// Watching: the title bar and the controls stay up instead of hiding.
+    #[serde(default)]
+    pub watch_bars_pinned: bool,
 }
 
 /// What sound the Host tab sends.

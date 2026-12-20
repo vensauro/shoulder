@@ -166,6 +166,18 @@ async fn handle(req: &Value, shell: &WeakEntity<Shell>, win: AnyWindowHandle, cx
             next_frame(win, cx).await;
             json!({ "ok": true })
         }
+        "hover" => {
+            // Only a move: shows hover styles and, after a moment, tooltips.
+            let at = target(req)?;
+            cx.update_window(win, |_, window, cx| {
+                let moved = MouseMoveEvent { position: at, pressed_button: None, modifiers: Modifiers::default() };
+                window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+            })?;
+            let wait = req["wait_ms"].as_u64().unwrap_or(700);
+            cx.background_executor().timer(Duration::from_millis(wait)).await;
+            next_frame(win, cx).await;
+            json!({ "ok": true, "at": [f32::from(at.x), f32::from(at.y)] })
+        }
         "type" => {
             let text = req["text"].as_str().context("`text` is missing")?.to_string();
             let field = req["field"].as_str().map(str::to_string);
@@ -223,7 +235,7 @@ async fn handle(req: &Value, shell: &WeakEntity<Shell>, win: AnyWindowHandle, cx
             json!({ "ok": true })
         }
         _ => bail!(
-            "unknown cmd {cmd:?}; the commands are snapshot, click, scroll, type, key, action, actions, screenshot, quit"
+            "unknown cmd {cmd:?}; the commands are snapshot, click, hover, scroll, type, key, action, actions, screenshot, quit"
         ),
     };
     Ok(r)

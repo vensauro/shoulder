@@ -89,6 +89,17 @@ fn logo() -> Arc<gpui::Image> {
 /// An arrow into a tray: a new version can be installed.
 const UPDATE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2v7.6"/><path d="M4.6 6.6 8 10l3.4-3.4"/><path d="M2.6 11.2v1.4c0 .7.5 1.2 1.2 1.2h8.4c.7 0 1.2-.5 1.2-1.2v-1.4"/></svg>"##;
 
+/// The watching bar's icons, 16×16, drawn with strokes (`svg()` uses them as a mask).
+const ICON_BACK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8H3"/><path d="M7 4 3 8l4 4"/></svg>"##;
+const ICON_SOUND: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6v4H5l3.5 3V3L5 6z"/><path d="M11 5.6a3.4 3.4 0 0 1 0 4.8"/><path d="M12.9 3.7a6 6 0 0 1 0 8.6"/></svg>"##;
+const ICON_MUTED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6v4H5l3.5 3V3L5 6z"/><path d="M11 6l3.5 4"/><path d="M14.5 6 11 10"/></svg>"##;
+const ICON_STATS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 13V8.5"/><path d="M8 13V3"/><path d="M12.5 13V6"/></svg>"##;
+const ICON_FULLSCREEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V2.5H6"/><path d="M10 2.5h3.5V6"/><path d="M13.5 10v3.5H10"/><path d="M6 13.5H2.5V10"/></svg>"##;
+const ICON_WINDOWED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5V6H2.5"/><path d="M13.5 6H10V2.5"/><path d="M10 13.5V10h3.5"/><path d="M2.5 10H6v3.5"/></svg>"##;
+const ICON_CAMERA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="4.2" width="9" height="7.6" rx="1.6"/><path d="M10.8 7 14.2 5v6l-3.4-2"/></svg>"##;
+const ICON_CAMERA_OFF: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="4.2" width="9" height="7.6" rx="1.6"/><path d="M10.8 7 14.2 5v6l-3.4-2"/><path d="M1.5 1.5l13 13"/></svg>"##;
+const ICON_CHECK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-6.5"/></svg>"##;
+
 /// Icons drawn by `svg()`, built into the program.
 struct Assets;
 
@@ -96,6 +107,15 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
         Ok(match path {
             "icons/update.svg" => Some(UPDATE_SVG.as_bytes().into()),
+            "icons/back.svg" => Some(ICON_BACK.as_bytes().into()),
+            "icons/sound.svg" => Some(ICON_SOUND.as_bytes().into()),
+            "icons/muted.svg" => Some(ICON_MUTED.as_bytes().into()),
+            "icons/stats.svg" => Some(ICON_STATS.as_bytes().into()),
+            "icons/fullscreen.svg" => Some(ICON_FULLSCREEN.as_bytes().into()),
+            "icons/windowed.svg" => Some(ICON_WINDOWED.as_bytes().into()),
+            "icons/camera.svg" => Some(ICON_CAMERA.as_bytes().into()),
+            "icons/camera-off.svg" => Some(ICON_CAMERA_OFF.as_bytes().into()),
+            "icons/check.svg" => Some(ICON_CHECK.as_bytes().into()),
             _ => None,
         })
     }
@@ -127,6 +147,10 @@ const QUALITY_PRESETS: [(&str, Quality); 3] = [
 
 /// How long the controls stay up after the mouse moves or the volume changes.
 const CONTROLS_SHOWN: Duration = Duration::from_millis(3000);
+/// How long the title bar stays after the mouse leaves the top.
+const BAR_LINGER: Duration = Duration::from_millis(1200);
+/// How close to the bottom (px) the mouse brings the controls up while watching.
+const BOTTOM_ZONE: f32 = 110.;
 
 /// What the app starts with.
 pub struct Launch {
@@ -411,6 +435,14 @@ struct Shell {
     /// The mouse is over the controls: keep them up.
     controls_hovered: bool,
     _controls_hide: Option<Task<()>>,
+    /// Watching: the title bar is up (the mouse went near the top), and whether it's hovered.
+    top_shown: Option<Instant>,
+    top_hovered: bool,
+    _top_hide: Option<Task<()>>,
+    /// Watching: the title bar and the controls stay up (see `Config::watch_bars_pinned`).
+    bars_pinned: bool,
+    /// Watching: there's a message instead of a picture, so both bars stay up.
+    watch_status: bool,
     launch: Launch,
     start_fullscreen: bool,
 }
@@ -496,6 +528,11 @@ impl Shell {
             controls_shown: None,
             controls_hovered: false,
             _controls_hide: None,
+            top_shown: None,
+            top_hovered: false,
+            _top_hide: None,
+            bars_pinned: cfg.watch_bars_pinned,
+            watch_status: false,
             launch,
             start_fullscreen,
         }
@@ -1400,6 +1437,36 @@ impl Shell {
             let _ = this.update(cx, |_, cx| cx.notify());
         }));
         cx.notify();
+    }
+
+    /// Shows the title bar for a few seconds, while watching.
+    fn show_top(&mut self, cx: &mut Context<Self>) {
+        self.top_shown = Some(Instant::now());
+        self._top_hide = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(BAR_LINGER + Duration::from_millis(50)).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
+    }
+
+    fn toggle_bars_pinned(&mut self, cx: &mut Context<Self>) {
+        self.bars_pinned = !self.bars_pinned;
+        let pinned = self.bars_pinned;
+        let _ = Config::update(|c| c.watch_bars_pinned = pinned);
+        self.show_controls(cx);
+    }
+
+    /// While watching, the bars come up when the mouse goes near their edge.
+    fn watch_mouse_moved(&mut self, e: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        let y = f32::from(e.position.y);
+        let h = f32::from(window.viewport_size().height);
+        let fresh = |t: Option<Instant>| t.is_none_or(|t| t.elapsed() > Duration::from_millis(300));
+        if y < TITLEBAR + 16. && fresh(self.top_shown) {
+            self.show_top(cx);
+        }
+        if y > h - BOTTOM_ZONE && fresh(self.controls_shown) {
+            self.show_controls(cx);
+        }
     }
 
     fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
@@ -3044,8 +3111,11 @@ impl Shell {
         let shared = w.watch.shared.clone();
         let cam = w.cam.showing(&shared).filter(|_| status.is_none());
         let has_cam = cam.is_some();
-        // Up after a mouse move, while hovered, and whenever there is no picture.
+        // Up when the mouse goes near the bottom, while hovered, when pinned,
+        // and whenever there is no picture.
+        self.watch_status = status.is_some();
         let show = self.controls_hovered
+            || self.bars_pinned
             || status.is_some()
             || self.controls_shown.is_some_and(|t| t.elapsed() < CONTROLS_SHOWN);
         let cam_box = cam.filter(|_| !self.cam_hidden).map(|(i, aspect)| {
@@ -3097,12 +3167,7 @@ impl Shell {
                     this.change_volume(-0.05, cx);
                 }
             }))
-            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
-                // Bring the volume up on mouse move, at most a few times a second.
-                if this.controls_shown.is_none_or(|t| t.elapsed() > Duration::from_millis(300)) {
-                    this.show_controls(cx);
-                }
-            }))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| this.watch_mouse_moved(e, window, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, e: &MouseDownEvent, window, _| {
@@ -3134,8 +3199,23 @@ impl Shell {
                     .justify_center()
                     .px(px(24.))
                     .text_center()
-                    .child(div().text_size(px(18.)).child(s))
-                    .child(div().text_size(px(13.)).text_color(rgb(0x8a8a96)).child("Esc to go back"))
+                    .child(
+                        // On a panel: the last picture may still be under it.
+                        div()
+                            .max_w(px(560.))
+                            .px(px(22.))
+                            .py(px(16.))
+                            .rounded(px(12.))
+                            .bg(gpui::rgba(0x0e0e12eb))
+                            .border_1()
+                            .border_color(rgb(0x2c2c34))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().text_size(px(18.)).child(s.clone()).tag("text", "", s))
+                            .child(div().text_size(px(13.)).text_color(rgb(0x8a8a96)).child("Esc to go back")),
+                    )
             }))
             .children(cam_box)
             .children(stats_panel)
@@ -3193,8 +3273,13 @@ impl Shell {
                 .items_center()
                 .gap(px(10.))
                 .child(
-                    bar_button("mute", if self.muted { "Unmute (M)" } else { "Mute (M)" }, self.muted)
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(&ToggleMute, window, cx))),
+                    icon_button(
+                        "mute",
+                        if self.muted { "icons/muted.svg" } else { "icons/sound.svg" },
+                        if self.muted { "Unmute · M" } else { "Mute · M" },
+                        self.muted,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(&ToggleMute, window, cx))),
                 )
                 .child(div().id("volume").h(px(32.)).flex().children(segments).on_scroll(cx.listener(
                     |this, e: &ScrollEvent, _, cx| {
@@ -3237,7 +3322,7 @@ impl Shell {
                 }
             }))
             .child(
-                bar_button("back", "← Back (Esc)", false)
+                icon_button("back", "icons/back.svg", "Back · Esc", false)
                     .on_click(cx.listener(|this, _, window, cx| this.back(&Back, window, cx))),
             )
             .child(
@@ -3250,17 +3335,28 @@ impl Shell {
             .child(div().flex_1())
             .child(sound)
             .children(has_cam.then(|| {
-                bar_button("camera", if self.cam_hidden { "Show camera (C)" } else { "Hide camera (C)" }, false)
+                let (icon, tip) = if self.cam_hidden {
+                    ("icons/camera-off.svg", "Show the host's camera · C")
+                } else {
+                    ("icons/camera.svg", "Hide the host's camera · C")
+                };
+                icon_button("camera", icon, tip, false)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(&ToggleCamera, window, cx)))
             }))
             .child(
-                bar_button("stats", "Stats (I)", self.show_stats)
+                icon_button("stats", "icons/stats.svg", "Stats · I", self.show_stats)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_stats(&ToggleStats, window, cx))),
             )
             .child(
-                bar_button("fullscreen", if fullscreen { "Exit fullscreen (F)" } else { "Fullscreen (F)" }, false)
-                    .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen())),
+                icon_button(
+                    "fullscreen",
+                    if fullscreen { "icons/windowed.svg" } else { "icons/fullscreen.svg" },
+                    if fullscreen { "Exit fullscreen · F" } else { "Fullscreen · F" },
+                    false,
+                )
+                .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen())),
             )
+            .child(pin_box(self.bars_pinned).on_click(cx.listener(|this, _, _, cx| this.toggle_bars_pinned(cx))))
     }
 }
 
@@ -3434,22 +3530,85 @@ fn option_row(id: SharedString, title: String, detail: String, on: bool, suggest
     keyboard(el, &id)
 }
 
-/// A small button on the watching controls; `on` draws it highlighted.
-fn bar_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
+/// A square icon button on the watching controls; what it does (and its key)
+/// shows as a tooltip. `on` draws it highlighted.
+fn icon_button(id: &'static str, icon: &'static str, tip: &'static str, on: bool) -> Stateful<Div> {
     let el = div()
         .id(id)
+        .size(px(34.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
         .border_1()
         .border_color(gpui::transparent_black())
-        .px(px(12.))
-        .py(px(6.))
         .rounded(px(7.))
-        .text_size(px(13.))
         .cursor_pointer()
+        .text_color(rgb(if on { TEXT } else { 0xc8c8d2 }))
         .bg(rgb(if on { 0x2a2550 } else { 0x24242c }))
-        .hover(|s| s.bg(rgb(0x34343e)))
-        .child(label)
-        .tag("button", id, label);
+        .hover(|s| s.bg(rgb(0x34343e)).text_color(rgb(TEXT)))
+        .child(svg().path(icon).size(px(16.)).flex_none().text_color(rgb(if on { TEXT } else { 0xd4d4dc })))
+        .tooltip(tooltip(tip))
+        .tag("button", id, tip);
     keyboard(el, &SharedString::from(id))
+}
+
+/// "Keep visible": the bars stop hiding while watching.
+fn pin_box(on: bool) -> Stateful<Div> {
+    let tip = "Keep the title bar and these controls visible";
+    let el = div()
+        .id("pin-bars")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(7.))
+        .h(px(34.))
+        .px(px(8.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .rounded(px(7.))
+        .cursor_pointer()
+        .text_size(px(13.))
+        .text_color(rgb(if on { TEXT } else { MUTED }))
+        .hover(|s| s.bg(rgb(0x24242c)).text_color(rgb(TEXT)))
+        .child(
+            div()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(if on { ACCENT } else { 0x5a5a66 }))
+                .when(on, |d| d.bg(rgb(ACCENT)))
+                .children(on.then(|| svg().path("icons/check.svg").size(px(12.)).text_color(rgb(TEXT)))),
+        )
+        .child("Keep visible")
+        .tooltip(tooltip(tip))
+        .tag("checkbox", "pin-bars", if on { "Keep visible (on)" } else { "Keep visible (off)" });
+    keyboard(el, &SharedString::from("pin-bars"))
+}
+
+/// A tooltip that says `text`.
+fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    move |_, cx| cx.new(|_| Tip(text.into())).into()
+}
+
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(0x2a2a32))
+            .border_1()
+            .border_color(rgb(0x3a3a46))
+            .text_size(px(12.))
+            .text_color(rgb(TEXT))
+            .child(self.0.clone())
+    }
 }
 
 /// Fills its parent without drawing anything, and tells the decoder how many
@@ -3687,12 +3846,36 @@ impl Render for Shell {
             Chrome::Linux(tiling) => !tiling.is_tiled() && !window.is_maximized(),
             _ => false,
         };
+        // While watching the picture gets the whole window; the title bar
+        // comes over it when the mouse goes to the top (or is pinned).
+        let watching = self.watching.is_some();
+        let top_up = !watching
+            || self.bars_pinned
+            || self.watch_status
+            || self.top_hovered
+            || self.top_shown.is_some_and(|t| t.elapsed() < BAR_LINGER);
+        let bar = top_up.then(|| {
+            titlebar(chrome, window, self.update_badge(cx))
+                .when(watching, |d| d.absolute().top_0().left_0())
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.top_hovered = *hovered;
+                    if !hovered && this.watching.is_some() {
+                        this.show_top(cx);
+                    }
+                }))
+        });
+        let (bar_in_flow, bar_over) = if watching { (None, bar) } else { (bar, None) };
         root.flex()
             .flex_col()
+            .relative()
             .bg(rgb(BG))
             .when(framed, |d| d.border_1().border_color(rgb(0x2c2c34)))
-            .child(titlebar(chrome, window, self.update_badge(cx)))
+            .when(watching, |d| {
+                d.on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| this.watch_mouse_moved(e, window, cx)))
+            })
+            .children(bar_in_flow)
             .child(div().flex_1().min_h_0().relative().child(page))
+            .children(bar_over)
             .when_some(
                 match chrome {
                     Chrome::Linux(tiling) => Some(resize_edges(tiling)),
