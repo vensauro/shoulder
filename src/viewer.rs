@@ -241,6 +241,9 @@ pub struct Shared {
     /// The host's camera: the newest picture, and when the last one came.
     cam: Mutex<Option<Frame>>,
     cam_at: Mutex<Option<Instant>>,
+    /// The connection now, so stopping can tell the server we left (or it
+    /// keeps us as a viewer until the connection times out).
+    conn: Mutex<Option<(quinn::Endpoint, quinn::Connection)>>,
 }
 
 /// No camera picture for this long: the host turned it off (or paused).
@@ -315,6 +318,14 @@ pub struct Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         if let Some(rt) = self.rt.take() {
+            // Say goodbye, and give the close a moment to go out: otherwise the
+            // server counts us as watching (and struggling) until it times out.
+            if let Some((ep, conn)) = self.shared.conn.lock().unwrap().take() {
+                conn.close(0u32.into(), b"viewer left");
+                rt.block_on(async {
+                    let _ = tokio::time::timeout(Duration::from_millis(150), ep.wait_idle()).await;
+                });
+            }
             rt.shutdown_background();
         }
         for d in [&self.decoder, &self.cam_decoder] {
@@ -451,7 +462,8 @@ async fn session(
 ) -> Result<()> {
     let gpu = !p.swdec;
     let codecs = tokio::task::spawn_blocking(move || decode::caps().offer(gpu)).await?;
-    let (_ep, conn) = p.server.connect().await?;
+    let (ep, conn) = p.server.connect().await?;
+    *shared.conn.lock().unwrap() = Some((ep, conn.clone()));
     let (mut s, mut r) = conn.open_bi().await?;
     write_msg(&mut s, &ClientMsg::Hello {
         v: PROTO_VERSION,

@@ -138,6 +138,9 @@ pub enum HostEvent {
     Sending { fps: f64, mbps: f64, skipped: u32 },
     /// The upload can't keep up with the bitrate.
     Slow,
+    /// The server had to skip video for this viewer (their nick): their
+    /// connection can't carry the bitrate.
+    Struggling(String),
     /// The screen capture stopped (why) and was started again.
     Restarted(String),
 }
@@ -225,6 +228,8 @@ fn print_event(e: HostEvent) {
             if skipped > 0 { format!(", {skipped} frames skipped") } else { String::new() }
         ),
         HostEvent::Slow => eprintln!("  upload can't keep up: skipping to the next keyframe (try a lower --bitrate)"),
+        // The bitrate notes already say who; the app shows it by their name.
+        HostEvent::Struggling(_) => {}
         HostEvent::Restarted(why) => eprintln!("  screen capture restarted ({why})"),
     }
 }
@@ -977,6 +982,7 @@ async fn session(
         async move {
             let on_msg = |m: ServerMsg| {
                 if let ServerMsg::Struggling { nick, kbps } = m {
+                    report(HostEvent::Struggling(nick.clone()));
                     let _ = notice_tx.send(Notice::Struggling { nick, kbps });
                 } else if let ServerMsg::Viewers { n, joined, left, codecs } = m {
                     let _ = notice_tx.send(Notice::Viewers(n));
