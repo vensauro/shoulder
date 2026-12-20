@@ -132,7 +132,7 @@ fn tools() -> Value {
         {
             "name": "app_type",
             "description": "Type text into a text field: the focused one, or `field` by name \
-                (nick, password, my_nick, server, server_password, h_nick, h_password).",
+                (nick, password, my_nick, server, server_password, h_password).",
             "inputSchema": { "type": "object", "required": ["text"], "properties": {
                 "text": { "type": "string" },
                 "field": { "type": "string" },

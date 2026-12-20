@@ -23,6 +23,12 @@ pub struct Config {
     /// Proves ownership of a nick on a server between sessions (nick -> token).
     #[serde(default)]
     pub host_tokens: BTreeMap<String, String>,
+    /// The one nick: what friends type to watch you, and what a host sees
+    /// when you watch. Set with `set_nick`; read with `nick()`.
+    #[serde(default)]
+    pub nick: Option<String>,
+    /// Before 0.6 there were two nicks. Still read when `nick` isn't set, and
+    /// still written, so an older version keeps working.
     #[serde(default)]
     pub host_nick: Option<String>,
     #[serde(default)]
@@ -137,6 +143,18 @@ impl Config {
         c.save()
     }
 
+    /// The nick, from before 0.6 too: the hosting nick wins over the watching
+    /// one, since it is the one with a claim on the server (`host_tokens`).
+    pub fn nick(&self) -> Option<String> {
+        self.nick.clone().or_else(|| self.host_nick.clone()).or_else(|| self.viewer_nick.clone())
+    }
+
+    pub fn set_nick(&mut self, nick: Option<String>) {
+        self.nick = nick.clone();
+        self.host_nick = nick.clone();
+        self.viewer_nick = nick;
+    }
+
     pub fn default_server(&self) -> Option<String> {
         self.server.clone().or(BUILT_IN_SERVER.map(String::from))
     }
@@ -234,5 +252,17 @@ mod tests {
         assert!(none.except.is_empty());
         let new: SoundChoice = serde_json::from_str(r#"{"mode":"Except","except":["a.exe","b.exe"]}"#).unwrap();
         assert_eq!(new.except.len(), 2);
+    }
+
+    #[test]
+    fn one_nick_from_the_two_old_ones() {
+        let both: Config = serde_json::from_str(r#"{"host_nick":"ivens","viewer_nick":"benchy"}"#).unwrap();
+        assert_eq!(both.nick().as_deref(), Some("ivens"));
+        let watched_only: Config = serde_json::from_str(r#"{"viewer_nick":"benchy"}"#).unwrap();
+        assert_eq!(watched_only.nick().as_deref(), Some("benchy"));
+        let mut c: Config = serde_json::from_str(r#"{"nick":"new","host_nick":"ivens"}"#).unwrap();
+        assert_eq!(c.nick().as_deref(), Some("new"));
+        c.set_nick(Some("x".into()));
+        assert_eq!((c.host_nick.as_deref(), c.viewer_nick.as_deref()), (Some("x"), Some("x")));
     }
 }

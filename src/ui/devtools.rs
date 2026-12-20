@@ -311,14 +311,13 @@ fn elements(all: bool) -> Value {
 }
 
 /// The text fields, by the names `type` takes.
-fn inputs(s: &Shell) -> [(&'static str, &Entity<TextInput>); 7] {
+fn inputs(s: &Shell) -> [(&'static str, &Entity<TextInput>); 6] {
     [
         ("nick", &s.nick),
         ("password", &s.password),
         ("my_nick", &s.my_nick),
         ("server", &s.server),
         ("server_password", &s.server_password),
-        ("h_nick", &s.h_nick),
         ("h_password", &s.h_password),
     ]
 }
@@ -438,15 +437,16 @@ fn state(s: &Shell, window: &Window, cx: &App) -> Value {
         })
         .collect();
     v["fields"] = Value::Object(fields);
+    // Page errors, then each field's own (shown under it until its value changes).
     let errors: serde_json::Map<String, Value> = [
         ("watch", &s.error),
         ("host", &s.h_error),
-        ("settings", &s.s_error),
         ("ffmpeg", &s.f_error),
         ("remove", &s.remove_error),
     ]
     .into_iter()
     .filter_map(|(k, e)| e.as_ref().map(|e| (k.to_string(), json!(e))))
+    .chain(inputs(s).into_iter().filter_map(|(n, i)| i.read(cx).error().map(|e| (n.to_string(), json!(e)))))
     .collect();
     v["errors"] = Value::Object(errors);
     v["host_options"] = json!({

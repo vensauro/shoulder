@@ -56,26 +56,43 @@ Left for later:
 - Keep the "apps on this screen" list current while live, so apps opened later are included. Today it's fixed when you go live; doing this needs the host to update its capture list.
 - Small previews of each screen and window, instead of the plain tiles and rows.
 
-## Proposals (not done: bigger, or not verifiable without going live)
+## Third pass: the proposals, done
+
+These were the proposals P1–P9 of the earlier passes. Each row says what it was.
+
+| # | Was | Where | Issue | Heuristic | Sev | Fix |
+|---|-----|-------|-------|-----------|-----|-----|
+| 18 | P1 | Host tab | At 1280×760 the Go live button was below the fold, under share, sound, camera and the drawer. | Hick's Law; 8 Minimalist design | 3 | Go live is pinned to the bottom of the window on the Host tab, in a bar that sums up the choices ("Sharing Screen 1 · Ctrl+Enter", "Sound: Only apps on Screen 1"). Errors about the choices show on that bar, next to the button. The choices themselves stay open above: they were already few after the second pass, and a summary that opens on click would hide the "Suggested" marks. |
+| 19 | P2 | Nicks | Two nicks (watching and hosting) for what most people see as one. | 4 Consistency; Hick's Law | 2 | One "Your nick", in Settings and on the Host tab (the same field). Config: a new `nick`; when it's missing, the old `host_nick` is used (it owns the server claim in `host_tokens`), then `viewer_nick`. Saving writes all three, so an older version still works. The CLI (`shoulder host`, `shoulder watch`) uses the same nick. |
+| 20 | P3 | Live screen | A fixed 500 + 48 + 480 px row: below ~1030 px wide the preview was cut off, and nothing scrolled. | 7 Flexibility | 2 | The two columns wrap: the preview goes under the status when the window is narrow, it keeps a 16:9 shape at any width, and the page scrolls. The buttons row wraps too. |
+| 21 | P4 | Errors | Errors stayed up after the field was corrected, and showed above the button, away from their field. | 1 Visibility; 9 Recover from errors | 2 | Errors about a field (nick, password, server address) show right under it, with a red border, and go away as soon as its value changes. A wrong or missing stream password, found when connecting, goes under the Password field. Errors about the rest (sound, window, device) stay with their button. |
+| 22 | P5 | Saved server | A saved address that didn't parse was dropped silently; Watch then asked for a server as if none had been set. | 9 Recover from errors | 1 | The address stays as typed. Settings shows why it can't be read under the field, and the Watch and Host server line says "can't be read". |
+| 23 | P6 | Keyboard | Tab only cycled the text fields; chips, tabs and buttons couldn't be reached from the keyboard. | 7 Flexibility (accessibility) | 2 | Tab and Shift+Tab go through every field, tab, chip, row and button in reading order, with a ring on the one the keyboard is on (only when using the keyboard). Space or Enter presses it. Ctrl+1/2/3 (⌘ on macOS) open Watch, Host and Settings. |
+| 24 | P7 | Watching volume | Ten bars 11 px wide, 24 px tall: hard to hit. | 7 Flexibility (Fitts's Law) | 1 | The bars are 14 × 32 px with no gap between them, so the whole control is one target, and dragging along it sets the volume. The scroll wheel and ↑/↓ still work. |
+| 25 | P8 | Host: Enter | Enter in "Stream password" went live straight away. | 5 Error prevention | 1 | On the Host tab Enter moves to the next field. Ctrl+Enter (⌘ Enter), or the button, goes live, and the bar says so. |
+| – | P9 | Sound hint | "♪ = playing now" was explained even with no ♪ shown. | 8 Minimalist design | 1 | Already done in fix 15. |
+
+Checked in the app through devtools: the pinned bar at 1280 × 760 and at 520 × 600; Tab reaching Change and the share tiles, with the ring; Space picking Screen 2 and Enter opening Window; Enter in "Stream password" moving to the nick field; Ctrl+1 and Ctrl+3; the nick error under its field, cleared by typing; an unreadable saved address on Watch, in Settings, and still flagged after Esc; one nick ("ivens", from the old host nick) on Watch, Host and Settings; the bigger volume bars, by clicking one. The config change has a unit test.
+
+Not checked:
+- The live screen layout, since going live was out of bounds.
+- Dragging along the volume (devtools clicks are a press and a release).
+- The nick error on Go live: clicking Go live was blocked, though validation stops it before anything starts.
+
+## Proposals (not done)
 
 | # | Where | Issue | Heuristic | Sev | Proposal |
 |---|-------|-------|-----------|-----|----------|
-| P1 | Host tab | At the default 1280×760 the Go live button is below the fold, under capture (4 choices), sound (4 + an app list), camera (5+) and the drawer. First-time hosts see a wall of chips. | Hick's Law; 8 Minimalist design | 3 | Keep nick, password and Go live up top; show each section as a one-line summary ("Sound: all except Discord, redylive…  Change") that opens on click, like the quality drawer already does. Or keep the Go live bar pinned to the bottom of the window. |
-| P2 | Nicks | Two nicks (watching / hosting) are one concept to most people. | 4 Consistency; Hick's Law | 2 | One "Your nick" in Settings used for both; the Host tab shows it with "Change". Needs a config migration (`viewer_nick` / `host_nick`). |
-| P3 | Live screen | A fixed 500 + 48 + 480 px row: below ~1030 px wide the preview is cut off, and the column doesn't scroll. | 7 Flexibility | 2 | Let the two columns wrap and the page scroll. Not done because it can't be checked here without going live. |
-| P4 | Error lines | Errors stay after the input is corrected (e.g. the server error stays up while you retype the address), and they show above the button, away from the field they're about, pushing the button down. | 1 Visibility; 9 Recover from errors | 2 | Clear an error when its field changes (needs a change event from `TextInput`), and put field errors right under their field with a red border. |
-| P5 | Saved server that doesn't parse | A bad saved address is dropped silently, and Watch then says "First, the server your friends use." as if none was ever set. | 9 Recover from errors | 1 | Keep the bad text in the field and show the parse error. |
-| P6 | Keyboard | Tab only cycles the text fields; chips, tabs and buttons can't be reached or pressed from the keyboard. | 7 Flexibility (accessibility) | 2 | Focus rings and Tab/Space on chips and buttons; Ctrl+1/2/3 for the tabs. |
-| P7 | Watching volume | The volume control is ten bars 11 px wide each: hard to hit (Fitts's Law). | 7 Flexibility | 1 | Bigger hit area for the whole control (click/drag along it); the scroll wheel and ↑/↓ already work. |
-| P8 | Host: Enter goes live | On the Host tab the cursor starts in "Stream password", and Enter there starts streaming the screen straight away. That's quick, but easy to hit while tabbing through. | 5 Error prevention | 1 | Fine to keep; or make Enter only go live from the nick or password field after it was typed in this visit. |
-| P9 | Sound hint | "♪ = playing now" is explained even when no app has the ♪; the hint is two lines of small text under the chips. | 8 Minimalist design | 1 | Show the ♪ explanation only when one is shown; shorten the rest. |
 | P10 | Help | There's no in-app help beyond hints (e.g. what a server is, how a friend gets started). | 10 Help and documentation | 1 | A "How does this work?" link to a short page on the release site, from the Watch tab's empty state. |
 
 ## Files
 
-- `src/ui/mod.rs`: fixes 1–17.
+- `src/ui/mod.rs`: fixes 1–25.
 - `src/ui/text_input.rs`: `TextInput::set_text`, to put the saved values back (fix 1).
 - `src/win.rs`: `window_monitor`, which screen a window is on (fix 13).
 - `src/win.rs`: `mic_apps`, the apps recording the default microphone now; `session_pids` takes the device direction (fix 17).
 - `src/audio.rs`: `mic_apps`, empty outside Windows (fix 17).
 - `src/config.rs`: `host_voice_kept` and `host_voice_added` (fix 17).
+- `src/ui/text_input.rs`: fields are Tab stops, and carry an error that clears when their value changes (fixes 21–23).
+- `src/config.rs`: `nick`, `nick()` and `set_nick()`, reading the old `host_nick` / `viewer_nick` (fix 19); `src/host.rs` and `src/main.rs` use them.
+- `src/ui/devtools.rs` and `tools/devtools-mcp`: no `h_nick` field any more; field errors show in the snapshot's `errors` (fix 21).

@@ -34,6 +34,8 @@ use gpui::{
     WindowDecorations, WindowOptions,
 };
 use gpui_platform::application;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -44,7 +46,7 @@ actions!(
     shoulder,
     [
         Submit, Back, ToggleFullscreen, FocusNext, Quit, ToggleMute, VolumeUp, VolumeDown, TogglePause, ToggleStats,
-        ToggleCamera
+        ToggleCamera, FocusPrev, ShowWatch, ShowHost, ShowSettings, GoLive
     ]
 );
 
@@ -148,6 +150,11 @@ pub fn run(launch: Launch) -> Result<()> {
         cx.bind_keys([
             KeyBinding::new("enter", Submit, Some("Home")),
             KeyBinding::new("tab", FocusNext, Some("Home")),
+            KeyBinding::new("shift-tab", FocusPrev, Some("Home")),
+            KeyBinding::new(concat!(MOD!(), "-1"), ShowWatch, Some("Home")),
+            KeyBinding::new(concat!(MOD!(), "-2"), ShowHost, Some("Home")),
+            KeyBinding::new(concat!(MOD!(), "-3"), ShowSettings, Some("Home")),
+            KeyBinding::new(concat!(MOD!(), "-enter"), GoLive, Some("Home")),
             KeyBinding::new("escape", Back, Some("Watching")),
             KeyBinding::new("escape", Back, Some("Home")),
             KeyBinding::new("f11", ToggleFullscreen, None),
@@ -336,11 +343,10 @@ struct Shell {
     password: Entity<TextInput>,
     error: Option<SharedString>,
     watching: Option<Watching>,
-    // Shared, edited in Settings
+    // Shared: the one nick (Settings and the Host tab), and the server (Settings)
     my_nick: Entity<TextInput>,
     server: Entity<TextInput>,
     // Host tab
-    h_nick: Entity<TextInput>,
     h_password: Entity<TextInput>,
     // Settings
     server_password: Entity<TextInput>,
@@ -349,7 +355,6 @@ struct Shell {
     /// Settings' fields as they were on opening it (nick, server, server
     /// password): leaving without saving puts them back.
     settings_before: Option<(String, String, String)>,
-    s_error: Option<SharedString>,
     /// Why deleting the downloaded ffmpeg failed.
     #[cfg_attr(not(windows), allow(dead_code))]
     f_error: Option<SharedString>,
@@ -411,20 +416,14 @@ struct Shell {
 impl Shell {
     fn new(mut launch: Launch, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = Config::load();
+        // One that can't be read stays as typed, and says so (`check_server`).
         let saved_server = cfg
             .default_server()
-            .and_then(|s| Server::parse(&s).ok())
-            .map(|s| s.display())
+            .map(|s| Server::parse(&s).map(|p| p.display()).unwrap_or(s))
             .unwrap_or_default();
         let server = launch.watch.as_ref().map(|w| w.server.display()).unwrap_or(saved_server.clone());
         let nick = cfg.last_watched.clone().unwrap_or_default();
-        let h_nick = cfg.host_nick.clone().or_else(crate::host::default_nick).unwrap_or_default();
-        let my_nick = cfg
-            .viewer_nick
-            .clone()
-            .or_else(|| cfg.host_nick.clone())
-            .or_else(crate::host::default_nick)
-            .unwrap_or_default();
+        let my_nick = cfg.nick().or_else(crate::host::default_nick).unwrap_or_default();
         let h_password = cfg.host_password.clone().unwrap_or_default();
         let server_password = cfg.server_passwords.get(&server).cloned().unwrap_or_default();
         let start_fullscreen = launch.fullscreen;
@@ -450,18 +449,16 @@ impl Shell {
             remove_error: None,
             nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens", &nick, false).named("nick")),
             password: cx.new(|cx| TextInput::new(cx, "only if the host set one", "", true).named("password")),
-            my_nick: cx.new(|cx| TextInput::new(cx, "shown when watching", &my_nick, false).named("my_nick")),
+            my_nick: cx.new(|cx| TextInput::new(cx, "what friends type to watch you", &my_nick, false).named("my_nick")),
             server: cx.new(|cx| TextInput::new(cx, "e.g. play.example.com:4433", &server, false).named("server")),
             error: None,
             watching: None,
-            h_nick: cx.new(|cx| TextInput::new(cx, "what friends type", &h_nick, false).named("h_nick")),
             h_password: cx.new(|cx| TextInput::new(cx, "optional", &h_password, true).named("h_password")),
             server_password: cx.new(|cx| {
                 TextInput::new(cx, "only to host, if the server has one", &server_password, true).named("server_password")
             }),
             back_to: Tab::Watch,
             settings_before: None,
-            s_error: None,
             f_error: None,
             quality: cfg.host_quality.unwrap_or_default(),
             sound: cfg.host_sound.clone().unwrap_or_default(),
@@ -511,6 +508,7 @@ impl Shell {
             self.focus_first(window, cx);
         }
         window.set_window_title("shoulder");
+        self.check_server(cx);
         self.check_ffmpeg(cx);
         self.watch_for_updates(cx);
         #[cfg(feature = "devtools")]
@@ -886,7 +884,7 @@ impl Shell {
     fn fields(&self) -> Vec<&Entity<TextInput>> {
         match self.tab {
             Tab::Watch => vec![&self.nick, &self.password],
-            Tab::Host => vec![&self.h_nick, &self.h_password],
+            Tab::Host => vec![&self.my_nick, &self.h_password],
             Tab::Settings => vec![&self.my_nick, &self.server, &self.server_password],
         }
     }
@@ -894,7 +892,7 @@ impl Shell {
     fn focus_first(&self, window: &mut Window, cx: &mut Context<Self>) {
         let target = match self.tab {
             Tab::Watch => &self.nick,
-            Tab::Host if self.h_nick.read(cx).text().is_empty() => &self.h_nick,
+            Tab::Host if self.my_nick.read(cx).text().is_empty() => &self.my_nick,
             Tab::Host => &self.h_password,
             Tab::Settings => &self.my_nick,
         };
@@ -910,10 +908,13 @@ impl Shell {
                     self.server.update(cx, |f, cx| f.set_text(&server, cx));
                     self.server_password.update(cx, |f, cx| f.set_text(&password, cx));
                 }
+                // An address that still can't be read keeps saying so.
+                self.my_nick.update(cx, |f, cx| f.clear_error(cx));
+                self.server.update(cx, |f, cx| f.clear_error(cx));
+                self.check_server(cx);
             }
             if tab == Tab::Settings {
                 self.back_to = self.tab;
-                self.s_error = None;
                 self.settings_before = Some((
                     self.my_nick.read(cx).text(),
                     self.server.read(cx).text(),
@@ -1140,18 +1141,40 @@ impl Shell {
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        let fields = self.fields();
+        let Some(at) = fields.iter().position(|f| f.focus_handle(cx).is_focused(window)) else {
+            // A chip or button has the keyboard: Enter presses it (gpui clicks it).
+            cx.propagate();
+            return;
+        };
         match self.tab {
             Tab::Watch => self.submit_watch(window, cx),
-            Tab::Host => self.go_live(window, cx),
+            // Going live shows the screen to others: Enter only moves to the
+            // next field, and Ctrl+Enter or the button goes live.
+            Tab::Host => {
+                let next = fields[(at + 1) % fields.len()].focus_handle(cx);
+                window.focus(&next, cx);
+            }
             Tab::Settings => self.save_settings(window, cx),
         }
     }
 
-    /// Sends the user to Settings with a reason, e.g. no server yet.
+    /// Marks the server address when it can't be read (e.g. a saved one that
+    /// was edited by hand), instead of acting as if there were none.
+    fn check_server(&mut self, cx: &mut Context<Self>) {
+        let text = self.server.read(cx).text();
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Err(e) = Server::parse(text.trim()) {
+            self.server.update(cx, |f, cx| f.set_error(format!("This address can't be read: {e}"), cx));
+        }
+    }
+
+    /// Sends the user to Settings with a reason about the server address, e.g. none yet.
     fn need_settings(&mut self, why: String, window: &mut Window, cx: &mut Context<Self>) {
         self.set_tab(Tab::Settings, window, cx);
-        self.s_error = Some(why.into());
-        // The address is what needs fixing.
+        self.server.update(cx, |f, cx| f.set_error(why, cx));
         window.focus(&self.server.focus_handle(cx), cx);
         cx.notify();
     }
@@ -1161,22 +1184,20 @@ impl Shell {
         let server = self.server.read(cx).text().trim().to_string();
         let password = self.server_password.read(cx).text();
         if !my_nick.is_empty() && !valid_nick(&my_nick) {
-            self.s_error = Some("Your nick uses 2-32 letters, digits, - or _.".into());
+            self.my_nick.update(cx, |f, cx| f.set_error("Use 2-32 letters, digits, - or _.", cx));
             window.focus(&self.my_nick.focus_handle(cx), cx);
-            cx.notify();
             return;
         }
         if !server.is_empty() {
             if let Err(e) = Server::parse(&server) {
-                self.s_error = Some(format!("{e}").into());
-                cx.notify();
+                self.server.update(cx, |f, cx| f.set_error(format!("{e}"), cx));
+                window.focus(&self.server.focus_handle(cx), cx);
                 return;
             }
         }
         let _ = Config::update(|c| {
-            c.viewer_nick = (!my_nick.is_empty()).then_some(my_nick.clone());
-            if c.host_nick.is_none() && !my_nick.is_empty() {
-                c.host_nick = Some(my_nick);
+            if !my_nick.is_empty() {
+                c.set_nick(Some(my_nick));
             }
             if crate::config::BUILT_IN_SERVER != Some(server.as_str()) {
                 c.server = (!server.is_empty()).then(|| server.clone());
@@ -1209,7 +1230,7 @@ impl Shell {
         let password = self.password.read(cx).text();
         let server_text = self.server.read(cx).text();
         if !valid_nick(&nick) {
-            self.error = Some("Type the host's nick (2-32 letters, digits, - or _).".into());
+            self.nick.update(cx, |f, cx| f.set_error("Type the host's nick: 2-32 letters, digits, - or _.", cx));
             window.focus(&self.nick.focus_handle(cx), cx);
             cx.notify();
             return;
@@ -1312,8 +1333,14 @@ impl Shell {
             }
             Event::State => {
                 match w.watch.shared.state() {
-                    State::NeedPassword => self.stop_watch("This stream has a password. Type it below."),
-                    State::WrongPassword => self.stop_watch("Wrong password."),
+                    State::NeedPassword => {
+                        self.stop_watch("");
+                        self.password.update(cx, |f, cx| f.set_error("This stream has a password: type it here.", cx));
+                    }
+                    State::WrongPassword => {
+                        self.stop_watch("");
+                        self.password.update(cx, |f, cx| f.set_error("Wrong password.", cx));
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -1412,7 +1439,7 @@ impl Shell {
             window.toggle_fullscreen();
             return;
         }
-        let password_error = self.error.is_some();
+        let password_error = self.password.read(cx).error().is_some();
         self.stop_watch("");
         let target = if password_error { &self.password } else { &self.nick };
         window.focus(&target.focus_handle(cx), cx);
@@ -1426,13 +1453,13 @@ impl Shell {
         if self.live.is_some() {
             return;
         }
-        let nick = normalize_nick(&self.h_nick.read(cx).text());
+        let nick = normalize_nick(&self.my_nick.read(cx).text());
         let password = self.h_password.read(cx).text();
         let server_text = self.server.read(cx).text().trim().to_string();
         let server_password = self.server_password.read(cx).text();
         if !valid_nick(&nick) {
-            self.h_error = Some("Pick a nick: 2-32 letters, digits, - or _.".into());
-            window.focus(&self.h_nick.focus_handle(cx), cx);
+            self.my_nick.update(cx, |f, cx| f.set_error("Pick a nick: 2-32 letters, digits, - or _.", cx));
+            window.focus(&self.my_nick.focus_handle(cx), cx);
             cx.notify();
             return;
         }
@@ -1748,10 +1775,32 @@ impl Shell {
         window.toggle_fullscreen();
     }
 
+    /// Tab and Shift+Tab: the fields, chips and buttons, in the order they're drawn.
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
-        let order = self.fields();
-        let i = order.iter().position(|e| e.focus_handle(cx).is_focused(window)).map_or(0, |i| i + 1);
-        window.focus(&order[i % order.len()].focus_handle(cx), cx);
+        window.focus_next(cx);
+    }
+
+    fn focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
+    }
+
+    fn show_watch(&mut self, _: &ShowWatch, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Watch, window, cx);
+    }
+
+    fn show_host(&mut self, _: &ShowHost, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Host, window, cx);
+    }
+
+    fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Settings, window, cx);
+    }
+
+    /// Ctrl+Enter (Cmd+Enter): go live from anywhere on the Host tab.
+    fn go_live_key(&mut self, _: &GoLive, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == Tab::Host {
+            self.go_live(window, cx);
+        }
     }
 
     // ---- Drawing ----
@@ -1760,7 +1809,7 @@ impl Shell {
         window.set_window_title("shoulder");
         // A password problem sends us back here: point at the password field.
         if self.tab == Tab::Watch
-            && self.error.as_deref().is_some_and(|e| e.contains("assword"))
+            && self.password.read(cx).error().is_some()
             && !self.fields().iter().any(|f| f.focus_handle(cx).is_focused(window))
         {
             window.focus(&self.password.focus_handle(cx), cx);
@@ -1791,16 +1840,12 @@ impl Shell {
                 self.render_settings(cx).into_any_element(),
             ),
         };
-        div()
+        let go_live_bar = (self.tab == Tab::Host).then(|| self.render_go_live_bar(cx));
+        let page = div()
             .id("home-scroll")
-            .key_context("Home")
-            .on_action(cx.listener(Self::submit))
-            .on_action(cx.listener(Self::focus_next))
-            .on_action(cx.listener(Self::home_back))
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
             .child(
                 div()
                     .w_full()
@@ -1835,7 +1880,24 @@ impl Shell {
                             .children(self.render_ffmpeg(cx))
                             .child(body),
                     ),
-            )
+            );
+        div()
+            .key_context("Home")
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_prev))
+            .on_action(cx.listener(Self::show_watch))
+            .on_action(cx.listener(Self::show_host))
+            .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::go_live_key))
+            .on_action(cx.listener(Self::home_back))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .child(page)
+            .children(go_live_bar)
     }
 
     fn render_watch_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1843,8 +1905,8 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(field("Host's nick", &self.nick))
-            .child(field("Password", &self.password))
+            .child(field("Host's nick", &self.nick, cx))
+            .child(field("Password", &self.password, cx))
             .child(self.server_line(cx))
             .children(self.error.clone().map(error_line))
             .child(
@@ -1873,22 +1935,28 @@ impl Shell {
             .text_size(px(13.))
             .child(div().text_color(rgb(MUTED)).child("Server:"))
             .child(div().child(shown));
+        if self.server.read(cx).error().is_some() {
+            row = row.child(div().text_color(rgb(ERROR)).child("can't be read").tag("error", "server", "can't be read"));
+        }
         if self.tab == Tab::Watch && !me.is_empty() {
             row = row
                 .child(div().text_color(rgb(FAINT)).child("·"))
                 .child(div().text_color(rgb(MUTED)).child("You:"))
                 .child(div().child(me));
         }
-        row.child(
-            div()
-                .id("change-server")
-                .text_color(rgb(ACCENT_HOVER))
-                .cursor_pointer()
-                .hover(|s| s.underline())
-                .child("Change")
-                .on_click(cx.listener(|this, _, window, cx| this.set_tab(Tab::Settings, window, cx)))
-                .tag("link", "change-server", "Change"),
-        )
+        let change = div()
+            .id("change-server")
+            .px(px(3.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .text_color(rgb(ACCENT_HOVER))
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .child("Change")
+            .on_click(cx.listener(|this, _, window, cx| this.set_tab(Tab::Settings, window, cx)))
+            .tag("link", "change-server", "Change");
+        row.child(keyboard(change, &"change-server".into()))
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1896,15 +1964,14 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(field("Your nick when watching", &self.my_nick))
-            .child(hint("Shown to the host when you join a stream. The nick you host as is on the Host tab."))
-            .child(field("Server address", &self.server))
-            .child(field("Server password", &self.server_password))
+            .child(field("Your nick", &self.my_nick, cx))
+            .child(hint("What friends type to watch you, and what a host sees when you watch."))
+            .child(field("Server address", &self.server, cx))
+            .child(field("Server password", &self.server_password, cx))
             .child(hint(
                 "The address is what the server's owner gave you, like play.example.com:4433. \
                  Server password is only needed to host on it. Leave address empty to host locally.",
             ))
-            .children(self.s_error.clone().map(error_line))
             .child(
                 big_button("save", "Save", ACCENT, ACCENT_HOVER)
                     .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
@@ -2067,12 +2134,14 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(
+            .child(keyboard(
                 div()
                     .id("toggle-quality")
                     .px(px(12.))
                     .py(px(10.))
                     .rounded(px(8.))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .bg(rgb(PANEL))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(0x23232b)))
@@ -2091,7 +2160,8 @@ impl Shell {
                             .text_color(rgb(TEXT))
                             .child(format!("{quality_summary}  {}", if self.show_quality { "▴" } else { "▾" })),
                     ),
-            )
+                &"toggle-quality".into(),
+            ))
             .children(self.show_quality.then(|| {
                 let upload = q.mbps as f64 * 1.0;
                 div()
@@ -2124,8 +2194,8 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(14.))
-                    .child(field("Your nick", &self.h_nick).flex_1())
-                    .child(field("Stream password", &self.h_password).flex_1()),
+                    .child(field("Your nick", &self.my_nick, cx).flex_1())
+                    .child(field("Stream password", &self.h_password, cx).flex_1()),
             )
             .child(self.server_line(cx))
             .children(capture)
@@ -2134,12 +2204,82 @@ impl Shell {
             .child(sound)
             .child(camera)
             .child(quality_drawer)
-            .children(self.h_error.clone().map(error_line))
+            .child(hint("A stream password encrypts the video end-to-end."))
+    }
+
+    /// The Host tab's Go live button, pinned to the bottom of the window so it
+    /// is in reach however long the choices above get; what's wrong sits on it.
+    fn render_go_live_bar(&mut self, cx: &mut Context<Self>) -> Div {
+        let share = if self.pick_device {
+            "a device".to_string()
+        } else if self.pick_window {
+            self.window_id
+                .as_ref()
+                .and_then(|id| self.windows.iter().find(|w| &w.id == id))
+                .map(|w| if w.app.is_empty() { "a window".to_string() } else { app_name(&w.app) })
+                .unwrap_or_else(|| "a window".into())
+        } else if self.screens.len() > 1 {
+            format!("Screen {}", self.monitor + 1)
+        } else {
+            "your screen".into()
+        };
+        let options = self.sound_options();
+        let sound = match self.picked_sound(&options) {
+            Some(i) => options[i].title.clone(),
+            None => match self.sound.mode {
+                SoundMode::Only => format!("Only {}", name_list(&self.sound.only)),
+                _ => format!("Everything except {}", name_list(&self.sound.except)),
+            },
+        };
+        let shortcut = if cfg!(target_os = "macos") { "⌘ Enter" } else { "Ctrl+Enter" };
+        div()
+            .flex_none()
+            .w_full()
+            .px(px(24.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(rgb(0x24242c))
+            .bg(rgb(BG))
+            .flex()
+            .justify_center()
             .child(
-                big_button("go-live", "Go live", LIVE, LIVE_HOVER)
-                    .on_click(cx.listener(|this, _, window, cx| this.go_live(window, cx))),
+                div()
+                    .w_full()
+                    .max_w(px(560.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(self.h_error.clone().map(error_line))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .text_size(px(13.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(6.))
+                                            .child(div().text_color(rgb(TEXT)).child(format!("Sharing {share}")))
+                                            .child(div().text_color(rgb(FAINT)).truncate().child(format!("· {shortcut}"))),
+                                    )
+                                    .child(div().text_color(rgb(FAINT)).truncate().child(format!("Sound: {sound}"))),
+                            )
+                            .child(
+                                div().w(px(180.)).flex_none().child(
+                                    big_button("go-live", "Go live", LIVE, LIVE_HOVER)
+                                        .mt(px(0.))
+                                        .on_click(cx.listener(|this, _, window, cx| this.go_live(window, cx))),
+                                ),
+                            ),
+                    ),
             )
-            .child(hint("Enter to go live · Stream password encrypts video end-to-end"))
     }
 
     /// "Camera": off, or one of the cameras, sent in a corner of the screen.
@@ -2652,8 +2792,8 @@ impl Shell {
         };
         let preview_box = {
             let screen = div()
-                .w(px(480.))
-                .h(px(270.))
+                .w_full()
+                .aspect_ratio(16. / 9.)
                 .rounded(px(10.))
                 .overflow_hidden()
                 .bg(gpui::black())
@@ -2686,7 +2826,8 @@ impl Shell {
             };
             let label = if l.preview.is_some() { "Hide preview" } else { "Show preview" };
             div()
-                .w(px(480.))
+                .w_full()
+                .max_w(px(480.))
                 .flex()
                 .flex_col()
                 .gap(px(12.))
@@ -2722,21 +2863,22 @@ impl Shell {
         };
         #[cfg(not(windows))]
         let pause_hint = "You can minimize this window and play. Press P here to pause. Closing it stops the stream.";
-        div()
-            .key_context("Live")
-            .track_focus(&self.focus)
-            .on_action(cx.listener(Self::toggle_pause))
-            .on_action(cx.listener(Self::toggle_camera))
-            .size_full()
+        // Side by side when the window is wide enough; otherwise the preview
+        // goes under the status, and the page scrolls.
+        let columns = div()
+            .w_full()
+            .min_h_full()
+            .p(px(24.))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_center()
             .gap(px(48.))
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .gap_y(px(28.))
             .child(
                 div()
-                    .w(px(500.))
+                    .w_full()
+                    .max_w(px(500.))
                     .flex()
                     .flex_col()
                     .gap(px(18.))
@@ -2777,6 +2919,7 @@ impl Shell {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(px(12.))
                             .child(
                                 div().flex_1().child(
@@ -2796,7 +2939,18 @@ impl Shell {
                     )
                     .child(hint(pause_hint)),
             )
-            .child(preview_box)
+            .child(preview_box);
+        div()
+            .id("live-scroll")
+            .key_context("Live")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::toggle_pause))
+            .on_action(cx.listener(Self::toggle_camera))
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .child(columns)
     }
 
     fn render_watching(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2986,24 +3140,33 @@ impl Shell {
         let segments: Vec<Stateful<Div>> = (0..10)
             .map(|i| {
                 let on = has_sound && i < level;
+                // Each bar takes a tall, gapless slice, so the whole control
+                // is the target; dragging along it sets the volume too.
+                let set = move |this: &mut Self, cx: &mut Context<Self>| {
+                    this.volume = (i + 1) as f32 / 10.0;
+                    this.muted = false;
+                    this.apply_volume(cx);
+                };
                 div()
                     .id(SharedString::from(format!("vol-{i}")))
                     .h_full()
-                    .px(px(2.))
+                    .w(px(14.))
                     .flex()
-                    .items_end()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .child(
                         div()
-                            .w(px(7.))
-                            .h(px(6. + i as f32 * 1.6))
+                            .w(px(8.))
+                            .h(px(6. + i as f32 * 1.8))
                             .rounded(px(2.))
                             .bg(rgb(if on { ACCENT_HOVER } else { 0x3a3a46 })),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.volume = (i + 1) as f32 / 10.0;
-                        this.muted = false;
-                        this.apply_volume(cx);
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| set(this, cx)))
+                    .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            set(this, cx);
+                        }
                     }))
                     .tag("button", format!("vol-{i}"), format!("Volume {}%", (i + 1) * 10))
             })
@@ -3017,7 +3180,7 @@ impl Shell {
                     bar_button("mute", if self.muted { "Unmute (M)" } else { "Mute (M)" }, self.muted)
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(&ToggleMute, window, cx))),
                 )
-                .child(div().id("volume").h(px(24.)).flex().children(segments).on_scroll(cx.listener(
+                .child(div().id("volume").h(px(32.)).flex().children(segments).on_scroll(cx.listener(
                     |this, e: &ScrollEvent, _, cx| {
                         let dy = e.delta.pixel_delta(px(20.)).y;
                         this.change_volume(if dy > px(0.) { 0.05 } else { -0.05 }, cx);
@@ -3168,8 +3331,12 @@ const TILE_H: f32 = 56.;
 fn capture_tile(id: SharedString, big: impl Into<SharedString>, caption: String, w: f32, on: bool) -> Stateful<Div> {
     let big = big.into();
     let said = format!("{big} · {caption}");
-    div()
+    let el = div()
         .id(id.clone())
+        .p(px(2.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .flex()
         .flex_col()
         .items_center()
@@ -3193,13 +3360,14 @@ fn capture_tile(id: SharedString, big: impl Into<SharedString>, caption: String,
                 .child(big),
         )
         .child(div().text_size(px(12.)).text_color(rgb(if on { TEXT } else { FAINT })).child(caption))
-        .tag("chip", id, said)
+        .tag("chip", id.clone(), said);
+    keyboard(el, &id)
 }
 
 /// A row to pick one of a list: a round mark, a title and a line under it.
 fn option_row(id: SharedString, title: String, detail: String, on: bool, suggested: bool) -> Stateful<Div> {
     let said = if detail.is_empty() { title.clone() } else { format!("{title} — {detail}") };
-    div()
+    let el = div()
         .id(id.clone())
         .flex()
         .items_center()
@@ -3246,13 +3414,16 @@ fn option_row(id: SharedString, title: String, detail: String, on: bool, suggest
                 .text_color(rgb(ACCENT_HOVER))
                 .child("Suggested")
         }))
-        .tag("chip", id, said)
+        .tag("chip", id.clone(), said);
+    keyboard(el, &id)
 }
 
 /// A small button on the watching controls; `on` draws it highlighted.
 fn bar_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
-    div()
+    let el = div()
         .id(id)
+        .border_1()
+        .border_color(gpui::transparent_black())
         .px(px(12.))
         .py(px(6.))
         .rounded(px(7.))
@@ -3261,7 +3432,8 @@ fn bar_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> 
         .bg(rgb(if on { 0x2a2550 } else { 0x24242c }))
         .hover(|s| s.bg(rgb(0x34343e)))
         .child(label)
-        .tag("button", id, label)
+        .tag("button", id, label);
+    keyboard(el, &SharedString::from(id))
 }
 
 /// Fills its parent without drawing anything, and tells the decoder how many
@@ -3293,13 +3465,17 @@ fn encoder_label(e: &str) -> &str {
     }
 }
 
-fn field(label: &'static str, input: &Entity<TextInput>) -> Div {
+/// A labeled text field, with its error (if any) right under it.
+fn field(label: &'static str, input: &Entity<TextInput>, cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(px(6.))
         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(label).tag("text", "", label))
         .child(input.clone())
+        .children(input.read(cx).error().map(|e| {
+            div().text_size(px(13.)).text_color(rgb(ERROR)).child(e.clone()).tag("error", input.read(cx).name(), e)
+        }))
 }
 
 /// Shows the diagnostic logs in the file manager, this run's file selected where possible.
@@ -3353,9 +3529,38 @@ fn stat(label: &'static str, value: String) -> Div {
         .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(label))
 }
 
+// ---- Keyboard ----
+
+thread_local! {
+    /// Focus handles for the clickable elements, by element id, so Tab reaches
+    /// them and Enter or Space presses them (gpui clicks a focused element).
+    /// `Shell::render` keeps some spare ones, since the element helpers can't
+    /// make them.
+    static FOCUS: RefCell<(HashMap<SharedString, FocusHandle>, Vec<FocusHandle>)> = RefCell::default();
+}
+
+const FOCUS_RING: u32 = 0xc9c2ff;
+
+/// Makes a clickable element a Tab stop, with a ring while the keyboard is on it.
+fn keyboard(el: Stateful<Div>, id: &SharedString) -> Stateful<Div> {
+    let handle = FOCUS.with_borrow_mut(|(by_id, spare)| {
+        by_id.get(id).cloned().or_else(|| {
+            let h = spare.pop()?;
+            by_id.insert(id.clone(), h.clone());
+            Some(h)
+        })
+    });
+    match handle {
+        Some(h) => el.track_focus(&h.tab_stop(true)).focus_visible(|s| s.border_color(rgb(FOCUS_RING))),
+        None => el,
+    }
+}
+
 fn big_button(id: &'static str, label: &'static str, bg: u32, hover: u32) -> Stateful<Div> {
-    div()
+    let el = div()
         .id(id)
+        .border_1()
+        .border_color(gpui::transparent_black())
         .mt(px(4.))
         .h(px(44.))
         .flex()
@@ -3368,12 +3573,15 @@ fn big_button(id: &'static str, label: &'static str, bg: u32, hover: u32) -> Sta
         .text_size(px(16.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(label)
-        .tag("button", id, label)
+        .tag("button", id, label);
+    keyboard(el, &SharedString::from(id))
 }
 
 fn tab_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
-    div()
+    let el = div()
         .id(id)
+        .border_1()
+        .border_color(gpui::transparent_black())
         .px(px(16.))
         .py(px(6.))
         .rounded(px(7.))
@@ -3382,12 +3590,13 @@ fn tab_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> 
         .when(on, |d| d.bg(rgb(0x2e2e38)).text_color(rgb(TEXT)))
         .when(!on, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
         .child(label)
-        .tag("tab", id, label)
+        .tag("tab", id, label);
+    keyboard(el, &SharedString::from(id))
 }
 
 fn chip(id: SharedString, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     let label = label.into();
-    div()
+    let el = div()
         .id(id.clone())
         .px(px(12.))
         .py(px(6.))
@@ -3403,7 +3612,8 @@ fn chip(id: SharedString, label: impl Into<SharedString>, on: bool) -> Stateful<
                 .hover(|s| s.text_color(rgb(TEXT)))
         })
         .child(label.clone())
-        .tag("chip", id, label)
+        .tag("chip", id.clone(), label);
+    keyboard(el, &id)
 }
 
 fn group<const N: usize>(label: &'static str, chips: [Stateful<Div>; N]) -> Div {
@@ -3434,6 +3644,12 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "devtools")]
         devtools::begin_frame();
+        // Spare focus handles for the clickable elements drawn this frame (see `keyboard`).
+        FOCUS.with_borrow_mut(|(_, spare)| {
+            while spare.len() < 32 {
+                spare.push(cx.focus_handle());
+            }
+        });
         let page = if self.watching.is_some() {
             self.render_watching(window, cx).into_any_element()
         } else if self.live.is_some() {
