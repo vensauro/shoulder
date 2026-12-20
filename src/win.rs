@@ -657,3 +657,111 @@ pub fn windows() -> Vec<(String, String, String)> {
     }
     list
 }
+
+/// A small picture for the Host tab's Share choices: BGRA, top row first.
+pub struct Thumb {
+    pub w: u32,
+    pub h: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// The size `(w, h)` fits in `max` keeping its shape.
+fn fit(w: i32, h: i32, max: (u32, u32)) -> (i32, i32) {
+    let s = (max.0 as f32 / w as f32).min(max.1 as f32 / h as f32).min(1.0);
+    (((w as f32 * s).round() as i32).max(1), ((h as f32 * s).round() as i32).max(1))
+}
+
+/// Scales `src`'s `(x, y, w, h)` into a new picture at most `max` big.
+unsafe fn shrink(
+    src: windows::Win32::Graphics::Gdi::HDC,
+    (x, y, w, h): (i32, i32, i32, i32),
+    max: (u32, u32),
+) -> Option<Thumb> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, SelectObject, SetBrushOrgEx,
+        SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+    };
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (tw, th) = fit(w, h, max);
+    let mut bgra = vec![0u8; (tw * th * 4) as usize];
+    unsafe {
+        let mem = CreateCompatibleDC(Some(src));
+        let bmp = CreateCompatibleBitmap(src, tw, th);
+        let old = SelectObject(mem, bmp.into());
+        SetStretchBltMode(mem, HALFTONE);
+        let _ = SetBrushOrgEx(mem, 0, 0, None);
+        let copied = StretchBlt(mem, 0, 0, tw, th, Some(src), x, y, w, h, SRCCOPY).as_bool();
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: tw,
+                biHeight: -th,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rows = GetDIBits(mem, bmp, 0, th as u32, Some(bgra.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        if !copied || rows == 0 {
+            return None;
+        }
+    }
+    for p in bgra.chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    Some(Thumb { w: tw as u32, h: th as u32, bgra })
+}
+
+/// A small picture of a screen (its `Monitor::handle`).
+pub fn screen_thumb(handle: u64, max: (u32, u32)) -> Option<Thumb> {
+    use windows::Win32::Graphics::Gdi::{GetDC, GetMonitorInfoW, ReleaseDC, HMONITOR, MONITORINFO};
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(HMONITOR(handle as usize as *mut _), &mut info) }.as_bool() {
+        return None;
+    }
+    let r = info.rcMonitor;
+    unsafe {
+        let screen = GetDC(None);
+        let t = shrink(screen, (r.left, r.top, r.right - r.left, r.bottom - r.top), max);
+        ReleaseDC(None, screen);
+        t
+    }
+}
+
+/// A small picture of a window (`hwnd=0x…`), what it draws with DirectX too.
+pub fn window_thumb(id: &str, max: (u32, u32)) -> Option<Thumb> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    };
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS, PW_CLIENTONLY};
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    let hwnd = HWND(usize::from_str_radix(id.strip_prefix("hwnd=0x")?, 16).ok()? as *mut _);
+    let mut r = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut r) }.ok()?;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 1 || h <= 1 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(Some(hwnd));
+        let full = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(full, bmp.into());
+        let printed = PrintWindow(hwnd, full, PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT)).as_bool();
+        let t = if printed { shrink(full, (0, 0, w, h), max) } else { None };
+        SelectObject(full, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(full);
+        ReleaseDC(Some(hwnd), screen);
+        t
+    }
+}

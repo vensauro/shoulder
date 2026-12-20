@@ -46,6 +46,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             masked,
+            revealed: false,
             name: "",
             error: None,
         }
@@ -119,6 +120,8 @@ actions!(
 
 pub struct TextInput {
     masked: bool,
+    /// A masked field shows what was typed (its Show button was pressed).
+    revealed: bool,
     /// What the devtools control port calls it.
     name: &'static str,
     focus_handle: FocusHandle,
@@ -611,7 +614,7 @@ impl Element for TextElement {
 
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), hsla(0., 0., 1., 0.3))
-        } else if input.masked {
+        } else if input.masked && !input.revealed {
             ("*".repeat(content.len()).into(), style.color)
         } else {
             (content, style.color)
@@ -666,7 +669,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    gpui::blue(),
+                    rgb(0xd6d0ff),
                 )),
             )
         } else {
@@ -781,7 +784,29 @@ impl Render for TextInput {
                     } else {
                         rgb(0x3a3a44)
                     })
-                    .child(TextElement { input: cx.entity() }),
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().overflow_hidden().child(TextElement { input: cx.entity() }))
+                    .children((self.masked && !self.content.is_empty()).then(|| {
+                        let label = if self.revealed { "Hide" } else { "Show" };
+                        div()
+                            .id("reveal")
+                            .flex_none()
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .text_size(px(13.))
+                            .text_color(rgb(super::MUTED))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(0xf2f2f2)).bg(rgb(0x2e2e36)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.revealed = !this.revealed;
+                                cx.notify();
+                            }))
+                            .child(label)
+                            .tag("button", format!("{}-reveal", self.name), label)
+                    })),
             )
             .tag("input", self.name, self.placeholder.clone())
     }

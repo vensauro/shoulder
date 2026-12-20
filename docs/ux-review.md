@@ -79,11 +79,31 @@ Not checked:
 - Dragging along the volume (devtools clicks are a press and a release).
 - The nick error on Go live: clicking Go live was blocked, though validation stops it before anything starts.
 
+## Fourth pass: layout, and widgets that save clicks
+
+| # | Where | Issue | Heuristic | Sev | Fix |
+|---|-------|-------|-----------|-----|-----|
+| 26 | Every tab | The logo and tabs moved when switching tabs: centred up and down on Watch, at the top on Host and Settings, and Host was wider (560 vs 460 px), so the tabs moved sideways under the mouse. | 4 Consistency | 2 | One page width (960 px) for every tab, and the header always at the top. |
+| 27 | Every tab | Everything was one narrow column: wide windows were mostly empty and Host had to scroll. | 8 Aesthetic design; 7 Flexibility | 2 | Two columns that stack below about 712 px: Host has who you are, Share, Camera and Quality on the left and Sound on the right; Settings has a "You and the server" card (with Save) and a "This app" card (ffmpeg, version, logs, remove), so it's clear which sections wait for Save. |
+| 28 | Watch | Nothing explained how to start (P10), and the right half was empty. | 10 Help and documentation | 1 | A "How it works" card in three steps beside the form. |
+| 29 | Watch | The host's nick had to be typed again every time. | 7 Flexibility and efficiency; 6 Recognition over recall | 2 | "Recent": the last 5 hosts as chips under the nick field. One click watches; × forgets one. Config `recent_watched`, read from the old `last_watched` too. |
+| 30 | Host → Sound | Every choice took two lines. | Hick's Law; 8 Minimalist design | 1 | Unpicked choices take one line, with the detail beside the title. The picked one keeps its detail on a line of its own. |
+| 31 | Host → Camera | Five cameras made two rows of chips. | 8 Minimalist design | 1 | One line saying which camera (or Off), which opens into the list, with Refresh beside the heading. |
+| 32 | Live | The host saw only a number, and a "joined" line for 8 s. | 1 Visibility of system status | 2 | "Watching": each friend's nick, lit up for a moment when they join, with an amber "slow connection" mark when the relay had to skip video for them (`Struggling`, new `HostEvent::Struggling`). "+N more" covers friends who were already there after a reconnect. |
+| 33 | Text fields | The caret was dark blue on a dark field. | 1 Visibility | 1 | A light caret. |
+| 34 | Password fields | There was no way to check what was typed. | 5 Error prevention | 1 | A Show / Hide button in masked fields that have text. |
+| 35 | Host → Share | Screens and windows were plain boxes and text rows. | 6 Recognition over recall | 2 | Pictures of each screen in its tile, and of each window in its row (and in the Window tile once one is picked), taken again every 4 s while the Host tab shows. Windows only (`win::screen_thumb`, `win::window_thumb`). |
+
+| 36 | Watching → Esc | A viewer who left stayed connected until the connection timed out (about 18 s): the host still counted them, and the relay, seeing them stop reading, reported them as struggling. Fix 32 made this show as "slow connection" on someone who had gone. | 1 Visibility of system status | 2 | Stopping a watch closes the connection, giving the close up to 150 ms to go out, so the host sees "*nick* left" at once (`src/viewer.rs`). |
+
+Checked in the app through devtools: the three tabs at 1280 × 760 and at 600 × 760 (the columns stack), the camera list, Show / Hide, the screen and window pictures. Then live on this PC, with two copies of the app each using its own settings folder (`SHOULDER_DATA`), one hosting with no server and one watching 127.0.0.1: the Watching list with the viewer lit up on joining; the preview left out of it; "friend1 left" within 1.5 s of Esc after fix 36, where before it took 18 s and showed a false "slow connection" first; Recent ordering, one click on a chip watching, and × forgetting a host. The recent-host list also has a unit test.
+
+Not checked:
+- "slow connection" for a viewer whose network really is too slow (only the false alarm from fix 36 was seen).
+
 ## Proposals (not done)
 
-| # | Where | Issue | Heuristic | Sev | Proposal |
-|---|-------|-------|-----------|-----|----------|
-| P10 | Help | There's no in-app help beyond hints (e.g. what a server is, how a friend gets started). | 10 Help and documentation | 1 | A "How does this work?" link to a short page on the release site, from the Watch tab's empty state. |
+None open. P10 became fix 28.
 
 ## Files
 

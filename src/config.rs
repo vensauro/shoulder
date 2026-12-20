@@ -35,6 +35,10 @@ pub struct Config {
     pub viewer_nick: Option<String>,
     #[serde(default)]
     pub last_watched: Option<String>,
+    /// Hosts watched lately, newest first (at most `RECENT_MAX`), for the
+    /// Watch tab's one-click list.
+    #[serde(default)]
+    pub recent_watched: Vec<String>,
     /// Lets the Wayland portal skip its dialog next time.
     #[serde(default)]
     pub portal_restore_token: Option<String>,
@@ -161,7 +165,40 @@ impl Config {
     pub fn default_server(&self) -> Option<String> {
         self.server.clone().or(BUILT_IN_SERVER.map(String::from))
     }
+
+    /// Hosts watched lately, newest first; from before this list, the last one.
+    pub fn recent(&self) -> Vec<String> {
+        if self.recent_watched.is_empty() {
+            self.last_watched.iter().cloned().collect()
+        } else {
+            self.recent_watched.clone()
+        }
+    }
+
+    /// `nick` was just watched: first in the list, once, the oldest dropped.
+    pub fn watched(&mut self, nick: &str) {
+        let mut list = self.recent();
+        list.retain(|n| n != nick);
+        list.insert(0, nick.to_string());
+        list.truncate(RECENT_MAX);
+        self.recent_watched = list;
+        self.last_watched = Some(nick.to_string());
+    }
+
+    /// Takes `nick` off the recent list.
+    pub fn forget_watched(&mut self, nick: &str) {
+        let mut list = self.recent();
+        list.retain(|n| n != nick);
+        self.recent_watched = list;
+        // Or it would come back from there when the list is empty.
+        if self.last_watched.as_deref() == Some(nick) {
+            self.last_watched = None;
+        }
+    }
 }
+
+/// How many recent hosts the Watch tab offers.
+pub const RECENT_MAX: usize = 5;
 
 /// A server as typed: `host`, `host:port`, or a `shoulder://host:port/#fp=…` link.
 #[derive(Clone, Debug)]
@@ -267,5 +304,22 @@ mod tests {
         assert_eq!(c.nick().as_deref(), Some("new"));
         c.set_nick(Some("x".into()));
         assert_eq!((c.host_nick.as_deref(), c.viewer_nick.as_deref()), (Some("x"), Some("x")));
+    }
+
+    #[test]
+    fn recent_hosts() {
+        let mut c: Config = serde_json::from_str(r#"{"last_watched":"ana"}"#).unwrap();
+        assert_eq!(c.recent(), vec!["ana"]);
+        for n in ["bob", "cy", "ana", "dee", "eve", "fay"] {
+            c.watched(n);
+        }
+        assert_eq!(c.recent(), vec!["fay", "eve", "dee", "ana", "cy"]);
+        c.forget_watched("dee");
+        assert_eq!(c.recent(), vec!["fay", "eve", "ana", "cy"]);
+        assert_eq!(c.last_watched.as_deref(), Some("fay"));
+        for n in ["fay", "eve", "ana", "cy"] {
+            c.forget_watched(n);
+        }
+        assert!(c.recent().is_empty());
     }
 }

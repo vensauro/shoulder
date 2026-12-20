@@ -78,6 +78,8 @@ windows = { version = "0.61", optional = true, features = [
     "Win32_Security",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    # PrintWindow: the Host tab's window previews.
+    "Win32_Storage_Xps",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]

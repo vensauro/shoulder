@@ -60,6 +60,13 @@ const LIVE: u32 = 0xe5484d;
 const LIVE_HOVER: u32 = 0xf05a5f;
 const PANEL: u32 = 0x1c1c22;
 const ERROR: u32 = 0xff7a7a;
+/// A card on a page (Settings' sections, the Watch tab's help).
+const CARD: u32 = 0x18181d;
+const CARD_BORDER: u32 = 0x26262e;
+/// How wide the Watch, Host and Settings pages get: two columns side by side.
+const PAGE_W: f32 = 960.;
+/// Below this a column doesn't fit beside another, and they stack.
+const COLUMN_MIN_W: f32 = 340.;
 
 /// Labels an element for the devtools control port (see `devtools`): its
 /// kind (button, chip, text…), an id to click it by, and what it says.
@@ -324,6 +331,10 @@ struct Live {
     mbps: f64,
     slow_at: Option<Instant>,
     viewer_notice: Option<(Instant, String)>,
+    /// Who's watching (their nicks, in the order they came; the preview left out).
+    watchers: Vec<(String, Instant)>,
+    /// Friends whose connection couldn't carry the stream lately, and when.
+    lagging: HashMap<String, Instant>,
     /// When the capture last had to be restarted, and why.
     restarted: Option<(Instant, String)>,
     started: Instant,
@@ -367,6 +378,8 @@ struct Shell {
     password: Entity<TextInput>,
     error: Option<SharedString>,
     watching: Option<Watching>,
+    /// Hosts watched lately, newest first (`Config::recent`).
+    recent: Vec<String>,
     // Shared: the one nick (Settings and the Host tab), and the server (Settings)
     my_nick: Entity<TextInput>,
     server: Entity<TextInput>,
@@ -414,6 +427,13 @@ struct Shell {
     cameras: Option<Vec<Camera>>,
     camera: Option<String>,
     _cameras_task: Option<Task<()>>,
+    /// Host: the camera list is open (closed, it's one line saying which).
+    camera_open: bool,
+    /// Host: small pictures of the screens (`screen-N`) and windows (their id),
+    /// taken again every few seconds while the tab is open (Windows only).
+    thumbs: HashMap<String, Arc<RenderImage>>,
+    thumbs_stale: Vec<Arc<RenderImage>>,
+    _thumbs_task: Option<Task<()>>,
     /// "Device…": send a camera-like device (OBS, a capture card) instead of the screen.
     pick_device: bool,
     device: Option<String>,
@@ -487,6 +507,7 @@ impl Shell {
             server: cx.new(|cx| TextInput::new(cx, "e.g. play.example.com:4433", &server, false).named("server")),
             error: None,
             watching: None,
+            recent: cfg.recent(),
             h_password: cx.new(|cx| TextInput::new(cx, "optional", &h_password, true).named("h_password")),
             server_password: cx.new(|cx| {
                 TextInput::new(cx, "only to host, if the server has one", &server_password, true).named("server_password")
@@ -513,6 +534,10 @@ impl Shell {
             cameras: None,
             camera: cfg.host_camera.clone(),
             _cameras_task: None,
+            camera_open: false,
+            thumbs: HashMap::new(),
+            thumbs_stale: Vec::new(),
+            _thumbs_task: None,
             pick_device: false,
             device: cfg.host_device.clone(),
             cam_hidden: cfg.watch_cam_hidden,
@@ -689,7 +714,6 @@ impl Shell {
     /// after showing exactly what that is.
     fn render_remove_settings(&self, cx: &mut Context<Self>) -> Div {
         let section = div()
-            .mt(px(14.))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -799,7 +823,6 @@ impl Shell {
                 .on_click(move |_, _, cx| cx.open_url(&crate::update::page(tag.as_deref()))),
         );
         div()
-            .mt(px(14.))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -965,10 +988,56 @@ impl Shell {
             if tab == Tab::Host {
                 self.refresh_devices();
                 self.refresh_cameras(cx);
+                self.watch_thumbs(cx);
+            } else {
+                self._thumbs_task = None;
             }
             self.focus_first(window, cx);
             cx.notify();
         }
+    }
+
+    /// Takes pictures of the screens and windows now, then every few seconds
+    /// while the Host tab shows (and nothing is live or watched).
+    fn watch_thumbs(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(windows) {
+            return;
+        }
+        self._thumbs_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                // Another tab: stop. Live or watching: the Host tab isn't showing, wait.
+                let Ok(Some(what)) = this.update(cx, |this, _| {
+                    (this.tab == Tab::Host).then(|| {
+                        (this.live.is_none() && this.watching.is_none()).then(|| {
+                            (
+                                this.screens.iter().map(|s| s.index).collect::<Vec<_>>(),
+                                this.windows.iter().map(|w| w.id.clone()).collect::<Vec<_>>(),
+                            )
+                        })
+                    })
+                }) else {
+                    break;
+                };
+                let Some((screens, windows)) = what else {
+                    cx.background_executor().timer(Duration::from_secs(4)).await;
+                    continue;
+                };
+                let shots = cx.background_spawn(async move { take_thumbs(&screens, &windows) }).await;
+                let Ok(()) = this.update(cx, |this, cx| {
+                    let mut fresh = HashMap::new();
+                    for (key, t) in shots {
+                        let Some(buf) = image::RgbaImage::from_raw(t.w, t.h, t.bgra) else { continue };
+                        fresh.insert(key, Arc::new(RenderImage::new([image::Frame::new(buf)])));
+                    }
+                    let old = std::mem::replace(&mut this.thumbs, fresh);
+                    this.thumbs_stale.extend(old.into_values());
+                    cx.notify();
+                }) else {
+                    break;
+                };
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+            }
+        }));
     }
 
     /// Looks again at the screens and the apps playing sound.
@@ -1286,11 +1355,16 @@ impl Shell {
                 return;
             }
         };
-        let n = nick.clone();
         let my_nick = normalize_nick(&self.my_nick.read(cx).text());
-        let _ = Config::update(|c| {
-            c.last_watched = Some(n);
-        });
+        let mut recent = Vec::new();
+        if Config::update(|c| {
+            c.watched(&nick);
+            recent = c.recent();
+        })
+        .is_ok()
+        {
+            self.recent = recent;
+        }
         let p = WatchParams {
             server,
             nick,
@@ -1692,6 +1766,8 @@ impl Shell {
             mbps: 0.0,
             slow_at: None,
             viewer_notice: None,
+            watchers: Vec::new(),
+            lagging: HashMap::new(),
             restarted: None,
             started: Instant::now(),
             preview_params,
@@ -1758,9 +1834,20 @@ impl Shell {
                 HostEvent::Viewers(n) => l.viewers = n,
                 HostEvent::ViewerJoined(nick) if nick != "(preview)" => {
                     l.viewer_notice = Some((Instant::now(), format!("{nick} joined")));
+                    l.watchers.push((nick, Instant::now()));
                 }
                 HostEvent::ViewerLeft(nick) if nick != "(preview)" => {
                     l.viewer_notice = Some((Instant::now(), format!("{nick} left")));
+                    // Two friends can share a nick ("a friend"): one goes.
+                    if let Some(i) = l.watchers.iter().position(|(w, _)| w == &nick) {
+                        l.watchers.remove(i);
+                    }
+                    if !l.watchers.iter().any(|(w, _)| w == &nick) {
+                        l.lagging.remove(&nick);
+                    }
+                }
+                HostEvent::Struggling(nick) => {
+                    l.lagging.insert(nick, Instant::now());
                 }
                 HostEvent::ViewerJoined(_) | HostEvent::ViewerLeft(_) => {}
                 HostEvent::Sending { fps, mbps, .. } => {
@@ -1877,6 +1964,9 @@ impl Shell {
 
     fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title("shoulder");
+        for old in self.thumbs_stale.drain(..) {
+            let _ = window.drop_image(old);
+        }
         // A password problem sends us back here: point at the password field.
         if self.tab == Tab::Watch
             && self.password.read(cx).error().is_some()
@@ -1917,18 +2007,17 @@ impl Shell {
             .min_h_0()
             .overflow_y_scroll()
             .child(
+                // The header stays put whichever tab is open: same width, at the top.
                 div()
                     .w_full()
-                    .min_h_full()
-                    .py(px(32.))
+                    .py(px(28.))
                     .px(px(24.))
                     .flex()
-                    .items_center()
                     .justify_center()
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(if self.tab == Tab::Host { 560. } else { 460. }))
+                            .max_w(px(PAGE_W))
                             .flex()
                             .flex_col()
                             .gap(px(18.))
@@ -1971,11 +2060,12 @@ impl Shell {
     }
 
     fn render_watch_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let form = div()
             .flex()
             .flex_col()
             .gap(px(18.))
             .child(field("Host's nick", &self.nick, cx))
+            .children(self.render_recent(cx))
             .child(field("Password", &self.password, cx))
             .child(self.server_line(cx))
             .children(self.error.clone().map(error_line))
@@ -1983,7 +2073,103 @@ impl Shell {
                 big_button("watch", "Watch", ACCENT, ACCENT_HOVER)
                     .on_click(cx.listener(|this, _, window, cx| this.submit_watch(window, cx))),
             )
-            .child(hint("Enter to watch"))
+            .child(hint("Enter to watch"));
+        let step = |n: &'static str, title: &'static str, text: &'static str| {
+            div()
+                .flex()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(24.))
+                        .rounded_full()
+                        .bg(rgb(0x2a2550))
+                        .text_color(rgb(ACCENT_HOVER))
+                        .text_size(px(13.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(n),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(px(14.)).child(title))
+                        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(text)),
+                )
+        };
+        let help = card("How it works")
+            .child(step(
+                "1",
+                "Your friend goes live",
+                "They open shoulder, pick what to share on the Host tab and press Go live.",
+            ))
+            .child(step("2", "You type their nick", "The nick they host with. A password only if they set one."))
+            .child(step(
+                "3",
+                "Watch",
+                "If they aren't live yet, it waits and starts by itself. F goes fullscreen, Esc comes back.",
+            ))
+            .child(hint("You both need the same server: it's set once, in Settings."));
+        columns(form, help)
+    }
+
+    /// The hosts watched lately: one click watches again, × forgets one.
+    fn render_recent(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let typed = normalize_nick(&self.nick.read(cx).text());
+        // Only one, and it's already typed in: nothing to offer.
+        if self.recent.is_empty() || (self.recent.len() == 1 && self.recent[0] == typed) {
+            return None;
+        }
+        let chips: Vec<Stateful<Div>> = self
+            .recent
+            .iter()
+            .map(|n| {
+                let (watch, forget) = (n.clone(), n.clone());
+                let forget_id = SharedString::from(format!("forget-{n}"));
+                chip(format!("recent-{n}").into(), n.clone(), false)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.nick.update(cx, |f, cx| f.set_text(&watch, cx));
+                        this.submit_watch(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .id(forget_id.clone())
+                            .px(px(2.))
+                            .text_color(rgb(FAINT))
+                            .hover(|s| s.text_color(rgb(TEXT)))
+                            .child("×")
+                            .tooltip(tooltip("Forget"))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = Config::update(|c| c.forget_watched(&forget));
+                                    this.recent.retain(|r| r != &forget);
+                                    cx.notify();
+                                }),
+                            )
+                            .tag("button", forget_id, "Forget"),
+                    )
+            })
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .mt(px(-6.))
+                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Recent"))
+                .children(chips),
+        )
     }
 
     /// "Server: … · You: … · Change", leading to Settings.
@@ -2030,10 +2216,7 @@ impl Shell {
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(18.))
+        let you = card("You and the server")
             .child(field("Your nick", &self.my_nick, cx))
             .child(hint("What friends type to watch you, and what a host sees when you watch."))
             .child(field("Server address", &self.server, cx))
@@ -2046,12 +2229,13 @@ impl Shell {
                 big_button("save", "Save", ACCENT, ACCENT_HOVER)
                     .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
             )
-            .child(hint("Enter to save · Esc to leave without saving"))
+            .child(hint("Enter to save · Esc to leave without saving"));
+        // Nothing here waits for Save: each section acts by itself.
+        let app = card("This app")
             .children(self.render_ffmpeg_settings(cx))
             .child(self.render_update_settings(cx))
             .child(
                 div()
-                    .mt(px(14.))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -2068,7 +2252,8 @@ impl Shell {
                     ),
             )
             // Last: the one thing here that can't be undone.
-            .child(self.render_remove_settings(cx))
+            .child(self.render_remove_settings(cx));
+        columns(you, app)
     }
 
     /// Which ffmpeg the app uses and, when it's the one the app downloaded,
@@ -2097,7 +2282,6 @@ impl Shell {
             (_, None) => format!("Using {used}"),
         };
         let section = div()
-            .mt(px(14.))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -2256,7 +2440,8 @@ impl Shell {
                         "Each friend watching uses ~{upload:.0} Mbps of server upload."
                     )))
             }));
-        div()
+        // Left: who you are and what friends see; right: what they hear.
+        let left = div()
             .flex()
             .flex_col()
             .gap(px(16.))
@@ -2264,17 +2449,17 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(14.))
-                    .child(field("Your nick", &self.my_nick, cx).flex_1())
-                    .child(field("Stream password", &self.h_password, cx).flex_1()),
+                    .child(field("Your nick", &self.my_nick, cx).flex_1().min_w_0())
+                    .child(field("Stream password", &self.h_password, cx).flex_1().min_w_0()),
             )
+            .child(hint("A stream password encrypts the video end-to-end.").mt(px(-8.)))
             .child(self.server_line(cx))
             .children(capture)
             .children(window_picker)
             .children(device_picker)
-            .child(sound)
             .child(camera)
-            .child(quality_drawer)
-            .child(hint("A stream password encrypts the video end-to-end."))
+            .child(quality_drawer);
+        columns(left, sound)
     }
 
     /// The Host tab's Go live button, pinned to the bottom of the window so it
@@ -2315,7 +2500,7 @@ impl Shell {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(560.))
+                    .max_w(px(PAGE_W))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -2353,43 +2538,115 @@ impl Shell {
     }
 
     /// "Camera": off, or one of the cameras, sent in a corner of the screen.
+    /// "Camera": one line saying which (or Off); it opens into the list.
     fn render_camera_picker(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut chips = vec![chip("cam-off".into(), "Off", self.camera.is_none()).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.camera = None;
-                cx.notify();
-            },
-        ))];
-        match &self.cameras {
-            None => chips.push(chip("cam-looking".into(), "Looking for cameras…", false)),
-            Some(cams) => {
-                // A camera picked before that isn't plugged in now still shows, so it can be unpicked.
-                let mut names: Vec<String> = cams.iter().map(|c| c.name.clone()).collect();
-                if let Some(c) = self.camera.as_ref().filter(|c| !names.contains(c)) {
-                    names.push(c.clone());
-                }
-                for (i, name) in names.into_iter().enumerate() {
-                    let on = self.camera.as_ref() == Some(&name);
-                    let missing = !cams.iter().any(|c| c.name == name);
-                    let label = if missing { format!("{name} (not found)") } else { name.clone() };
-                    chips.push(chip(SharedString::from(format!("cam-{i}")), label, on).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.camera = Some(name.clone());
-                            cx.notify();
-                        },
-                    )));
-                }
-                if cams.is_empty() {
-                    chips.push(chip("cam-none".into(), "No camera found", false));
-                }
-                chips.push(chip("cam-refresh".into(), "↻ Refresh", false).on_click(cx.listener(|this, _, _, cx| {
-                    this.cameras = None;
-                    this.refresh_cameras(cx);
+        let missing = |this: &Self| match (&this.camera, &this.cameras) {
+            (Some(c), Some(cams)) => !cams.iter().any(|k| &k.name == c),
+            _ => false,
+        };
+        let shown = match &self.camera {
+            None => "Off".to_string(),
+            Some(c) if missing(self) => format!("{c} (not found)"),
+            Some(c) => c.clone(),
+        };
+        let open = self.camera_open;
+        let toggle = keyboard(
+            div()
+                .id("camera-toggle")
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(if open { ACCENT } else { 0x2a2a32 }))
+                .bg(rgb(PANEL))
+                .cursor_pointer()
+                .hover(|s| s.border_color(rgb(0x4a4a58)))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(14.))
+                        .text_color(rgb(if self.camera.is_some() { TEXT } else { MUTED }))
+                        .child(shown.clone()),
+                )
+                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(if open { "▴" } else { "▾" }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.camera_open = !this.camera_open;
                     cx.notify();
-                })));
+                }))
+                .tag("button", "camera-toggle", format!("Camera: {shown}")),
+            &"camera-toggle".into(),
+        );
+        let list = open.then(|| {
+            let mut rows: Vec<AnyElement> = vec![option_row(
+                "cam-off".into(),
+                "Off".into(),
+                "Only the screen.".into(),
+                self.camera.is_none(),
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.camera = None;
+                this.camera_open = false;
+                cx.notify();
+            }))
+            .into_any_element()];
+            match &self.cameras {
+                None => rows.push(hint("Looking for cameras…").into_any_element()),
+                Some(cams) => {
+                    // A camera picked before that isn't plugged in now still shows, so it can be unpicked.
+                    let mut names: Vec<String> = cams.iter().map(|c| c.name.clone()).collect();
+                    if let Some(c) = self.camera.as_ref().filter(|c| !names.contains(c)) {
+                        names.push(c.clone());
+                    }
+                    for (i, name) in names.into_iter().enumerate() {
+                        let on = self.camera.as_ref() == Some(&name);
+                        let gone = !cams.iter().any(|c| c.name == name);
+                        let detail = if gone { "Not found: plugged out?".to_string() } else { String::new() };
+                        rows.push(
+                            option_row(SharedString::from(format!("cam-{i}")), name.clone(), detail, on, false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.camera = Some(name.clone());
+                                    this.camera_open = false;
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                    if cams.is_empty() {
+                        rows.push(hint("No camera found.").into_any_element());
+                    }
+                }
             }
-        }
-        group_list("Camera", chips)
+            div().flex().flex_col().gap(px(4.)).children(rows)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Camera"))
+                    .children(open.then(|| {
+                        chip("cam-refresh".into(), "↻ Refresh", false).py(px(2.)).text_size(px(12.)).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.cameras = None;
+                                this.refresh_cameras(cx);
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
+            .child(toggle)
+            .children(list)
+            .child(hint("Sent in a corner of the screen; friends can hide it or move it."))
     }
 
     /// For "Device…": the camera-like devices (OBS Virtual Camera, capture cards), as chips.
@@ -2441,10 +2698,10 @@ impl Shell {
             for s in &self.screens {
                 let i = s.index;
                 // Same height for all; the width follows the screen's shape.
-                let w = (TILE_H * s.width as f32 / s.height.max(1) as f32).clamp(44., 110.);
+                let w = (TILE_H * s.width as f32 / s.height.max(1) as f32).clamp(44., 120.);
                 let caption = format!("{}×{}{}", s.width, s.height, if s.primary { " · main" } else { "" });
                 tiles.push(
-                    capture_tile(format!("screen-{i}").into(), format!("{}", i + 1), caption, w, screen_on && self.monitor == i)
+                    capture_tile(format!("screen-{i}").into(), format!("{}", i + 1), caption, w, screen_on && self.monitor == i, self.thumbs.get(&format!("screen-{i}")).cloned())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.change_capture(|this| {
                                 this.pick_window = false;
@@ -2456,7 +2713,7 @@ impl Shell {
                 );
             }
         } else {
-            tiles.push(capture_tile("screen-0".into(), "Screen", "the whole screen".into(), 96., screen_on).on_click(
+            tiles.push(capture_tile("screen-0".into(), "Screen", "the whole screen".into(), 96., screen_on, self.thumbs.get("screen-0").cloned()).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.change_capture(|this| {
                         this.pick_window = false;
@@ -2466,19 +2723,22 @@ impl Shell {
                 }),
             ));
         }
+        // The window tile shows the window picked, once there is one.
+        let window_thumb = self.window_id.as_ref().filter(|_| self.pick_window).and_then(|id| self.thumbs.get(id).cloned());
         if has_windows {
-            tiles.push(capture_tile("capture-window".into(), "Window", "one app".into(), 96., self.pick_window).on_click(
+            tiles.push(capture_tile("capture-window".into(), "Window", "one app".into(), 96., self.pick_window, window_thumb).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.change_capture(|this| {
                         this.pick_window = true;
                         this.pick_device = false;
                         this.refresh_windows();
                     });
+                    this.watch_thumbs(cx);
                     cx.notify();
                 }),
             ));
         }
-        tiles.push(capture_tile("capture-device".into(), "Device", "OBS, capture card".into(), 96., self.pick_device).on_click(
+        tiles.push(capture_tile("capture-device".into(), "Device", "OBS, capture card".into(), 96., self.pick_device, None).on_click(
             cx.listener(|this, _, _, cx| {
                 this.pick_device = true;
                 this.pick_window = false;
@@ -2508,6 +2768,7 @@ impl Shell {
         let picked_at = self.windows.iter().position(|w| self.window_id.as_deref() == Some(w.id.as_str()));
         let shown = |i: usize| !many || self.show_all_windows || i < FEW || Some(i) == picked_at;
         let hidden = (0..self.windows.len()).filter(|&i| !shown(i)).count();
+        let any_thumb = self.windows.iter().any(|w| self.thumbs.contains_key(&w.id));
         let rows: Vec<Stateful<Div>> = self
             .windows
             .iter()
@@ -2518,7 +2779,8 @@ impl Shell {
                 let on = self.window_id.as_deref() == Some(id.as_str());
                 let app = if w.app.is_empty() { w.title.clone() } else { app_name(&w.app) };
                 let title = if w.app.is_empty() || w.title.eq_ignore_ascii_case(&app) { String::new() } else { w.title.clone() };
-                option_row(SharedString::from(format!("win-{id}")), app, title, on, false).on_click(cx.listener(
+                option_row_with(SharedString::from(format!("win-{id}")), app, title, on, false, any_thumb.then(|| self.thumbs.get(&id).cloned()))
+                    .on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.change_capture(|this| this.window_id = Some(id.clone()));
                         cx.notify();
@@ -2541,6 +2803,7 @@ impl Shell {
                         .child(chip("refresh-windows".into(), "↻ Refresh", false).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.refresh_windows();
+                                this.watch_thumbs(cx);
                                 cx.notify();
                             },
                         ))),
@@ -2857,11 +3120,55 @@ impl Shell {
             .child(stat("fps sent", if l.fps > 0.0 { format!("{:.0}", l.fps) } else { "–".into() }))
             .child(stat("Mbps up", if l.mbps > 0.0 { format!("{:.1}", l.mbps) } else { "–".into() }));
         let slow = l.slow_at.is_some_and(|t| t.elapsed() < Duration::from_secs(8));
+        // Only "left" needs a line: who joined shows in the list, lit up for a moment.
         let viewer_notice = l
             .viewer_notice
             .as_ref()
-            .filter(|(t, _)| t.elapsed() < Duration::from_secs(8))
+            .filter(|(t, msg)| t.elapsed() < Duration::from_secs(8) && msg.ends_with(" left"))
             .map(|(_, msg)| msg.clone());
+        let watchers = (l.server.is_some()).then(|| {
+            let lagging = |n: &str| l.lagging.get(n).is_some_and(|t| t.elapsed() < Duration::from_secs(15));
+            let mut chips: Vec<Div> = l
+                .watchers
+                .iter()
+                .map(|(nick, joined)| {
+                    let new = joined.elapsed() < Duration::from_secs(8);
+                    let slow = lagging(nick);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgb(if new { ACCENT } else { 0x2a2a32 }))
+                        .bg(rgb(if new { 0x2a2550 } else { PANEL }))
+                        .text_size(px(13.))
+                        .child(div().size(px(7.)).rounded_full().bg(rgb(if slow { 0xffc46b } else { 0x46c46b })))
+                        .child(nick.clone())
+                        .children(slow.then(|| div().text_color(rgb(0xffc46b)).child("slow connection")))
+                        .tag("text", "", if slow { format!("{nick} (slow connection)") } else { nick.clone() })
+                })
+                .collect();
+            // Friends who were there before we knew their names (after a reconnect).
+            let unnamed = friends.saturating_sub(l.watchers.len());
+            if unnamed > 0 {
+                chips.push(div().text_size(px(13.)).text_color(rgb(MUTED)).child(format!("+{unnamed} more")));
+            }
+            let list = div().flex().flex_wrap().items_center().gap(px(6.));
+            let list = if chips.is_empty() {
+                list.child(hint("No one yet."))
+            } else {
+                list.children(chips)
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Watching"))
+                .child(list)
+        });
         let restarted = l
             .restarted
             .as_ref()
@@ -2967,6 +3274,7 @@ impl Shell {
                     .gap(px(18.))
                     .child(header)
                     .child(stats)
+                    .children(watchers)
                     .children(viewer_notice.map(|msg| {
                         div()
                             .px(px(12.))
@@ -3437,12 +3745,44 @@ fn name_list(exes: &[String]) -> String {
 }
 
 /// The height of a capture tile's picture.
-const TILE_H: f32 = 56.;
+const TILE_H: f32 = 64.;
 
-/// A "Share" choice: a box (a screen's shape, or a word) with a caption under it.
-fn capture_tile(id: SharedString, big: impl Into<SharedString>, caption: String, w: f32, on: bool) -> Stateful<Div> {
+/// A "Share" choice: a box (a screen's shape, or a word) with a caption under
+/// it. With a picture of what it shares, the word sits in a corner of it.
+fn capture_tile(
+    id: SharedString,
+    big: impl Into<SharedString>,
+    caption: String,
+    w: f32,
+    on: bool,
+    thumb: Option<Arc<RenderImage>>,
+) -> Stateful<Div> {
     let big = big.into();
     let said = format!("{big} · {caption}");
+    let short = big.len() <= 2;
+    let inside: AnyElement = match thumb {
+        None => big.into_any_element(),
+        Some(i) => div()
+            .relative()
+            .size_full()
+            .rounded(px(4.))
+            .overflow_hidden()
+            .bg(gpui::black())
+            .child(img(i).size_full().object_fit(ObjectFit::Cover).opacity(if on { 1. } else { 0.7 }))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(3.))
+                    .top(px(3.))
+                    .px(px(5.))
+                    .rounded(px(4.))
+                    .bg(rgba(0x000000b0))
+                    .text_size(px(11.))
+                    .text_color(rgb(TEXT))
+                    .child(big),
+            )
+            .into_any_element(),
+    };
     let el = div()
         .id(id.clone())
         .p(px(2.))
@@ -3463,13 +3803,13 @@ fn capture_tile(id: SharedString, big: impl Into<SharedString>, caption: String,
                 .justify_center()
                 .rounded(px(6.))
                 .border_2()
-                .text_size(px(if big.len() <= 2 { 20. } else { 14. }))
+                .text_size(px(if short { 20. } else { 14. }))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .when(on, |d| d.bg(rgb(0x2a2550)).border_color(rgb(ACCENT)).text_color(rgb(TEXT)))
                 .when(!on, |d| {
                     d.bg(rgb(PANEL)).border_color(rgb(0x2a2a32)).text_color(rgb(MUTED)).hover(|s| s.border_color(rgb(0x4a4a58)))
                 })
-                .child(big),
+                .child(inside),
         )
         .child(div().text_size(px(12.)).text_color(rgb(if on { TEXT } else { FAINT })).child(caption))
         .tag("chip", id.clone(), said);
@@ -3478,6 +3818,19 @@ fn capture_tile(id: SharedString, big: impl Into<SharedString>, caption: String,
 
 /// A row to pick one of a list: a round mark, a title and a line under it.
 fn option_row(id: SharedString, title: String, detail: String, on: bool, suggested: bool) -> Stateful<Div> {
+    option_row_with(id, title, detail, on, suggested, None)
+}
+
+/// `option_row` with a small picture of the choice (a window) after the mark.
+fn option_row_with(
+    id: SharedString,
+    title: String,
+    detail: String,
+    on: bool,
+    suggested: bool,
+    // Some(None): a picture would go here but there is none (keeps a list lined up).
+    thumb: Option<Option<Arc<RenderImage>>>,
+) -> Stateful<Div> {
     let said = if detail.is_empty() { title.clone() } else { format!("{title} — {detail}") };
     let el = div()
         .id(id.clone())
@@ -3503,18 +3856,45 @@ fn option_row(id: SharedString, title: String, detail: String, on: bool, suggest
                 .justify_center()
                 .children(on.then(|| div().size(px(6.)).rounded_full().bg(rgb(TEXT)))),
         )
-        .child(
+        .children(thumb.map(|i| {
+            div()
+                .flex_none()
+                .w(px(64.))
+                .h(px(40.))
+                .rounded(px(4.))
+                .overflow_hidden()
+                .bg(rgb(if i.is_some() { 0x000000 } else { 0x24242a }))
+                .children(i.map(|i| img(i).size_full().object_fit(ObjectFit::Contain)))
+        }))
+        // The picked row has its detail on a line of its own; the others keep it
+        // beside the title, on one line, so the list stays short.
+        .child(if on {
             div()
                 .flex_1()
                 .min_w_0()
+                .py(px(2.))
                 .flex()
                 .flex_col()
                 .child(div().text_size(px(14.)).text_color(rgb(TEXT)).truncate().child(title))
                 .children(
                     (!detail.is_empty())
-                        .then(|| div().text_size(px(12.)).text_color(rgb(FAINT)).truncate().child(detail)),
-                ),
-        )
+                        .then(|| div().text_size(px(12.)).text_color(rgb(MUTED)).child(detail)),
+                )
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .py(px(4.))
+                .flex()
+                .items_baseline()
+                .gap(px(8.))
+                .child(div().flex_none().text_size(px(14.)).text_color(rgb(TEXT)).child(title))
+                .children(
+                    (!detail.is_empty()).then(|| {
+                        div().flex_1().min_w_0().text_size(px(12.)).text_color(rgb(FAINT)).truncate().child(detail)
+                    }),
+                )
+        })
         .children(suggested.then(|| {
             div()
                 .flex_none()
@@ -3789,6 +4169,58 @@ fn chip(id: SharedString, label: impl Into<SharedString>, on: bool) -> Stateful<
         .child(label.clone())
         .tag("chip", id.clone(), label);
     keyboard(el, &id)
+}
+
+/// Pictures of these screens (`Screen::index`) and windows (their ids), keyed
+/// `screen-N` and by window id. Slow-ish: run it off the UI thread.
+#[cfg(windows)]
+fn take_thumbs(screens: &[u32], windows: &[String]) -> Vec<(String, crate::win::Thumb)> {
+    let monitors = crate::win::monitors();
+    let mut out = Vec::new();
+    for i in screens {
+        if let Some(t) = monitors.iter().find(|m| m.index == *i).and_then(|m| crate::win::screen_thumb(m.handle, (240, 150))) {
+            out.push((format!("screen-{i}"), t));
+        }
+    }
+    for id in windows {
+        if let Some(t) = crate::win::window_thumb(id, (128, 80)) {
+            out.push((id.clone(), t));
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+struct NoThumb {
+    w: u32,
+    h: u32,
+    bgra: Vec<u8>,
+}
+
+#[cfg(not(windows))]
+fn take_thumbs(_: &[u32], _: &[String]) -> Vec<(String, NoThumb)> {
+    Vec::new()
+}
+
+/// Two columns side by side; in a narrow window the right one goes under the left.
+fn columns(left: impl IntoElement, right: impl IntoElement) -> Div {
+    let col = || div().flex_1().min_w(px(COLUMN_MIN_W)).flex().flex_col().gap(px(16.));
+    div().w_full().flex().flex_wrap().items_start().gap(px(32.)).child(col().child(left)).child(col().child(right))
+}
+
+/// A titled card: a page section with its own heading.
+fn card(title: &'static str) -> Div {
+    div()
+        .w_full()
+        .p(px(20.))
+        .rounded(px(12.))
+        .bg(rgb(CARD))
+        .border_1()
+        .border_color(rgb(CARD_BORDER))
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
 }
 
 fn group<const N: usize>(label: &'static str, chips: [Stateful<Div>; N]) -> Div {
