@@ -3,7 +3,8 @@
 //! X11 takes the window's icon from the window itself. Wayland desktops look
 //! it up in the `.desktop` file named after the window's app id, so the app
 //! writes one (and its icon) into the user's own folders the first time it
-//! runs, and again when it has moved. That also puts Shoulder in the app menu.
+//! runs, and again when it has moved. That also puts Shoulder in the app menu,
+//! and makes it the app for `shoulder://` links (see `handler.rs`).
 
 use std::path::PathBuf;
 
@@ -35,20 +36,29 @@ pub fn install() {
     let text = format!(
         "[Desktop Entry]\nType=Application\nName=Shoulder\n\
          Comment=Share your screen with friends while you play\n\
-         Exec=\"{exe}\"\nIcon={APP_ID}\nStartupWMClass={APP_ID}\n\
-         Categories=Network;Video;Game;\nTerminal=false\n"
+         Exec=\"{exe}\" %u\nIcon={APP_ID}\nStartupWMClass={APP_ID}\n\
+         Categories=Network;Video;Game;\nTerminal=false\n\
+         MimeType=x-scheme-handler/shoulder;\n"
     );
+    // True when it had to be written.
     let write = |path: &PathBuf, bytes: &[u8]| {
         if std::fs::read(path).is_ok_and(|b| b == bytes) {
-            return;
+            return false;
         }
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let _ = std::fs::write(path, bytes);
+        std::fs::write(path, bytes).is_ok()
     };
     write(&icon, ICON_PNG);
-    write(&entry, text.as_bytes());
+    if write(&entry, text.as_bytes()) {
+        // The desktop sends shoulder:// links to the app from now on.
+        let _ = std::process::Command::new("xdg-mime")
+            .args(["default", &format!("{APP_ID}.desktop"), "x-scheme-handler/shoulder"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 /// The icon for X11 windows.

@@ -9,6 +9,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod config;
+mod conn;
 mod crypto;
 mod diag;
 mod link;
@@ -42,6 +43,8 @@ mod getffmpeg;
 mod update;
 #[cfg(feature = "client")]
 mod remove;
+#[cfg(feature = "client")]
+mod handler;
 #[cfg(all(feature = "client", target_os = "linux"))]
 mod desktop;
 
@@ -95,7 +98,7 @@ enum Cmd {
 #[cfg(feature = "client")]
 #[derive(clap::Args, Debug)]
 struct WatchArgs {
-    /// The host's nick
+    /// The host's nick, or a link they shared
     nick: String,
     /// Server address (saved for next time). Default: the last one used
     #[arg(long)]
@@ -126,6 +129,32 @@ fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     if std::env::var_os("SHOULDER_LOG").is_some() {
         env_logger::Builder::from_env("SHOULDER_LOG").init();
+    }
+    // Opened from a share link (`shoulder://…`, see link.rs): straight into the stream.
+    #[cfg(feature = "client")]
+    if let Some(l) = std::env::args().nth(1).filter(|_| std::env::args().len() == 2).and_then(|a| link::WatchLink::parse(&a)) {
+        hide_own_console();
+        diag::start("watch");
+        let launch = |watch| ui::Launch { watch, fullscreen: false, swdec: false, audio: true, bt601: false };
+        return match l {
+            Ok(l) => {
+                let _ = config::Config::update(|c| c.watched(&l.nick));
+                let cfg = config::Config::load();
+                ui::run(launch(Some(viewer::WatchParams {
+                    server: config::Server::from_link(&l),
+                    nick: l.nick.clone(),
+                    viewer_nick: cfg.nick().or_else(host::default_nick),
+                    password: None,
+                    swdec: false,
+                    audio: true,
+                    bt601: false,
+                })))
+            }
+            Err(e) => {
+                eprintln!("that link can't be read: {e:#}");
+                ui::run(launch(None))
+            }
+        };
     }
     let cli = Cli::parse();
     match cli.cmd {
@@ -269,20 +298,29 @@ fn hide_own_console() {
 #[cfg(feature = "client")]
 fn watch(a: WatchArgs) -> Result<()> {
     use anyhow::{bail, Context};
-    let nick = proto::normalize_nick(&a.nick);
-    if !proto::valid_nick(&nick) {
-        bail!("{:?} is not a valid nick", a.nick);
-    }
     let cfg = config::Config::load();
-    let server_text = a
-        .server
-        .clone()
-        .or_else(|| cfg.default_server())
-        .context("no server yet: pass --server <address> once (it is remembered)")?;
-    let server = config::Server::parse(&server_text)?;
-    if a.server.is_some() {
-        config::Config::update(|c| c.server = Some(server_text.clone()))?;
-    }
+    let (nick, server) = match link::WatchLink::parse(&a.nick) {
+        Some(l) => {
+            let l = l?;
+            (l.nick.clone(), config::Server::from_link(&l))
+        }
+        None => {
+            let nick = proto::normalize_nick(&a.nick);
+            if !proto::valid_nick(&nick) {
+                bail!("{:?} is not a valid nick", a.nick);
+            }
+            let server_text = a
+                .server
+                .clone()
+                .or_else(|| cfg.default_server())
+                .context("no server yet: pass --server <address> once (it is remembered)")?;
+            let server = config::Server::parse(&server_text)?;
+            if a.server.is_some() {
+                config::Config::update(|c| c.server = Some(server_text.clone()))?;
+            }
+            (nick, server)
+        }
+    };
     let _ = a.hwdec; // the default now
     let p = viewer::WatchParams {
         server,

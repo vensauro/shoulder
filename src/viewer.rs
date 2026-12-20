@@ -475,10 +475,11 @@ async fn session(
         viewer_nick: p.viewer_nick.clone(),
         codecs: Some(Codec::names(&codecs)),
         adapts: false,
+        share: false,
         cam: true,
     })
     .await?;
-    match read_msg::<ServerMsg>(&mut r).await? {
+    match read_msg::<ServerMsg, _>(&mut r).await? {
         Some(ServerMsg::Welcome) => {}
         Some(ServerMsg::Error { msg }) => bail!("{msg}"),
         other => bail!("unexpected answer: {other:?}"),
@@ -492,7 +493,7 @@ async fn session(
         anyhow::Ok(())
     };
     let control = async {
-        while let Some(m) = read_msg::<ServerMsg>(&mut r).await? {
+        while let Some(m) = read_msg::<ServerMsg, _>(&mut r).await? {
             match m {
                 ServerMsg::HostOnline { protected } => {
                     let pw = if protected { p.password.clone().filter(|s| !s.is_empty()) } else { None };

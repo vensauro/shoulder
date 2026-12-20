@@ -1,4 +1,10 @@
 //! QUIC endpoints with a self-signed certificate pinned by fingerprint.
+//!
+//! The server's UDP port takes two kinds of connection, told apart by ALPN:
+//! the app (`shoulder/1`), which pins the server's long-lived certificate, and
+//! browsers (`h3`, WebTransport), which only accept a self-signed certificate
+//! by its hash when it is valid for 14 days at most. Those get one of
+//! [`WebCerts`], which change every few days.
 
 use crate::proto::ALPN;
 use anyhow::{Context, Result};
@@ -83,12 +89,126 @@ fn transport() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
+/// The ALPN browsers ask for (HTTP/3, which WebTransport runs on).
+pub const ALPN_WEB: &[u8] = b"h3";
+
+/// The certificates browsers meet. Time is cut into periods of [`PERIOD`];
+/// each period has its own certificate, valid from just before it starts for
+/// [`VALID`] (under the 14 days browsers allow). A share link carries the
+/// hashes of this period's and the next one's, so it keeps working for 6 to
+/// 12 days. They're kept in `dir`, so a restart doesn't change them.
+pub struct WebCerts {
+    dir: PathBuf,
+    current: std::sync::Mutex<Option<(u64, Arc<rustls::sign::CertifiedKey>)>>,
+}
+
+const PERIOD: u64 = 6 * 86400;
+const VALID: u64 = 13 * 86400;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl WebCerts {
+    pub fn new(dir: PathBuf) -> Arc<Self> {
+        Arc::new(WebCerts { dir, current: Default::default() })
+    }
+
+    /// The certificate and key of period `k`, made the first time it's asked for.
+    fn load(&self, k: u64) -> Result<(Vec<u8>, Vec<u8>)> {
+        let (cp, kp) = (self.dir.join(format!("web-{k}.der")), self.dir.join(format!("web-{k}.key")));
+        if let (Ok(c), Ok(key)) = (std::fs::read(&cp), std::fs::read(&kp)) {
+            return Ok((c, key));
+        }
+        std::fs::create_dir_all(&self.dir).with_context(|| format!("creating {}", self.dir.display()))?;
+        let start = (k * PERIOD).saturating_sub(3600) as i64;
+        let mut params = rcgen::CertificateParams::new(vec!["shoulder".to_string()])?;
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(start)?;
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(start + VALID as i64)?;
+        // ECDSA P-256: what browsers take for a certificate given by its hash.
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let cert = params.self_signed(&key)?;
+        let (c, kd) = (cert.der().to_vec(), key.serialize_der());
+        std::fs::write(&cp, &c)?;
+        std::fs::write(&kp, &kd)?;
+        // Periods before the last one are of no use to anyone now.
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let old = name
+                    .strip_prefix("web-")
+                    .and_then(|r| r.split('.').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n + 1 < k);
+                if old {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        Ok((c, kd))
+    }
+
+    /// Hashes of this period's certificate and the next one's (base64url, as
+    /// share links carry them).
+    pub fn hashes(&self) -> Vec<String> {
+        use base64::Engine;
+        let k = unix_now() / PERIOD;
+        (k..=k + 1)
+            .filter_map(|k| self.load(k).ok())
+            .map(|(c, _)| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(&c)))
+            .collect()
+    }
+
+    fn certified(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let k = unix_now() / PERIOD;
+        let mut cur = self.current.lock().unwrap();
+        if let Some((ck, key)) = &*cur {
+            if *ck == k {
+                return Some(key.clone());
+            }
+        }
+        let (c, kd) = self
+            .load(k)
+            .map_err(|e| eprintln!("relay: can't make the certificate for browsers: {e:#}"))
+            .ok()?;
+        let key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(kd.into())).ok()?;
+        let ck = Arc::new(rustls::sign::CertifiedKey::new(vec![CertificateDer::from(c)], key));
+        *cur = Some((k, ck.clone()));
+        Some(ck)
+    }
+}
+
+/// Picks the certificate by what the client asks for: browsers get the web one.
+#[derive(Debug)]
+struct ByAlpn {
+    app: Arc<rustls::sign::CertifiedKey>,
+    web: Arc<WebCerts>,
+}
+
+impl std::fmt::Debug for WebCerts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebCerts").field("dir", &self.dir).finish()
+    }
+}
+
+impl rustls::server::ResolvesServerCert for ByAlpn {
+    fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let asks: Vec<&[u8]> = hello.alpn().map(|a| a.collect()).unwrap_or_default();
+        if asks.contains(&ALPN_WEB) && !asks.contains(&ALPN) { self.web.certified() } else { Some(self.app.clone()) }
+    }
+}
+
 #[allow(deprecated)]
-pub fn server_endpoint(id: &Identity, listen: SocketAddr) -> Result<quinn::Endpoint> {
+pub fn server_endpoint(id: &Identity, web: Arc<WebCerts>, listen: SocketAddr) -> Result<quinn::Endpoint> {
+    let key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(id.key.clone_key()))?;
+    let app = Arc::new(rustls::sign::CertifiedKey::new(vec![id.cert.clone()], key));
     let mut tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(vec![id.cert.clone()], PrivateKeyDer::Pkcs8(id.key.clone_key()))?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+        .with_cert_resolver(Arc::new(ByAlpn { app, web }));
+    tls.alpn_protocols = vec![ALPN.to_vec(), ALPN_WEB.to_vec()];
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(transport());
     quinn::Endpoint::server(cfg, listen).with_context(|| format!("cannot listen on UDP {listen}"))

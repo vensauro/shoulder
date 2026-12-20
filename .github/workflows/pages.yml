@@ -1,0 +1,44 @@
+# Publishes the browser viewer (web/) to GitHub Pages: what share links open.
+# Turn Pages on once in Settings > Pages > Source: "GitHub Actions".
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths: ["web/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build the decryption module
+        working-directory: web/crypto
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Put the site together
+        run: |
+          mkdir site
+          cp web/index.html web/app.js web/crypto.js web/icon.png site/
+          cp web/crypto/target/wasm32-unknown-unknown/release/shoulder_crypto.wasm site/crypto.wasm
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4

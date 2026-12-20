@@ -102,7 +102,8 @@ a UAC prompt), the capture restarts by itself and friends keep watching.
 
 ## Watch (friends)
 
-In the app's **Watch** tab, type the host's nick (and the stream password, if any).
+In the app's **Watch** tab, type the host's nick (and the stream password, if any), or paste a
+link they sent.
 
 - **F11**, **F** or **double-click**: fullscreen. **Esc**: leave fullscreen, then go back.
 - Moving the mouse shows a bar with **Back**, **Mute**, the volume (click a level, or scroll),
@@ -111,7 +112,26 @@ In the app's **Watch** tab, type the host's nick (and the stream password, if an
 - The host's camera, if they send one, sits in a corner: **click** it to move it to the next corner,
   **C** (or **Hide camera** on the bar) hides it. Both are remembered.
 - If the host isn't live yet, the app waits and starts by itself when they are.
-- From a terminal: `shoulder watch ivens --server play.example.com`.
+- From a terminal: `shoulder watch ivens --server play.example.com` (or `shoulder watch <link>`).
+
+### Share links
+
+While you're live, the live screen shows a link with **Copy link** (the command line prints it).
+Send it in Discord or anywhere: it names your nick and your server (with its certificate), so
+friends don't set anything up first.
+
+- **Friends with the app** click **Open in the app** on the page (the app registers `shoulder://`
+  links when it runs), or paste the link in the Watch tab. If they have no server set yet, yours
+  becomes theirs, so next time your nick is enough; a server they already use stays.
+- **Friends without it** press **Watch here**: the page plays the stream in the browser
+  (Chrome or Edge; WebTransport and WebCodecs), with sound, the camera, fullscreen and stats.
+  It asks for the stream password if you set one, and decrypts in the browser like the app does.
+  The page lives on GitHub Pages ([`web/`](web)); the stream goes straight from the server to the
+  browser, and the link's `#` part (server and nick) never reaches GitHub.
+- A link keeps working for 6 to 12 days: browsers only accept a self-signed certificate by its hash
+  when it is valid for 14 days at most, so the server makes a new one every 6 days. Copy a new link
+  when an old one stops. The app's own link (`shoulder://`) doesn't expire.
+- No server is built into the app: the link is how friends find yours.
 
 ## Host (you)
 
@@ -196,6 +216,16 @@ certificate setup is needed: the app trusts the server the first time and pins i
 like SSH. `SHOULDER_PASSWORD` stops strangers from going live on your server; watching only
 needs a nick (plus the stream password, if any).
 
+Browsers watching from share links use the same UDP port (WebTransport, HTTP/3): nothing more
+to open. Their certificates are kept in the data folder's `web/`, next to the server's own.
+
+**Can a proxy hide the server's address?** Not for this. Everyone watching connects straight to
+the server over UDP (QUIC), and Cloudflare's proxy (and similar free ones) only carries web
+traffic over TCP: UDP is Spectrum, a paid plan. A domain pointed at the server, with the proxy
+off (DNS only), still lets you move the server later without new links or settings for friends.
+Whoever has a link can find the address either way; `SHOULDER_PASSWORD` is what keeps others
+from streaming through it.
+
 To ship the app with your server built in, so friends only ever type a nick:
 
 ```sh
@@ -255,7 +285,9 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
 
 ## Limits (for now)
 
-- No browser viewer yet (planned: WebTransport + WebCodecs served by the relay).
+- **Browser viewer:** Chrome and Edge (Firefox and Safari aren't tried). It plays what the browser
+  decodes; it tells the host which codecs, and like any viewer it can make the host send H.264
+  for everyone. Picture and sound are scheduled separately, a few tens of ms apart at most.
 - **Windows host:** exclusive-fullscreen games can capture black on some drivers; use borderless windowed.
 - **Audio** is Opus-compressed (~0.1 Mbps) and includes the whole system's sound unless you pick apps.
 - Not ported from Overshoulder: voice/text chat, accounts, invitations and
@@ -289,8 +321,11 @@ Same as the VPS, with UDP 4433 forwarded on the router. The ARM build works the 
 | `src/host.rs` | Capture, encrypt, send under a nick |
 | `src/capture.rs`, `src/wayland.rs` | Encoder and codec support, ffmpeg command; Wayland portal + PipeWire |
 | `src/relay.rs` | The server: nick rooms, ownership, per-viewer queues that drop to the next keyframe |
+| `src/conn.rs` | The app's QUIC connections and browsers' WebTransport sessions, as one kind for the relay |
+| `src/link.rs`, `src/handler.rs` | Server and share links; making `shoulder://` links open the app |
+| `web/` | The browser viewer (`app.js`), and `web/crypto`: its decryption, built to WebAssembly |
 | `src/config.rs` | Saved server, trusted certificates, nick tokens, Wayland permission |
-| `src/crypto.rs`, `src/tls.rs`, `src/proto.rs` | Encryption and key derivation, QUIC/TLS, wire format |
+| `src/crypto.rs`, `src/tls.rs`, `src/proto.rs` | Encryption and key derivation, QUIC/TLS (and the certificates browsers meet), wire format |
 | `src/audio.rs`, `src/flv.rs` | Audio capture/playback; reading ffmpeg's output frame by frame |
 | `src/update.rs`, `src/desktop.rs`, `src/remove.rs` | Updating from GitHub releases; the Linux desktop entry and icon; removing everything the app keeps |
 | `assets/icon/` | The app icon and the script that draws it (`node assets/icon/make-icon.mjs`); `build.rs` puts it in the Windows program |
