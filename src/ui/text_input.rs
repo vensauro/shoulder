@@ -14,6 +14,8 @@ use gpui::{
 };
 use unicode_segmentation::*;
 
+use super::Tagged;
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("TextInput")),
@@ -34,7 +36,7 @@ pub fn bind_keys(cx: &mut App) {
 impl TextInput {
     pub fn new(cx: &mut Context<Self>, placeholder: &str, content: &str, masked: bool) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             content: content.to_string().into(),
             placeholder: placeholder.to_string().into(),
             selected_range: content.len()..content.len(),
@@ -44,11 +46,54 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             masked,
+            name: "",
+            error: None,
         }
+    }
+
+    /// Names the field for the devtools control port.
+    pub fn named(mut self, name: &'static str) -> Self {
+        self.name = name;
+        self
     }
 
     pub fn text(&self) -> String {
         self.content.to_string()
+    }
+
+    /// Puts `text` in the field, the cursor at its end.
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = text.to_string().into();
+        self.selected_range = text.len()..text.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    /// What the devtools control port calls it.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub fn masked(&self) -> bool {
+        self.masked
+    }
+
+    /// Shows `msg` about the value as it is now; it goes away once the value changes.
+    pub fn set_error(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.error = Some((msg.into(), self.content.clone()));
+        cx.notify();
+    }
+
+    pub fn clear_error(&mut self, cx: &mut Context<Self>) {
+        if self.error.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The error about the current value, if there is one.
+    pub fn error(&self) -> Option<SharedString> {
+        self.error.as_ref().filter(|(_, about)| *about == self.content).map(|(msg, _)| msg.clone())
     }
 }
 
@@ -74,6 +119,8 @@ actions!(
 
 pub struct TextInput {
     masked: bool,
+    /// What the devtools control port calls it.
+    name: &'static str,
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
@@ -83,6 +130,9 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// What's wrong with the value, and the value it was about: the error
+    /// shows (and the border is red) until the value changes.
+    error: Option<(SharedString, SharedString)>,
 }
 
 impl TextInput {
@@ -724,13 +774,16 @@ impl Render for TextInput {
                     .rounded(px(8.))
                     .bg(rgb(0x24242a))
                     .border_1()
-                    .border_color(if self.focus_handle.is_focused(_window) {
+                    .border_color(if self.error().is_some() {
+                        rgb(super::ERROR)
+                    } else if self.focus_handle.is_focused(_window) {
                         rgb(0x7c6cff)
                     } else {
                         rgb(0x3a3a44)
                     })
                     .child(TextElement { input: cx.entity() }),
             )
+            .tag("input", self.name, self.placeholder.clone())
     }
 }
 

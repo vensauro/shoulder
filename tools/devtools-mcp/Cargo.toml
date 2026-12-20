@@ -1,0 +1,13 @@
+[package]
+name = "shoulder-devtools-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "MCP server that lets agents start and drive shoulder (built with --features devtools)"
+publish = false
+
+# Its own workspace and target folder: the app can be rebuilt while this runs.
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+serde_json = "1"

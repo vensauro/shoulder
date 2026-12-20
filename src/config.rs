@@ -23,6 +23,12 @@ pub struct Config {
     /// Proves ownership of a nick on a server between sessions (nick -> token).
     #[serde(default)]
     pub host_tokens: BTreeMap<String, String>,
+    /// The one nick: what friends type to watch you, and what a host sees
+    /// when you watch. Set with `set_nick`; read with `nick()`.
+    #[serde(default)]
+    pub nick: Option<String>,
+    /// Before 0.6 there were two nicks. Still read when `nick` isn't set, and
+    /// still written, so an older version keeps working.
     #[serde(default)]
     pub host_nick: Option<String>,
     #[serde(default)]
@@ -45,6 +51,12 @@ pub struct Config {
     pub host_monitor: Option<u32>,
     #[serde(default)]
     pub host_sound: Option<SoundChoice>,
+    /// "Everything except voice chat": known voice chats the host lets friends
+    /// hear anyway, and other apps the host counts as voice chat (exe names).
+    #[serde(default)]
+    pub host_voice_kept: Vec<String>,
+    #[serde(default)]
+    pub host_voice_added: Vec<String>,
     /// Register global Ctrl+Shift+P pause hotkey on Windows while live (opt-in).
     #[serde(default)]
     pub host_pause_hotkey: bool,
@@ -65,6 +77,9 @@ pub struct Config {
     pub watch_cam_hidden: bool,
     #[serde(default)]
     pub watch_cam_corner: u8,
+    /// Watching: the title bar and the controls stay up instead of hiding.
+    #[serde(default)]
+    pub watch_bars_pinned: bool,
 }
 
 /// What sound the Host tab sends.
@@ -129,6 +144,18 @@ impl Config {
         let mut c = Config::load();
         f(&mut c);
         c.save()
+    }
+
+    /// The nick, from before 0.6 too: the hosting nick wins over the watching
+    /// one, since it is the one with a claim on the server (`host_tokens`).
+    pub fn nick(&self) -> Option<String> {
+        self.nick.clone().or_else(|| self.host_nick.clone()).or_else(|| self.viewer_nick.clone())
+    }
+
+    pub fn set_nick(&mut self, nick: Option<String>) {
+        self.nick = nick.clone();
+        self.host_nick = nick.clone();
+        self.viewer_nick = nick;
     }
 
     pub fn default_server(&self) -> Option<String> {
@@ -228,5 +255,17 @@ mod tests {
         assert!(none.except.is_empty());
         let new: SoundChoice = serde_json::from_str(r#"{"mode":"Except","except":["a.exe","b.exe"]}"#).unwrap();
         assert_eq!(new.except.len(), 2);
+    }
+
+    #[test]
+    fn one_nick_from_the_two_old_ones() {
+        let both: Config = serde_json::from_str(r#"{"host_nick":"ivens","viewer_nick":"benchy"}"#).unwrap();
+        assert_eq!(both.nick().as_deref(), Some("ivens"));
+        let watched_only: Config = serde_json::from_str(r#"{"viewer_nick":"benchy"}"#).unwrap();
+        assert_eq!(watched_only.nick().as_deref(), Some("benchy"));
+        let mut c: Config = serde_json::from_str(r#"{"nick":"new","host_nick":"ivens"}"#).unwrap();
+        assert_eq!(c.nick().as_deref(), Some("new"));
+        c.set_nick(Some("x".into()));
+        assert_eq!((c.host_nick.as_deref(), c.viewer_nick.as_deref()), (Some("x"), Some("x")));
     }
 }

@@ -631,7 +631,7 @@ async fn session(
         .nick
         .as_deref()
         .map(normalize_nick)
-        .or(cfg.host_nick.clone())
+        .or(cfg.nick())
         .or_else(default_nick)
         .context("choose a nick with --nick")?;
     if !valid_nick(&nick) {
@@ -641,7 +641,7 @@ async fn session(
     {
         let (n, t) = (nick.clone(), token.clone());
         Config::update(|c| {
-            c.host_nick = Some(n.clone());
+            c.set_nick(Some(n.clone()));
             c.host_tokens.insert(n, t);
         })?;
     }

@@ -14,6 +14,8 @@ macro_rules! MOD {
     };
 }
 
+#[cfg(feature = "devtools")]
+mod devtools;
 mod text_input;
 
 use crate::audio::SoundApp;
@@ -32,6 +34,8 @@ use gpui::{
     WindowDecorations, WindowOptions,
 };
 use gpui_platform::application;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -42,7 +46,7 @@ actions!(
     shoulder,
     [
         Submit, Back, ToggleFullscreen, FocusNext, Quit, ToggleMute, VolumeUp, VolumeDown, TogglePause, ToggleStats,
-        ToggleCamera
+        ToggleCamera, FocusPrev, ShowWatch, ShowHost, ShowSettings, GoLive
     ]
 );
 
@@ -57,6 +61,23 @@ const LIVE_HOVER: u32 = 0xf05a5f;
 const PANEL: u32 = 0x1c1c22;
 const ERROR: u32 = 0xff7a7a;
 
+/// Labels an element for the devtools control port (see `devtools`): its
+/// kind (button, chip, text…), an id to click it by, and what it says.
+/// Does nothing in a normal build.
+trait Tagged: ParentElement + Sized {
+    fn tag(self, kind: &'static str, id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+        #[cfg(feature = "devtools")]
+        return self.child(devtools::marker(kind, id.into(), label.into()));
+        #[cfg(not(feature = "devtools"))]
+        {
+            let _ = (kind, id, label);
+            self
+        }
+    }
+}
+
+impl<T: ParentElement + Sized> Tagged for T {}
+
 /// The app's icon, small, for the title bar.
 const LOGO_PNG: &[u8] = include_bytes!("../../assets/icon/shoulder-32.png");
 fn logo() -> Arc<gpui::Image> {
@@ -68,6 +89,17 @@ fn logo() -> Arc<gpui::Image> {
 /// An arrow into a tray: a new version can be installed.
 const UPDATE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2v7.6"/><path d="M4.6 6.6 8 10l3.4-3.4"/><path d="M2.6 11.2v1.4c0 .7.5 1.2 1.2 1.2h8.4c.7 0 1.2-.5 1.2-1.2v-1.4"/></svg>"##;
 
+/// The watching bar's icons, 16×16, drawn with strokes (`svg()` uses them as a mask).
+const ICON_BACK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8H3"/><path d="M7 4 3 8l4 4"/></svg>"##;
+const ICON_SOUND: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6v4H5l3.5 3V3L5 6z"/><path d="M11 5.6a3.4 3.4 0 0 1 0 4.8"/><path d="M12.9 3.7a6 6 0 0 1 0 8.6"/></svg>"##;
+const ICON_MUTED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6v4H5l3.5 3V3L5 6z"/><path d="M11 6l3.5 4"/><path d="M14.5 6 11 10"/></svg>"##;
+const ICON_STATS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 13V8.5"/><path d="M8 13V3"/><path d="M12.5 13V6"/></svg>"##;
+const ICON_FULLSCREEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V2.5H6"/><path d="M10 2.5h3.5V6"/><path d="M13.5 10v3.5H10"/><path d="M6 13.5H2.5V10"/></svg>"##;
+const ICON_WINDOWED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5V6H2.5"/><path d="M13.5 6H10V2.5"/><path d="M10 13.5V10h3.5"/><path d="M2.5 10H6v3.5"/></svg>"##;
+const ICON_CAMERA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="4.2" width="9" height="7.6" rx="1.6"/><path d="M10.8 7 14.2 5v6l-3.4-2"/></svg>"##;
+const ICON_CAMERA_OFF: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="4.2" width="9" height="7.6" rx="1.6"/><path d="M10.8 7 14.2 5v6l-3.4-2"/><path d="M1.5 1.5l13 13"/></svg>"##;
+const ICON_CHECK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-6.5"/></svg>"##;
+
 /// Icons drawn by `svg()`, built into the program.
 struct Assets;
 
@@ -75,6 +107,15 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
         Ok(match path {
             "icons/update.svg" => Some(UPDATE_SVG.as_bytes().into()),
+            "icons/back.svg" => Some(ICON_BACK.as_bytes().into()),
+            "icons/sound.svg" => Some(ICON_SOUND.as_bytes().into()),
+            "icons/muted.svg" => Some(ICON_MUTED.as_bytes().into()),
+            "icons/stats.svg" => Some(ICON_STATS.as_bytes().into()),
+            "icons/fullscreen.svg" => Some(ICON_FULLSCREEN.as_bytes().into()),
+            "icons/windowed.svg" => Some(ICON_WINDOWED.as_bytes().into()),
+            "icons/camera.svg" => Some(ICON_CAMERA.as_bytes().into()),
+            "icons/camera-off.svg" => Some(ICON_CAMERA_OFF.as_bytes().into()),
+            "icons/check.svg" => Some(ICON_CHECK.as_bytes().into()),
             _ => None,
         })
     }
@@ -97,8 +138,19 @@ enum Update {
     Failed(String, String),
 }
 
+/// Host quality presets, in the "Quality & options" drawer.
+const QUALITY_PRESETS: [(&str, Quality); 3] = [
+    ("Smooth · 720p 60 fps · 6 Mbps", Quality { height: Some(720), fps: 60, mbps: 6 }),
+    ("Balanced · 1080p 60 fps · 10 Mbps", Quality { height: Some(1080), fps: 60, mbps: 10 }),
+    ("Sharp · native 60 fps · 15 Mbps", Quality { height: None, fps: 60, mbps: 15 }),
+];
+
 /// How long the controls stay up after the mouse moves or the volume changes.
 const CONTROLS_SHOWN: Duration = Duration::from_millis(3000);
+/// How long the title bar stays after the mouse leaves the top.
+const BAR_LINGER: Duration = Duration::from_millis(1200);
+/// How close to the bottom (px) the mouse brings the controls up while watching.
+const BOTTOM_ZONE: f32 = 110.;
 
 /// What the app starts with.
 pub struct Launch {
@@ -122,7 +174,13 @@ pub fn run(launch: Launch) -> Result<()> {
         cx.bind_keys([
             KeyBinding::new("enter", Submit, Some("Home")),
             KeyBinding::new("tab", FocusNext, Some("Home")),
+            KeyBinding::new("shift-tab", FocusPrev, Some("Home")),
+            KeyBinding::new(concat!(MOD!(), "-1"), ShowWatch, Some("Home")),
+            KeyBinding::new(concat!(MOD!(), "-2"), ShowHost, Some("Home")),
+            KeyBinding::new(concat!(MOD!(), "-3"), ShowSettings, Some("Home")),
+            KeyBinding::new(concat!(MOD!(), "-enter"), GoLive, Some("Home")),
             KeyBinding::new("escape", Back, Some("Watching")),
+            KeyBinding::new("escape", Back, Some("Home")),
             KeyBinding::new("f11", ToggleFullscreen, None),
             KeyBinding::new("f", ToggleFullscreen, Some("Watching")),
             KeyBinding::new("m", ToggleMute, Some("Watching")),
@@ -139,6 +197,8 @@ pub fn run(launch: Launch) -> Result<()> {
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Below this the forms can't fit their labels and buttons.
+                window_min_size: Some(size(px(520.), px(420.))),
                 // The app draws its own title bar everywhere (see `titlebar`).
                 titlebar: Some(TitlebarOptions {
                     title: Some("Shoulder".into()),
@@ -307,17 +367,18 @@ struct Shell {
     password: Entity<TextInput>,
     error: Option<SharedString>,
     watching: Option<Watching>,
-    // Shared, edited in Settings
+    // Shared: the one nick (Settings and the Host tab), and the server (Settings)
     my_nick: Entity<TextInput>,
     server: Entity<TextInput>,
     // Host tab
-    h_nick: Entity<TextInput>,
     h_password: Entity<TextInput>,
     // Settings
     server_password: Entity<TextInput>,
     /// Where Settings goes back to.
     back_to: Tab,
-    s_error: Option<SharedString>,
+    /// Settings' fields as they were on opening it (nick, server, server
+    /// password): leaving without saving puts them back.
+    settings_before: Option<(String, String, String)>,
     /// Why deleting the downloaded ffmpeg failed.
     #[cfg_attr(not(windows), allow(dead_code))]
     f_error: Option<SharedString>,
@@ -328,9 +389,27 @@ struct Shell {
     monitor: u32,
     windows: Vec<WindowTarget>,
     pick_window: bool,
+    /// "Window": every open window is listed, not only the first few.
+    show_all_windows: bool,
     window_id: Option<String>,
     /// Apps with sound, for "All except…" and "Only…".
     apps: Vec<SoundApp>,
+    /// Which screen each open window's app is on (exe, `Screen::index`), for
+    /// "only the apps on this screen". Windows only; empty elsewhere.
+    window_screens: Vec<(String, u32)>,
+    /// Sound: "Choose apps…" is open (or the saved choice is none of the suggestions).
+    sound_custom: bool,
+    /// Sound: "only this window's app" / "only the apps on this screen" was
+    /// picked, so it follows when another window or screen is shared.
+    sound_follows: bool,
+    /// Sound was never chosen (nothing saved, nothing clicked yet): it takes
+    /// the suggested choice, and keeps up as what's shared changes.
+    sound_auto: bool,
+    /// "Everything except voice chat": known voice chats let through anyway,
+    /// other apps counted as voice chat, and the apps recording the mic now.
+    voice_kept: Vec<String>,
+    voice_added: Vec<String>,
+    mic: Vec<String>,
     /// Cameras to pick from (None until looked for), and the one picked (by name).
     cameras: Option<Vec<Camera>>,
     camera: Option<String>,
@@ -343,6 +422,9 @@ struct Shell {
     cam_corner: u8,
     pause_hotkey: bool,
     show_quality: bool,
+    /// Quality: the separate resolution/fps/Mbps choices show (picked "Custom",
+    /// or the saved quality is no preset).
+    custom_quality: bool,
     h_error: Option<SharedString>,
     live: Option<Live>,
     // Watching: sound volume (0..=1) and mute; the controls show after a mouse move.
@@ -353,6 +435,14 @@ struct Shell {
     /// The mouse is over the controls: keep them up.
     controls_hovered: bool,
     _controls_hide: Option<Task<()>>,
+    /// Watching: the title bar is up (the mouse went near the top), and whether it's hovered.
+    top_shown: Option<Instant>,
+    top_hovered: bool,
+    _top_hide: Option<Task<()>>,
+    /// Watching: the title bar and the controls stay up (see `Config::watch_bars_pinned`).
+    bars_pinned: bool,
+    /// Watching: there's a message instead of a picture, so both bars stay up.
+    watch_status: bool,
     launch: Launch,
     start_fullscreen: bool,
 }
@@ -360,20 +450,14 @@ struct Shell {
 impl Shell {
     fn new(mut launch: Launch, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = Config::load();
+        // One that can't be read stays as typed, and says so (`check_server`).
         let saved_server = cfg
             .default_server()
-            .and_then(|s| Server::parse(&s).ok())
-            .map(|s| s.display())
+            .map(|s| Server::parse(&s).map(|p| p.display()).unwrap_or(s))
             .unwrap_or_default();
         let server = launch.watch.as_ref().map(|w| w.server.display()).unwrap_or(saved_server.clone());
         let nick = cfg.last_watched.clone().unwrap_or_default();
-        let h_nick = cfg.host_nick.clone().or_else(crate::host::default_nick).unwrap_or_default();
-        let my_nick = cfg
-            .viewer_nick
-            .clone()
-            .or_else(|| cfg.host_nick.clone())
-            .or_else(crate::host::default_nick)
-            .unwrap_or_default();
+        let my_nick = cfg.nick().or_else(crate::host::default_nick).unwrap_or_default();
         let h_password = cfg.host_password.clone().unwrap_or_default();
         let server_password = cfg.server_passwords.get(&server).cloned().unwrap_or_default();
         let start_fullscreen = launch.fullscreen;
@@ -397,19 +481,18 @@ impl Shell {
             _update_task: None,
             remove_confirm: false,
             remove_error: None,
-            nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens", &nick, false)),
-            password: cx.new(|cx| TextInput::new(cx, "only if the host set one", "", true)),
-            my_nick: cx.new(|cx| TextInput::new(cx, "shown when watching", &my_nick, false)),
-            server: cx.new(|cx| TextInput::new(cx, "e.g. play.example.com:4433", &server, false)),
+            nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens", &nick, false).named("nick")),
+            password: cx.new(|cx| TextInput::new(cx, "only if the host set one", "", true).named("password")),
+            my_nick: cx.new(|cx| TextInput::new(cx, "what friends type to watch you", &my_nick, false).named("my_nick")),
+            server: cx.new(|cx| TextInput::new(cx, "e.g. play.example.com:4433", &server, false).named("server")),
             error: None,
             watching: None,
-            h_nick: cx.new(|cx| TextInput::new(cx, "what friends type", &h_nick, false)),
-            h_password: cx.new(|cx| TextInput::new(cx, "optional", &h_password, true)),
+            h_password: cx.new(|cx| TextInput::new(cx, "optional", &h_password, true).named("h_password")),
             server_password: cx.new(|cx| {
-                TextInput::new(cx, "only to host, if the server has one", &server_password, true)
+                TextInput::new(cx, "only to host, if the server has one", &server_password, true).named("server_password")
             }),
             back_to: Tab::Watch,
-            s_error: None,
+            settings_before: None,
             f_error: None,
             quality: cfg.host_quality.unwrap_or_default(),
             sound: cfg.host_sound.clone().unwrap_or_default(),
@@ -417,8 +500,16 @@ impl Shell {
             monitor: cfg.host_monitor.unwrap_or(0),
             windows: Vec::new(),
             pick_window: false,
+            show_all_windows: false,
             window_id: None,
             apps: Vec::new(),
+            window_screens: Vec::new(),
+            sound_custom: false,
+            sound_follows: false,
+            sound_auto: cfg.host_sound.is_none(),
+            voice_kept: cfg.host_voice_kept.clone(),
+            voice_added: cfg.host_voice_added.clone(),
+            mic: Vec::new(),
             cameras: None,
             camera: cfg.host_camera.clone(),
             _cameras_task: None,
@@ -428,6 +519,7 @@ impl Shell {
             cam_corner: cfg.watch_cam_corner % 4,
             pause_hotkey: cfg.host_pause_hotkey,
             show_quality: false,
+            custom_quality: !QUALITY_PRESETS.iter().any(|(_, p)| *p == cfg.host_quality.unwrap_or_default()),
             h_error: None,
             live: None,
             volume: cfg.watch_volume.unwrap_or(1.0).clamp(0.0, 1.0),
@@ -436,6 +528,11 @@ impl Shell {
             controls_shown: None,
             controls_hovered: false,
             _controls_hide: None,
+            top_shown: None,
+            top_hovered: false,
+            _top_hide: None,
+            bars_pinned: cfg.watch_bars_pinned,
+            watch_status: false,
             launch,
             start_fullscreen,
         }
@@ -451,8 +548,11 @@ impl Shell {
             self.focus_first(window, cx);
         }
         window.set_window_title("shoulder");
+        self.check_server(cx);
         self.check_ffmpeg(cx);
         self.watch_for_updates(cx);
+        #[cfg(feature = "devtools")]
+        devtools::serve(cx.entity().downgrade(), window.window_handle(), cx);
     }
 
     /// Asks GitHub for a newer version now, then every few hours.
@@ -572,7 +672,8 @@ impl Shell {
             .text_size(px(12.))
             .text_color(rgb(TEXT))
             .child(svg().path("icons/update.svg").size(px(14.)).flex_none().text_color(rgb(color)))
-            .child(label);
+            .child(label.clone())
+            .tag("button", "update", label);
         Some(if clickable {
             badge
                 .cursor_pointer()
@@ -823,7 +924,7 @@ impl Shell {
     fn fields(&self) -> Vec<&Entity<TextInput>> {
         match self.tab {
             Tab::Watch => vec![&self.nick, &self.password],
-            Tab::Host => vec![&self.h_nick, &self.h_password],
+            Tab::Host => vec![&self.my_nick, &self.h_password],
             Tab::Settings => vec![&self.my_nick, &self.server, &self.server_password],
         }
     }
@@ -831,7 +932,7 @@ impl Shell {
     fn focus_first(&self, window: &mut Window, cx: &mut Context<Self>) {
         let target = match self.tab {
             Tab::Watch => &self.nick,
-            Tab::Host if self.h_nick.read(cx).text().is_empty() => &self.h_nick,
+            Tab::Host if self.my_nick.read(cx).text().is_empty() => &self.my_nick,
             Tab::Host => &self.h_password,
             Tab::Settings => &self.my_nick,
         };
@@ -840,9 +941,25 @@ impl Shell {
 
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != tab {
+            if self.tab == Tab::Settings {
+                // Left without saving: Watch and Host keep using what was saved.
+                if let Some((nick, server, password)) = self.settings_before.take() {
+                    self.my_nick.update(cx, |f, cx| f.set_text(&nick, cx));
+                    self.server.update(cx, |f, cx| f.set_text(&server, cx));
+                    self.server_password.update(cx, |f, cx| f.set_text(&password, cx));
+                }
+                // An address that still can't be read keeps saying so.
+                self.my_nick.update(cx, |f, cx| f.clear_error(cx));
+                self.server.update(cx, |f, cx| f.clear_error(cx));
+                self.check_server(cx);
+            }
             if tab == Tab::Settings {
                 self.back_to = self.tab;
-                self.s_error = None;
+                self.settings_before = Some((
+                    self.my_nick.read(cx).text(),
+                    self.server.read(cx).text(),
+                    self.server_password.read(cx).text(),
+                ));
             }
             self.tab = tab;
             if tab == Tab::Host {
@@ -861,7 +978,194 @@ impl Shell {
             self.monitor = self.screens.iter().find(|s| s.primary).map_or(0, |s| s.index);
         }
         self.apps = crate::audio::sound_apps();
-        self.windows = crate::capture::windows();
+        self.mic = crate::audio::mic_apps();
+        self.refresh_windows();
+    }
+
+    /// Whether `exe` counts as voice chat: a known one the host didn't let
+    /// through, or one the host added.
+    fn is_voice(&self, exe: &str) -> bool {
+        let has = |list: &[String]| list.iter().any(|e| e.eq_ignore_ascii_case(exe));
+        (is_voice_app(exe) && !has(&self.voice_kept)) || has(&self.voice_added)
+    }
+
+    /// The running apps that may be voice chat: known ones, ones the host
+    /// added, and any recording the mic now. With whether each is on the mic.
+    fn voice_candidates(&self) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = Vec::new();
+        let running = self
+            .apps
+            .iter()
+            .map(|a| a.exe.as_str())
+            .chain(self.windows.iter().map(|w| w.app.as_str()))
+            .chain(self.mic.iter().map(|e| e.as_str()));
+        for exe in running {
+            let on_mic = self.mic.iter().any(|m| m.eq_ignore_ascii_case(exe));
+            let known = is_voice_app(exe) || self.voice_added.iter().any(|e| e.eq_ignore_ascii_case(exe));
+            if !exe.is_empty()
+                && (known || on_mic)
+                && !is_shell_app(exe)
+                && !out.iter().any(|(e, _)| e.eq_ignore_ascii_case(exe))
+            {
+                out.push((exe.to_string(), on_mic));
+            }
+        }
+        out
+    }
+
+    /// Looks again at the open windows (not this app's own), and which screen each is on.
+    fn refresh_windows(&mut self) {
+        let me = own_exe();
+        self.windows = crate::capture::windows()
+            .into_iter()
+            .filter(|w| me.as_deref().is_none_or(|me| !w.app.eq_ignore_ascii_case(me)))
+            .collect();
+        #[cfg(windows)]
+        {
+            let monitors = crate::win::monitors();
+            self.window_screens = self
+                .windows
+                .iter()
+                .filter(|w| !w.app.is_empty())
+                .filter_map(|w| crate::win::window_monitor(&w.id, &monitors).map(|m| (w.app.clone(), m)))
+                .collect();
+        }
+        self.auto_sound();
+    }
+
+    /// While the sound was never chosen, it is the suggested choice.
+    fn auto_sound(&mut self) {
+        if self.sound_auto {
+            if let Some(o) = self.sound_options().into_iter().find(|o| o.suggested) {
+                self.sound = o.choice;
+            }
+        }
+    }
+
+    /// Which of `options` the sound choice is, if one (not while "Choose apps…" is open).
+    fn picked_sound(&self, options: &[SoundOption]) -> Option<usize> {
+        if self.sound_custom {
+            return None;
+        }
+        let same = |a: &[String], b: &[String]| {
+            a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| y.eq_ignore_ascii_case(x)))
+        };
+        options.iter().position(|o| {
+            o.choice.mode == self.sound.mode
+                && match self.sound.mode {
+                    SoundMode::Except => same(&o.choice.except, &self.sound.except),
+                    SoundMode::Only => same(&o.choice.only, &self.sound.only),
+                    _ => true,
+                }
+        })
+    }
+
+    /// Changes what's shared. When the sound was "this window's app" or "the
+    /// apps on this screen", it follows to the new window or screen.
+    fn change_capture(&mut self, change: impl FnOnce(&mut Self)) {
+        change(self);
+        self.h_error = None;
+        if self.sound_follows && !self.sound_custom {
+            if let Some(o) = self.sound_options().into_iter().find(|o| o.id == "window" || o.id == "screen") {
+                self.sound = o.choice;
+            }
+        }
+        self.auto_sound();
+    }
+
+    /// The few sound choices that fit what's being shared, most fitting first.
+    fn sound_options(&self) -> Vec<SoundOption> {
+        let mut out = Vec::new();
+        if crate::audio::apps_supported() {
+            // Sharing one window: its app's sound.
+            let shared_app = self
+                .pick_window
+                .then(|| self.window_id.as_ref())
+                .flatten()
+                .and_then(|id| self.windows.iter().find(|w| &w.id == id))
+                .map(|w| w.app.clone())
+                .filter(|a| !a.is_empty());
+            if let Some(app) = shared_app {
+                out.push(SoundOption {
+                    id: "window",
+                    title: format!("Only {}", app_name(&app)),
+                    detail: "Just the sound of the window you share.".into(),
+                    choice: SoundChoice { mode: SoundMode::Only, only: vec![app], except: self.sound.except.clone() },
+                    suggested: true,
+                });
+            }
+            // Sharing one of several screens: the apps with a window on it.
+            if !self.pick_window && !self.pick_device && self.screens.len() > 1 {
+                let mut on_screen: Vec<String> = Vec::new();
+                for (exe, m) in &self.window_screens {
+                    // Only apps that make sound: a launcher or a tool window says nothing friends want.
+                    if *m == self.monitor
+                        && self.apps.iter().any(|a| a.exe.eq_ignore_ascii_case(exe))
+                        && !self.is_voice(exe)
+                        && !is_shell_app(exe)
+                        && !on_screen.iter().any(|e| e.eq_ignore_ascii_case(exe))
+                    {
+                        on_screen.push(exe.clone());
+                    }
+                }
+                if !on_screen.is_empty() {
+                    out.push(SoundOption {
+                        id: "screen",
+                        title: format!("Only apps on Screen {}", self.monitor + 1),
+                        detail: name_list(&on_screen),
+                        choice: SoundChoice {
+                            mode: SoundMode::Only,
+                            only: on_screen,
+                            except: self.sound.except.clone(),
+                        },
+                        suggested: true,
+                    });
+                }
+            }
+            // A voice chat is running (or something records the mic): everything but it.
+            let candidates = self.voice_candidates();
+            let voice: Vec<String> =
+                candidates.iter().filter(|(e, _)| self.is_voice(e)).map(|(e, _)| e.clone()).collect();
+            if !candidates.is_empty() {
+                let suggested = out.is_empty() && !voice.is_empty();
+                out.push(SoundOption {
+                    id: "no-voice",
+                    title: "Everything except voice chat".into(),
+                    detail: if voice.is_empty() {
+                        "Nothing left out yet: pick the voice chats below.".into()
+                    } else {
+                        format!("Left out: {}. Friends won't hear themselves.", name_list(&voice))
+                    },
+                    choice: SoundChoice { mode: SoundMode::Except, except: voice, only: self.sound.only.clone() },
+                    suggested,
+                });
+            }
+        }
+        let voice_running: Vec<String> = self
+            .voice_candidates()
+            .into_iter()
+            .filter(|(e, _)| self.is_voice(e) && self.apps.iter().any(|a| a.exe.eq_ignore_ascii_case(e)))
+            .map(|(e, _)| e)
+            .collect();
+        out.push(SoundOption {
+            id: "all",
+            title: "Everything".into(),
+            detail: if voice_running.is_empty() {
+                "All the sound this PC plays.".into()
+            } else {
+                format!("Includes {}: friends will hear themselves.", name_list(&voice_running))
+            },
+            choice: SoundChoice { mode: SoundMode::All, ..self.sound.clone() },
+            suggested: false,
+        });
+        out.push(SoundOption {
+            id: "off",
+            title: "No sound".into(),
+            detail: "Picture only.".into(),
+            choice: SoundChoice { mode: SoundMode::Off, ..self.sound.clone() },
+            suggested: false,
+        });
+        out
     }
 
     /// Looks for cameras in the background (on Windows that asks ffmpeg, which takes a moment).
@@ -877,17 +1181,41 @@ impl Shell {
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        let fields = self.fields();
+        let Some(at) = fields.iter().position(|f| f.focus_handle(cx).is_focused(window)) else {
+            // A chip or button has the keyboard: Enter presses it (gpui clicks it).
+            cx.propagate();
+            return;
+        };
         match self.tab {
             Tab::Watch => self.submit_watch(window, cx),
-            Tab::Host => self.go_live(window, cx),
+            // Going live shows the screen to others: Enter only moves to the
+            // next field, and Ctrl+Enter or the button goes live.
+            Tab::Host => {
+                let next = fields[(at + 1) % fields.len()].focus_handle(cx);
+                window.focus(&next, cx);
+            }
             Tab::Settings => self.save_settings(window, cx),
         }
     }
 
-    /// Sends the user to Settings with a reason, e.g. no server yet.
+    /// Marks the server address when it can't be read (e.g. a saved one that
+    /// was edited by hand), instead of acting as if there were none.
+    fn check_server(&mut self, cx: &mut Context<Self>) {
+        let text = self.server.read(cx).text();
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Err(e) = Server::parse(text.trim()) {
+            self.server.update(cx, |f, cx| f.set_error(format!("This address can't be read: {e}"), cx));
+        }
+    }
+
+    /// Sends the user to Settings with a reason about the server address, e.g. none yet.
     fn need_settings(&mut self, why: String, window: &mut Window, cx: &mut Context<Self>) {
         self.set_tab(Tab::Settings, window, cx);
-        self.s_error = Some(why.into());
+        self.server.update(cx, |f, cx| f.set_error(why, cx));
+        window.focus(&self.server.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -896,22 +1224,20 @@ impl Shell {
         let server = self.server.read(cx).text().trim().to_string();
         let password = self.server_password.read(cx).text();
         if !my_nick.is_empty() && !valid_nick(&my_nick) {
-            self.s_error = Some("Your nick uses 2-32 letters, digits, - or _.".into());
+            self.my_nick.update(cx, |f, cx| f.set_error("Use 2-32 letters, digits, - or _.", cx));
             window.focus(&self.my_nick.focus_handle(cx), cx);
-            cx.notify();
             return;
         }
         if !server.is_empty() {
             if let Err(e) = Server::parse(&server) {
-                self.s_error = Some(format!("{e}").into());
-                cx.notify();
+                self.server.update(cx, |f, cx| f.set_error(format!("{e}"), cx));
+                window.focus(&self.server.focus_handle(cx), cx);
                 return;
             }
         }
         let _ = Config::update(|c| {
-            c.viewer_nick = (!my_nick.is_empty()).then_some(my_nick.clone());
-            if c.host_nick.is_none() && !my_nick.is_empty() {
-                c.host_nick = Some(my_nick);
+            if !my_nick.is_empty() {
+                c.set_nick(Some(my_nick));
             }
             if crate::config::BUILT_IN_SERVER != Some(server.as_str()) {
                 c.server = (!server.is_empty()).then(|| server.clone());
@@ -924,8 +1250,17 @@ impl Shell {
                 }
             }
         });
+        self.settings_before = None; // saved: keep what was typed
         let back = self.back_to;
         self.set_tab(back, window, cx);
+    }
+
+    /// Esc on the home screen: Settings closes without saving.
+    fn home_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == Tab::Settings {
+            let back = self.back_to;
+            self.set_tab(back, window, cx);
+        }
     }
 
     // ---- Watching ----
@@ -935,7 +1270,7 @@ impl Shell {
         let password = self.password.read(cx).text();
         let server_text = self.server.read(cx).text();
         if !valid_nick(&nick) {
-            self.error = Some("Type the host's nick (2-32 letters, digits, - or _).".into());
+            self.nick.update(cx, |f, cx| f.set_error("Type the host's nick: 2-32 letters, digits, - or _.", cx));
             window.focus(&self.nick.focus_handle(cx), cx);
             cx.notify();
             return;
@@ -1038,8 +1373,14 @@ impl Shell {
             }
             Event::State => {
                 match w.watch.shared.state() {
-                    State::NeedPassword => self.stop_watch("This stream has a password. Type it below."),
-                    State::WrongPassword => self.stop_watch("Wrong password."),
+                    State::NeedPassword => {
+                        self.stop_watch("");
+                        self.password.update(cx, |f, cx| f.set_error("This stream has a password: type it here.", cx));
+                    }
+                    State::WrongPassword => {
+                        self.stop_watch("");
+                        self.password.update(cx, |f, cx| f.set_error("Wrong password.", cx));
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -1098,6 +1439,36 @@ impl Shell {
         cx.notify();
     }
 
+    /// Shows the title bar for a few seconds, while watching.
+    fn show_top(&mut self, cx: &mut Context<Self>) {
+        self.top_shown = Some(Instant::now());
+        self._top_hide = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(BAR_LINGER + Duration::from_millis(50)).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
+    }
+
+    fn toggle_bars_pinned(&mut self, cx: &mut Context<Self>) {
+        self.bars_pinned = !self.bars_pinned;
+        let pinned = self.bars_pinned;
+        let _ = Config::update(|c| c.watch_bars_pinned = pinned);
+        self.show_controls(cx);
+    }
+
+    /// While watching, the bars come up when the mouse goes near their edge.
+    fn watch_mouse_moved(&mut self, e: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        let y = f32::from(e.position.y);
+        let h = f32::from(window.viewport_size().height);
+        let fresh = |t: Option<Instant>| t.is_none_or(|t| t.elapsed() > Duration::from_millis(300));
+        if y < TITLEBAR + 16. && fresh(self.top_shown) {
+            self.show_top(cx);
+        }
+        if y > h - BOTTOM_ZONE && fresh(self.controls_shown) {
+            self.show_controls(cx);
+        }
+    }
+
     fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
         self.muted = !self.muted;
         if !self.muted && self.volume < 0.05 {
@@ -1138,7 +1509,7 @@ impl Shell {
             window.toggle_fullscreen();
             return;
         }
-        let password_error = self.error.is_some();
+        let password_error = self.password.read(cx).error().is_some();
         self.stop_watch("");
         let target = if password_error { &self.password } else { &self.nick };
         window.focus(&target.focus_handle(cx), cx);
@@ -1152,13 +1523,13 @@ impl Shell {
         if self.live.is_some() {
             return;
         }
-        let nick = normalize_nick(&self.h_nick.read(cx).text());
+        let nick = normalize_nick(&self.my_nick.read(cx).text());
         let password = self.h_password.read(cx).text();
         let server_text = self.server.read(cx).text().trim().to_string();
         let server_password = self.server_password.read(cx).text();
         if !valid_nick(&nick) {
-            self.h_error = Some("Pick a nick: 2-32 letters, digits, - or _.".into());
-            window.focus(&self.h_nick.focus_handle(cx), cx);
+            self.my_nick.update(cx, |f, cx| f.set_error("Pick a nick: 2-32 letters, digits, - or _.", cx));
+            window.focus(&self.my_nick.focus_handle(cx), cx);
             cx.notify();
             return;
         }
@@ -1224,12 +1595,15 @@ impl Shell {
         {
             let (pw, sound, monitor, camera) = (password.clone(), self.sound.clone(), self.monitor, camera.clone());
             let dev = self.device.clone();
+            let (kept, added) = (self.voice_kept.clone(), self.voice_added.clone());
             let _ = Config::update(|c| {
                 c.host_camera = camera;
                 c.host_device = dev;
                 c.host_password = (!pw.is_empty()).then_some(pw);
                 c.host_quality = Some(q);
                 c.host_sound = Some(sound);
+                c.host_voice_kept = kept;
+                c.host_voice_added = added;
                 c.host_monitor = Some(monitor);
                 c.host_pause_hotkey = pause_hotkey;
             });
@@ -1471,10 +1845,32 @@ impl Shell {
         window.toggle_fullscreen();
     }
 
+    /// Tab and Shift+Tab: the fields, chips and buttons, in the order they're drawn.
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
-        let order = self.fields();
-        let i = order.iter().position(|e| e.focus_handle(cx).is_focused(window)).map_or(0, |i| i + 1);
-        window.focus(&order[i % order.len()].focus_handle(cx), cx);
+        window.focus_next(cx);
+    }
+
+    fn focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
+    }
+
+    fn show_watch(&mut self, _: &ShowWatch, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Watch, window, cx);
+    }
+
+    fn show_host(&mut self, _: &ShowHost, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Host, window, cx);
+    }
+
+    fn show_settings(&mut self, _: &ShowSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Settings, window, cx);
+    }
+
+    /// Ctrl+Enter (Cmd+Enter): go live from anywhere on the Host tab.
+    fn go_live_key(&mut self, _: &GoLive, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == Tab::Host {
+            self.go_live(window, cx);
+        }
     }
 
     // ---- Drawing ----
@@ -1483,7 +1879,7 @@ impl Shell {
         window.set_window_title("shoulder");
         // A password problem sends us back here: point at the password field.
         if self.tab == Tab::Watch
-            && self.error.as_deref().is_some_and(|e| e.contains("assword"))
+            && self.password.read(cx).error().is_some()
             && !self.fields().iter().any(|f| f.focus_handle(cx).is_focused(window))
         {
             window.focus(&self.password.focus_handle(cx), cx);
@@ -1510,19 +1906,16 @@ impl Shell {
                 self.render_host_form(cx).into_any_element(),
             ),
             Tab::Settings => (
-                "The server you and your friends use. Set it once.",
+                "Your nick and the server you and your friends use. Set them once.",
                 self.render_settings(cx).into_any_element(),
             ),
         };
-        div()
+        let go_live_bar = (self.tab == Tab::Host).then(|| self.render_go_live_bar(cx));
+        let page = div()
             .id("home-scroll")
-            .key_context("Home")
-            .on_action(cx.listener(Self::submit))
-            .on_action(cx.listener(Self::focus_next))
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
             .child(
                 div()
                     .w_full()
@@ -1534,7 +1927,8 @@ impl Shell {
                     .justify_center()
                     .child(
                         div()
-                            .w(px(if self.tab == Tab::Host { 560. } else { 460. }))
+                            .w_full()
+                            .max_w(px(if self.tab == Tab::Host { 560. } else { 460. }))
                             .flex()
                             .flex_col()
                             .gap(px(18.))
@@ -1556,7 +1950,24 @@ impl Shell {
                             .children(self.render_ffmpeg(cx))
                             .child(body),
                     ),
-            )
+            );
+        div()
+            .key_context("Home")
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::focus_next))
+            .on_action(cx.listener(Self::focus_prev))
+            .on_action(cx.listener(Self::show_watch))
+            .on_action(cx.listener(Self::show_host))
+            .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::go_live_key))
+            .on_action(cx.listener(Self::home_back))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .child(page)
+            .children(go_live_bar)
     }
 
     fn render_watch_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1564,15 +1975,15 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(field("Host's nick", &self.nick))
-            .child(field("Password", &self.password))
+            .child(field("Host's nick", &self.nick, cx))
+            .child(field("Password", &self.password, cx))
             .child(self.server_line(cx))
             .children(self.error.clone().map(error_line))
             .child(
                 big_button("watch", "Watch", ACCENT, ACCENT_HOVER)
                     .on_click(cx.listener(|this, _, window, cx| this.submit_watch(window, cx))),
             )
-            .child(hint("Enter to watch · F11 fullscreen · Esc to come back"))
+            .child(hint("Enter to watch"))
     }
 
     /// "Server: … · You: … · Change", leading to Settings.
@@ -1594,21 +2005,28 @@ impl Shell {
             .text_size(px(13.))
             .child(div().text_color(rgb(MUTED)).child("Server:"))
             .child(div().child(shown));
+        if self.server.read(cx).error().is_some() {
+            row = row.child(div().text_color(rgb(ERROR)).child("can't be read").tag("error", "server", "can't be read"));
+        }
         if self.tab == Tab::Watch && !me.is_empty() {
             row = row
                 .child(div().text_color(rgb(FAINT)).child("·"))
                 .child(div().text_color(rgb(MUTED)).child("You:"))
                 .child(div().child(me));
         }
-        row.child(
-            div()
-                .id("change-server")
-                .text_color(rgb(ACCENT_HOVER))
-                .cursor_pointer()
-                .hover(|s| s.underline())
-                .child("Change")
-                .on_click(cx.listener(|this, _, window, cx| this.set_tab(Tab::Settings, window, cx))),
-        )
+        let change = div()
+            .id("change-server")
+            .px(px(3.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .text_color(rgb(ACCENT_HOVER))
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .child("Change")
+            .on_click(cx.listener(|this, _, window, cx| this.set_tab(Tab::Settings, window, cx)))
+            .tag("link", "change-server", "Change");
+        row.child(keyboard(change, &"change-server".into()))
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1616,23 +2034,21 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(field("Your nick", &self.my_nick))
-            .child(hint("Shown to the host when you join a stream."))
-            .child(field("Server address", &self.server))
-            .child(field("Server password", &self.server_password))
+            .child(field("Your nick", &self.my_nick, cx))
+            .child(hint("What friends type to watch you, and what a host sees when you watch."))
+            .child(field("Server address", &self.server, cx))
+            .child(field("Server password", &self.server_password, cx))
             .child(hint(
                 "The address is what the server's owner gave you, like play.example.com:4433. \
                  Server password is only needed to host on it. Leave address empty to host locally.",
             ))
-            .children(self.s_error.clone().map(error_line))
             .child(
                 big_button("save", "Save", ACCENT, ACCENT_HOVER)
                     .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
             )
-            .child(hint("Enter to save"))
+            .child(hint("Enter to save · Esc to leave without saving"))
             .children(self.render_ffmpeg_settings(cx))
             .child(self.render_update_settings(cx))
-            .child(self.render_remove_settings(cx))
             .child(
                 div()
                     .mt(px(14.))
@@ -1651,6 +2067,8 @@ impl Shell {
                         ),
                     ),
             )
+            // Last: the one thing here that can't be undone.
+            .child(self.render_remove_settings(cx))
     }
 
     /// Which ffmpeg the app uses and, when it's the one the app downloaded,
@@ -1735,81 +2153,10 @@ impl Shell {
                 },
             ))
         });
-        // Picking apps needs Windows' per-app capture or PipeWire; elsewhere it's all or nothing.
-        let modes: &[(&str, SoundMode)] = if crate::audio::apps_supported() {
-            &[("All", SoundMode::All), ("All except…", SoundMode::Except), ("Only…", SoundMode::Only), ("Off", SoundMode::Off)]
-        } else {
-            &[("On", SoundMode::All), ("Off", SoundMode::Off)]
-        };
-        let sound: Vec<_> = modes
-            .iter()
-            .map(|&(label, mode)| {
-                chip(SharedString::from(format!("sound-{label}")), label, self.sound.mode == mode).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.sound.mode = mode;
-                        if matches!(mode, SoundMode::Except | SoundMode::Only) {
-                            this.apps = crate::audio::sound_apps();
-                        }
-                        this.h_error = None;
-                        cx.notify();
-                    }),
-                )
-            })
-            .collect();
-        let mut capture_chips: Vec<_> = if self.screens.len() > 1 {
-            self.screens
-                .iter()
-                .map(|s| {
-                    let i = s.index;
-                    let label = format!("Screen {} · {}×{}{}", i + 1, s.width, s.height, if s.primary { " · main" } else { "" });
-                    let on = !self.pick_window && !self.pick_device && self.monitor == i;
-                    chip(SharedString::from(format!("screen-{i}")), label, on)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.pick_window = false;
-                            this.pick_device = false;
-                            this.monitor = i;
-                            this.h_error = None;
-                            cx.notify();
-                        }))
-                })
-                .collect()
-        } else {
-            vec![chip(SharedString::from("screen-0"), "Entire screen", !self.pick_window && !self.pick_device).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.pick_window = false;
-                    this.pick_device = false;
-                    this.h_error = None;
-                    cx.notify();
-                }),
-            )]
-        };
-        let has_windows = !self.windows.is_empty() || cfg!(windows) || std::env::var_os("WAYLAND_DISPLAY").is_none();
-        if has_windows {
-            capture_chips.push(
-                chip(SharedString::from("capture-window"), "Window…", self.pick_window).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.pick_window = true;
-                        this.pick_device = false;
-                        this.windows = crate::capture::windows();
-                        this.h_error = None;
-                        cx.notify();
-                    },
-                )),
-            );
-        }
-        capture_chips.push(
-            chip(SharedString::from("capture-device"), "Device…", self.pick_device).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.pick_device = true;
-                    this.pick_window = false;
-                    this.h_error = None;
-                    cx.notify();
-                },
-            )),
-        );
+        let capture = self.render_capture_picker(cx);
         let window_picker = self.render_window_picker(cx);
         let device_picker = self.render_device_picker(cx);
-        let apps = self.render_app_picker(cx);
+        let sound = self.render_sound_picker(cx);
         let camera = self.render_camera_picker(cx);
         #[cfg(windows)]
         let pause_opt = Some(group(
@@ -1834,29 +2181,37 @@ impl Shell {
             None => "Native".into(),
         };
         let quality_summary = format!("{res_label} · {} fps · {} Mbps", q.fps, q.mbps);
-        let presets = [
-            ("Smooth (720p60)", Quality { height: Some(720), fps: 60, mbps: 6 }),
-            ("Balanced (1080p60)", Quality { height: Some(1080), fps: 60, mbps: 10 }),
-            ("Sharp (Native 60)", Quality { height: None, fps: 60, mbps: 15 }),
-        ]
-        .map(|(label, preset)| {
-            chip(SharedString::from(format!("preset-{label}")), label, q == preset).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.quality = preset;
-                    cx.notify();
-                },
-            ))
-        });
+        // Presets first; "Custom" opens the separate choices (fewer choices up front).
+        let custom = self.custom_quality;
+        let mut presets: Vec<Stateful<Div>> = QUALITY_PRESETS
+            .iter()
+            .map(|&(label, preset)| {
+                let id = label.split(' ').next().unwrap_or(label).to_lowercase();
+                chip(SharedString::from(format!("preset-{id}")), label, !custom && q == preset).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.quality = preset;
+                        this.custom_quality = false;
+                        cx.notify();
+                    },
+                ))
+            })
+            .collect();
+        presets.push(chip("preset-custom".into(), "Custom…", custom).on_click(cx.listener(|this, _, _, cx| {
+            this.custom_quality = true;
+            cx.notify();
+        })));
         let quality_drawer = div()
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(
+            .child(keyboard(
                 div()
                     .id("toggle-quality")
                     .px(px(12.))
                     .py(px(10.))
                     .rounded(px(8.))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .bg(rgb(PANEL))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(0x23232b)))
@@ -1867,6 +2222,7 @@ impl Shell {
                         this.show_quality = !this.show_quality;
                         cx.notify();
                     }))
+                    .tag("button", "toggle-quality", format!("Quality & options: {quality_summary}"))
                     .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Quality & options"))
                     .child(
                         div()
@@ -1874,7 +2230,8 @@ impl Shell {
                             .text_color(rgb(TEXT))
                             .child(format!("{quality_summary}  {}", if self.show_quality { "▴" } else { "▾" })),
                     ),
-            )
+                &"toggle-quality".into(),
+            ))
             .children(self.show_quality.then(|| {
                 let upload = q.mbps as f64 * 1.0;
                 div()
@@ -1884,16 +2241,16 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(14.))
-                    .child(group("Presets", presets))
-                    .child(
+                    .child(group_list("Quality", presets))
+                    .children(custom.then(|| {
                         div()
                             .flex()
                             .flex_wrap()
                             .gap(px(16.))
                             .child(group("Resolution", res))
                             .child(group("FPS", fps))
-                            .child(group("Mbps", rate)),
-                    )
+                            .child(group("Mbps", rate))
+                    }))
                     .children(pause_opt)
                     .child(hint(format!(
                         "Each friend watching uses ~{upload:.0} Mbps of server upload."
@@ -1907,23 +2264,92 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(14.))
-                    .child(field("Your nick", &self.h_nick).flex_1())
-                    .child(field("Stream password", &self.h_password).flex_1()),
+                    .child(field("Your nick", &self.my_nick, cx).flex_1())
+                    .child(field("Stream password", &self.h_password, cx).flex_1()),
             )
             .child(self.server_line(cx))
-            .children((capture_chips.len() > 1).then(|| group_list("Capture", capture_chips)))
+            .children(capture)
             .children(window_picker)
             .children(device_picker)
-            .child(group_list("Sound", sound))
-            .children(apps)
+            .child(sound)
             .child(camera)
             .child(quality_drawer)
-            .children(self.h_error.clone().map(error_line))
+            .child(hint("A stream password encrypts the video end-to-end."))
+    }
+
+    /// The Host tab's Go live button, pinned to the bottom of the window so it
+    /// is in reach however long the choices above get; what's wrong sits on it.
+    fn render_go_live_bar(&mut self, cx: &mut Context<Self>) -> Div {
+        let share = if self.pick_device {
+            "a device".to_string()
+        } else if self.pick_window {
+            self.window_id
+                .as_ref()
+                .and_then(|id| self.windows.iter().find(|w| &w.id == id))
+                .map(|w| if w.app.is_empty() { "a window".to_string() } else { app_name(&w.app) })
+                .unwrap_or_else(|| "a window".into())
+        } else if self.screens.len() > 1 {
+            format!("Screen {}", self.monitor + 1)
+        } else {
+            "your screen".into()
+        };
+        let options = self.sound_options();
+        let sound = match self.picked_sound(&options) {
+            Some(i) => options[i].title.clone(),
+            None => match self.sound.mode {
+                SoundMode::Only => format!("Only {}", name_list(&self.sound.only)),
+                _ => format!("Everything except {}", name_list(&self.sound.except)),
+            },
+        };
+        let shortcut = if cfg!(target_os = "macos") { "⌘ Enter" } else { "Ctrl+Enter" };
+        div()
+            .flex_none()
+            .w_full()
+            .px(px(24.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(rgb(0x24242c))
+            .bg(rgb(BG))
+            .flex()
+            .justify_center()
             .child(
-                big_button("go-live", "Go live", LIVE, LIVE_HOVER)
-                    .on_click(cx.listener(|this, _, window, cx| this.go_live(window, cx))),
+                div()
+                    .w_full()
+                    .max_w(px(560.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(self.h_error.clone().map(error_line))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .text_size(px(13.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(6.))
+                                            .child(div().text_color(rgb(TEXT)).child(format!("Sharing {share}")))
+                                            .child(div().text_color(rgb(FAINT)).truncate().child(format!("· {shortcut}"))),
+                                    )
+                                    .child(div().text_color(rgb(FAINT)).truncate().child(format!("Sound: {sound}"))),
+                            )
+                            .child(
+                                div().w(px(180.)).flex_none().child(
+                                    big_button("go-live", "Go live", LIVE, LIVE_HOVER)
+                                        .mt(px(0.))
+                                        .on_click(cx.listener(|this, _, window, cx| this.go_live(window, cx))),
+                                ),
+                            ),
+                    ),
             )
-            .child(hint("Enter to go live · Stream password encrypts video end-to-end"))
     }
 
     /// "Camera": off, or one of the cameras, sent in a corner of the screen.
@@ -1956,7 +2382,7 @@ impl Shell {
                 if cams.is_empty() {
                     chips.push(chip("cam-none".into(), "No camera found", false));
                 }
-                chips.push(chip("cam-refresh".into(), "↻", false).on_click(cx.listener(|this, _, _, cx| {
+                chips.push(chip("cam-refresh".into(), "↻ Refresh", false).on_click(cx.listener(|this, _, _, cx| {
                     this.cameras = None;
                     this.refresh_cameras(cx);
                     cx.notify();
@@ -2006,68 +2432,308 @@ impl Shell {
         )
     }
 
-    /// For "Window…": the open windows, as chips.
+    /// "Share": each screen as a small picture of its shape, then a window or a device.
+    fn render_capture_picker(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let has_windows = !self.windows.is_empty() || cfg!(windows) || std::env::var_os("WAYLAND_DISPLAY").is_none();
+        let screen_on = !self.pick_window && !self.pick_device;
+        let mut tiles: Vec<Stateful<Div>> = Vec::new();
+        if self.screens.len() > 1 {
+            for s in &self.screens {
+                let i = s.index;
+                // Same height for all; the width follows the screen's shape.
+                let w = (TILE_H * s.width as f32 / s.height.max(1) as f32).clamp(44., 110.);
+                let caption = format!("{}×{}{}", s.width, s.height, if s.primary { " · main" } else { "" });
+                tiles.push(
+                    capture_tile(format!("screen-{i}").into(), format!("{}", i + 1), caption, w, screen_on && self.monitor == i)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.change_capture(|this| {
+                                this.pick_window = false;
+                                this.pick_device = false;
+                                this.monitor = i;
+                            });
+                            cx.notify();
+                        })),
+                );
+            }
+        } else {
+            tiles.push(capture_tile("screen-0".into(), "Screen", "the whole screen".into(), 96., screen_on).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.change_capture(|this| {
+                        this.pick_window = false;
+                        this.pick_device = false;
+                    });
+                    cx.notify();
+                }),
+            ));
+        }
+        if has_windows {
+            tiles.push(capture_tile("capture-window".into(), "Window", "one app".into(), 96., self.pick_window).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.change_capture(|this| {
+                        this.pick_window = true;
+                        this.pick_device = false;
+                        this.refresh_windows();
+                    });
+                    cx.notify();
+                }),
+            ));
+        }
+        tiles.push(capture_tile("capture-device".into(), "Device", "OBS, capture card".into(), 96., self.pick_device).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.pick_device = true;
+                this.pick_window = false;
+                this.h_error = None;
+                cx.notify();
+            }),
+        ));
+        (tiles.len() > 1).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Share"))
+                .child(div().flex().flex_wrap().items_end().gap(px(10.)).children(tiles))
+        })
+    }
+
+    /// For "Window": the open windows, one per row: the app, then its title.
     fn render_window_picker(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         if !self.pick_window {
             return None;
         }
-        let mut chips: Vec<Stateful<Div>> = self
+        // A few rows, then "Show all": a list that scrolls inside the page
+        // that scrolls catches the wheel half the time.
+        const FEW: usize = 5;
+        let many = self.windows.len() > FEW + 1;
+        let picked_at = self.windows.iter().position(|w| self.window_id.as_deref() == Some(w.id.as_str()));
+        let shown = |i: usize| !many || self.show_all_windows || i < FEW || Some(i) == picked_at;
+        let hidden = (0..self.windows.len()).filter(|&i| !shown(i)).count();
+        let rows: Vec<Stateful<Div>> = self
             .windows
             .iter()
-            .map(|w| {
+            .enumerate()
+            .filter(|(i, _)| shown(*i))
+            .map(|(_, w)| {
                 let id = w.id.clone();
                 let on = self.window_id.as_deref() == Some(id.as_str());
-                let app = w.app.trim_end_matches(".exe").trim_end_matches(".EXE");
-                let raw = if app.is_empty() {
-                    w.title.clone()
-                } else {
-                    format!("{app} — {}", w.title)
-                };
-                let label: String = if raw.chars().count() > 38 {
-                    format!("{}…", raw.chars().take(37).collect::<String>())
-                } else {
-                    raw
-                };
-                chip(SharedString::from(format!("win-{id}")), label, on).on_click(cx.listener(
+                let app = if w.app.is_empty() { w.title.clone() } else { app_name(&w.app) };
+                let title = if w.app.is_empty() || w.title.eq_ignore_ascii_case(&app) { String::new() } else { w.title.clone() };
+                option_row(SharedString::from(format!("win-{id}")), app, title, on, false).on_click(cx.listener(
                     move |this, _, _, cx| {
-                        this.window_id = Some(id.clone());
-                        this.h_error = None;
+                        this.change_capture(|this| this.window_id = Some(id.clone()));
                         cx.notify();
                     },
                 ))
             })
             .collect();
-        chips.push(chip("refresh-windows".into(), "↻ Refresh", false).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.windows = crate::capture::windows();
-                cx.notify();
-            },
-        )));
-        Some(scroll_group_list("win-list", "Pick a window", chips))
+        let empty = rows.is_empty();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Pick a window"))
+                        .child(chip("refresh-windows".into(), "↻ Refresh", false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.refresh_windows();
+                                cx.notify();
+                            },
+                        ))),
+                )
+                .child(div().flex().flex_col().gap(px(4.)).children(rows))
+                .children(many.then(|| {
+                    let label = if self.show_all_windows {
+                        "Show fewer".to_string()
+                    } else {
+                        format!("Show all {} windows ({hidden} more)", self.windows.len())
+                    };
+                    div().flex().child(chip("windows-more".into(), label, false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.show_all_windows = !this.show_all_windows;
+                            cx.notify();
+                        },
+                    )))
+                }))
+                .children(empty.then(|| hint("No windows found. Open the game, then press Refresh."))),
+        )
     }
 
-    /// For "All except…" and "Only…": the apps with sound, as chips.
+    /// "Sound": a few choices that fit what's shared, then "Choose apps…" for anything else.
+    fn render_sound_picker(&mut self, cx: &mut Context<Self>) -> Div {
+        let options = self.sound_options();
+        let picked = self.picked_sound(&options);
+        let custom = picked.is_none();
+        let supported = crate::audio::apps_supported();
+        let voice_at = options.iter().position(|o| o.id == "no-voice");
+        let mut rows: Vec<AnyElement> = options
+            .into_iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let choice = o.choice.clone();
+                let follows = o.id == "window" || o.id == "screen";
+                option_row(
+                    SharedString::from(format!("sound-{}", o.id)),
+                    o.title,
+                    o.detail,
+                    picked == Some(i),
+                    o.suggested,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sound = choice.clone();
+                    this.sound_custom = false;
+                    this.sound_follows = follows;
+                    this.sound_auto = false;
+                    this.h_error = None;
+                    cx.notify();
+                }))
+                .into_any_element()
+            })
+            .collect();
+        if supported {
+            let detail = if custom {
+                match self.sound.mode {
+                    SoundMode::Only => format!("Only: {}", name_list(&self.sound.only)),
+                    _ => format!("Everything except: {}", name_list(&self.sound.except)),
+                }
+            } else {
+                "Pick which apps friends hear.".to_string()
+            };
+            rows.push(option_row("sound-custom".into(), "Choose apps…".to_string(), detail, custom, false).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.sound_custom = true;
+                    this.sound_follows = false;
+                    this.sound_auto = false;
+                    if !matches!(this.sound.mode, SoundMode::Except | SoundMode::Only) {
+                        this.sound.mode = SoundMode::Except;
+                    }
+                    this.apps = crate::audio::sound_apps();
+                    this.h_error = None;
+                    cx.notify();
+                }),
+            ).into_any_element());
+        }
+        if let Some(i) = voice_at.filter(|i| picked == Some(*i)) {
+            rows.insert(i + 1, self.render_voice_picker(cx).into_any_element());
+        }
+        let custom_panel = (supported && custom).then(|| {
+            let mode = self.sound.mode;
+            let toggle = [("except", "Everything except…", SoundMode::Except), ("only", "Only…", SoundMode::Only)].map(
+                |(id, label, m)| {
+                    chip(SharedString::from(format!("sound-mode-{id}")), label, mode == m).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.sound.mode = m;
+                            this.sound_custom = true;
+                            this.h_error = None;
+                            cx.notify();
+                        },
+                    ))
+                },
+            );
+            div()
+                .ml(px(28.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().flex().gap(px(6.)).children(toggle))
+                .children(self.render_app_picker(cx))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Sound"))
+            .child(div().flex().flex_col().gap(px(4.)).children(rows))
+            .children(custom_panel)
+    }
+
+    /// Under "Everything except voice chat": the voice chats found, ticked when
+    /// left out. Untick one friends should hear; tick an app found on the mic.
+    fn render_voice_picker(&mut self, cx: &mut Context<Self>) -> Div {
+        let candidates = self.voice_candidates();
+        let any_mic = candidates.iter().any(|(e, mic)| *mic && !is_voice_app(e));
+        let chips: Vec<Stateful<Div>> = candidates
+            .into_iter()
+            .map(|(exe, on_mic)| {
+                let on = self.is_voice(&exe);
+                let mic_note = if on_mic && !is_voice_app(&exe) { " · on the mic" } else { "" };
+                let label = format!("{}{}{}", if on { "✓ " } else { "" }, app_name(&exe), mic_note);
+                chip(SharedString::from(format!("voice-{}", exe.to_ascii_lowercase())), label, on).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        let list = if is_voice_app(&exe) { &mut this.voice_kept } else { &mut this.voice_added };
+                        if let Some(i) = list.iter().position(|e| e.eq_ignore_ascii_case(&exe)) {
+                            list.remove(i);
+                        } else {
+                            list.push(exe.clone());
+                        }
+                        if let Some(o) = this.sound_options().into_iter().find(|o| o.id == "no-voice") {
+                            this.sound = o.choice;
+                        }
+                        this.sound_auto = false;
+                        this.sound_custom = false;
+                        this.sound_follows = false;
+                        this.h_error = None;
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        let help = if any_mic {
+            "Ticked apps stay out. \"On the mic\" apps are recording your microphone now: tick one if it's a call."
+        } else {
+            "Ticked apps stay out. Untick one to let friends hear it."
+        };
+        div()
+            .ml(px(28.))
+            .mb(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().flex().flex_wrap().gap(px(6.)).children(chips))
+            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(help))
+    }
+
+    /// "Choose apps…": the apps that have made sound or have a window open, as chips.
     fn render_app_picker(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         let mode = self.sound.mode;
         if !matches!(mode, SoundMode::Except | SoundMode::Only) {
             return None;
         }
-        // Apps picked before but not running now still show, so they can be unpicked.
-        let mut names: Vec<(String, bool)> = self.apps.iter().map(|a| (a.exe.clone(), a.active)).collect();
         let picked: Vec<String> = match mode {
             SoundMode::Except => self.sound.except.clone(),
             _ => self.sound.only.clone(),
         };
-        for p in &picked {
-            if !names.iter().any(|(n, _)| n.eq_ignore_ascii_case(p)) {
-                names.push((p.clone(), false));
+        // Picked first (running or not, so they can be unpicked); then playing
+        // now; then apps that made sound; then apps with a window (a game that
+        // hasn't made a sound yet).
+        let mut names: Vec<(String, bool)> = Vec::new();
+        let mut add = |exe: &str, active: bool| {
+            if !exe.is_empty() && !is_shell_app(exe) && !names.iter().any(|(n, _)| n.eq_ignore_ascii_case(exe)) {
+                names.push((exe.to_string(), active));
             }
+        };
+        for p in &picked {
+            add(p, self.apps.iter().any(|a| a.active && a.exe.eq_ignore_ascii_case(p)));
         }
+        for a in self.apps.iter().filter(|a| a.active) {
+            add(&a.exe, true);
+        }
+        for a in self.apps.iter().filter(|a| !a.active) {
+            add(&a.exe, false);
+        }
+        for w in &self.windows {
+            add(&w.app, false);
+        }
+        let any_playing = names.iter().any(|(_, a)| *a);
         let mut chips: Vec<Stateful<Div>> = names
             .into_iter()
             .map(|(exe, active)| {
                 let on = picked.iter().any(|p| p.eq_ignore_ascii_case(&exe));
-                let label = format!("{}{}", exe.trim_end_matches(".exe").trim_end_matches(".EXE"), if active { " ♪" } else { "" });
+                let label = format!("{}{}", app_name(&exe), if active { " ♪" } else { "" });
                 let id = SharedString::from(format!("app-{exe}"));
                 chip(id, label, on).on_click(cx.listener(move |this, _, _, cx| {
                     let s = &mut this.sound;
@@ -2084,22 +2750,20 @@ impl Shell {
             .collect();
         chips.push(chip("apps-refresh".into(), "↻ Refresh", false).on_click(cx.listener(|this, _, _, cx| {
             this.apps = crate::audio::sound_apps();
+            this.refresh_windows();
             cx.notify();
         })));
         let explain = match mode {
-            SoundMode::Except => {
-                "Friends hear everything except the apps you pick: pick your voice chat (Discord) so they don't hear themselves. \
-                 ♪ = playing now. Apps that start later are sent too."
-            }
-            _ => "Friends hear only the apps you pick (e.g. your game), even if they start after you go live. ♪ = playing now. \
-                  An app shows up here once it has made a sound; press Refresh.",
+            SoundMode::Except => "Friends hear everything but the apps you pick, including apps that start later.",
+            _ => "Friends hear only the apps you pick, even if they start after you go live.",
         };
+        let explain = if any_playing { format!("{explain} ♪ = playing now.") } else { explain.to_string() };
         Some(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(div().id("app-list").max_h(px(140.)).overflow_y_scroll().child(div().flex().flex_wrap().gap(px(6.)).children(chips)))
+                .child(div().flex().flex_wrap().gap(px(6.)).children(chips))
                 .child(hint(explain)),
         )
     }
@@ -2211,8 +2875,8 @@ impl Shell {
         };
         let preview_box = {
             let screen = div()
-                .w(px(480.))
-                .h(px(270.))
+                .w_full()
+                .aspect_ratio(16. / 9.)
                 .rounded(px(10.))
                 .overflow_hidden()
                 .bg(gpui::black())
@@ -2245,7 +2909,8 @@ impl Shell {
             };
             let label = if l.preview.is_some() { "Hide preview" } else { "Show preview" };
             div()
-                .w(px(480.))
+                .w_full()
+                .max_w(px(480.))
                 .flex()
                 .flex_col()
                 .gap(px(12.))
@@ -2281,21 +2946,22 @@ impl Shell {
         };
         #[cfg(not(windows))]
         let pause_hint = "You can minimize this window and play. Press P here to pause. Closing it stops the stream.";
-        div()
-            .key_context("Live")
-            .track_focus(&self.focus)
-            .on_action(cx.listener(Self::toggle_pause))
-            .on_action(cx.listener(Self::toggle_camera))
-            .size_full()
+        // Side by side when the window is wide enough; otherwise the preview
+        // goes under the status, and the page scrolls.
+        let columns = div()
+            .w_full()
+            .min_h_full()
+            .p(px(24.))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_center()
             .gap(px(48.))
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .gap_y(px(28.))
             .child(
                 div()
-                    .w(px(500.))
+                    .w_full()
+                    .max_w(px(500.))
                     .flex()
                     .flex_col()
                     .gap(px(18.))
@@ -2336,6 +3002,7 @@ impl Shell {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(px(12.))
                             .child(
                                 div().flex_1().child(
@@ -2355,7 +3022,18 @@ impl Shell {
                     )
                     .child(hint(pause_hint)),
             )
-            .child(preview_box)
+            .child(preview_box);
+        div()
+            .id("live-scroll")
+            .key_context("Live")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::toggle_pause))
+            .on_action(cx.listener(Self::toggle_camera))
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .child(columns)
     }
 
     fn render_watching(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2433,8 +3111,11 @@ impl Shell {
         let shared = w.watch.shared.clone();
         let cam = w.cam.showing(&shared).filter(|_| status.is_none());
         let has_cam = cam.is_some();
-        // Up after a mouse move, while hovered, and whenever there is no picture.
+        // Up when the mouse goes near the bottom, while hovered, when pinned,
+        // and whenever there is no picture.
+        self.watch_status = status.is_some();
         let show = self.controls_hovered
+            || self.bars_pinned
             || status.is_some()
             || self.controls_shown.is_some_and(|t| t.elapsed() < CONTROLS_SHOWN);
         let cam_box = cam.filter(|_| !self.cam_hidden).map(|(i, aspect)| {
@@ -2457,6 +3138,7 @@ impl Shell {
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.move_camera(cx)))
+                .tag("button", "cam", "Host's camera (click to move it)")
                 .child(img(i).size_full().object_fit(ObjectFit::Cover));
             match self.cam_corner {
                 1 => b.left(margin).bottom(bottom),
@@ -2485,12 +3167,7 @@ impl Shell {
                     this.change_volume(-0.05, cx);
                 }
             }))
-            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
-                // Bring the volume up on mouse move, at most a few times a second.
-                if this.controls_shown.is_none_or(|t| t.elapsed() > Duration::from_millis(300)) {
-                    this.show_controls(cx);
-                }
-            }))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| this.watch_mouse_moved(e, window, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, e: &MouseDownEvent, window, _| {
@@ -2520,8 +3197,25 @@ impl Shell {
                     .gap(px(10.))
                     .items_center()
                     .justify_center()
-                    .child(div().text_size(px(18.)).child(s))
-                    .child(div().text_size(px(13.)).text_color(rgb(0x8a8a96)).child("Esc to go back"))
+                    .px(px(24.))
+                    .text_center()
+                    .child(
+                        // On a panel: the last picture may still be under it.
+                        div()
+                            .max_w(px(560.))
+                            .px(px(22.))
+                            .py(px(16.))
+                            .rounded(px(12.))
+                            .bg(gpui::rgba(0x0e0e12eb))
+                            .border_1()
+                            .border_color(rgb(0x2c2c34))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().text_size(px(18.)).child(s.clone()).tag("text", "", s))
+                            .child(div().text_size(px(13.)).text_color(rgb(0x8a8a96)).child("Esc to go back")),
+                    )
             }))
             .children(cam_box)
             .children(stats_panel)
@@ -2542,25 +3236,35 @@ impl Shell {
         let segments: Vec<Stateful<Div>> = (0..10)
             .map(|i| {
                 let on = has_sound && i < level;
+                // Each bar takes a tall, gapless slice, so the whole control
+                // is the target; dragging along it sets the volume too.
+                let set = move |this: &mut Self, cx: &mut Context<Self>| {
+                    this.volume = (i + 1) as f32 / 10.0;
+                    this.muted = false;
+                    this.apply_volume(cx);
+                };
                 div()
                     .id(SharedString::from(format!("vol-{i}")))
                     .h_full()
-                    .px(px(2.))
+                    .w(px(14.))
                     .flex()
-                    .items_end()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .child(
                         div()
-                            .w(px(7.))
-                            .h(px(6. + i as f32 * 1.6))
+                            .w(px(8.))
+                            .h(px(6. + i as f32 * 1.8))
                             .rounded(px(2.))
                             .bg(rgb(if on { ACCENT_HOVER } else { 0x3a3a46 })),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.volume = (i + 1) as f32 / 10.0;
-                        this.muted = false;
-                        this.apply_volume(cx);
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| set(this, cx)))
+                    .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            set(this, cx);
+                        }
                     }))
+                    .tag("button", format!("vol-{i}"), format!("Volume {}%", (i + 1) * 10))
             })
             .collect();
         let sound: AnyElement = if has_sound {
@@ -2569,10 +3273,15 @@ impl Shell {
                 .items_center()
                 .gap(px(10.))
                 .child(
-                    bar_button("mute", if self.muted { "Unmute (M)" } else { "Mute (M)" }, self.muted)
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(&ToggleMute, window, cx))),
+                    icon_button(
+                        "mute",
+                        if self.muted { "icons/muted.svg" } else { "icons/sound.svg" },
+                        if self.muted { "Unmute · M" } else { "Mute · M" },
+                        self.muted,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(&ToggleMute, window, cx))),
                 )
-                .child(div().id("volume").h(px(24.)).flex().children(segments).on_scroll(cx.listener(
+                .child(div().id("volume").h(px(32.)).flex().children(segments).on_scroll(cx.listener(
                     |this, e: &ScrollEvent, _, cx| {
                         let dy = e.delta.pixel_delta(px(20.)).y;
                         this.change_volume(if dy > px(0.) { 0.05 } else { -0.05 }, cx);
@@ -2599,8 +3308,11 @@ impl Shell {
             .px(px(16.))
             .py(px(12.))
             .flex()
+            // A narrow window puts what doesn't fit on a second row instead of cutting it off.
+            .flex_wrap()
             .items_center()
             .gap(px(14.))
+            .gap_y(px(8.))
             .bg(gpui::rgba(0x0e0e12e0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -2610,7 +3322,7 @@ impl Shell {
                 }
             }))
             .child(
-                bar_button("back", "← Back (Esc)", false)
+                icon_button("back", "icons/back.svg", "Back · Esc", false)
                     .on_click(cx.listener(|this, _, window, cx| this.back(&Back, window, cx))),
             )
             .child(
@@ -2623,32 +3335,280 @@ impl Shell {
             .child(div().flex_1())
             .child(sound)
             .children(has_cam.then(|| {
-                bar_button("camera", if self.cam_hidden { "Show camera (C)" } else { "Hide camera (C)" }, false)
+                let (icon, tip) = if self.cam_hidden {
+                    ("icons/camera-off.svg", "Show the host's camera · C")
+                } else {
+                    ("icons/camera.svg", "Hide the host's camera · C")
+                };
+                icon_button("camera", icon, tip, false)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(&ToggleCamera, window, cx)))
             }))
             .child(
-                bar_button("stats", "Stats (I)", self.show_stats)
+                icon_button("stats", "icons/stats.svg", "Stats · I", self.show_stats)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_stats(&ToggleStats, window, cx))),
             )
             .child(
-                bar_button("fullscreen", if fullscreen { "Exit fullscreen (F)" } else { "Fullscreen (F)" }, false)
-                    .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen())),
+                icon_button(
+                    "fullscreen",
+                    if fullscreen { "icons/windowed.svg" } else { "icons/fullscreen.svg" },
+                    if fullscreen { "Exit fullscreen · F" } else { "Fullscreen · F" },
+                    false,
+                )
+                .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen())),
             )
+            .child(pin_box(self.bars_pinned).on_click(cx.listener(|this, _, _, cx| this.toggle_bars_pinned(cx))))
     }
 }
 
-/// A small button on the watching controls; `on` draws it highlighted.
-fn bar_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(12.))
-        .py(px(6.))
-        .rounded(px(7.))
-        .text_size(px(13.))
+/// One of the Host tab's sound choices.
+struct SoundOption {
+    /// For the element id (`sound-<id>`).
+    id: &'static str,
+    title: String,
+    detail: String,
+    choice: SoundChoice,
+    /// Fits what's being shared best.
+    suggested: bool,
+}
+
+/// Voice chats (executable names, without `.exe`, lowercase): friends shouldn't hear themselves.
+const VOICE_APPS: &[&str] = &[
+    // Discord and its other clients
+    "discord", "discordptb", "discordcanary", "discorddevelopment", "vesktop", "webcord", "armcord", "legcord",
+    "dorion", "goofcord",
+    // Gamer voice
+    "teamspeak", "ts3client_win64", "ts3client_win32", "mumble", "ventrilo", "raidcall", "guilded", "revolt",
+    "fluxer", "kook", "yy",
+    // Meetings
+    "zoom", "ms-teams", "teams", "slack", "skype", "webex", "ciscocollabhost", "webexmta", "atmgr", "g2mcomm",
+    "goto", "ringcentral", "jitsi meet", "gather", "gatherv2", "around",
+    // Messengers with calls
+    "telegram", "ayugram", "whatsapp", "whatsapp.root", "signal", "element", "viber", "line", "wechat", "weixin",
+    "kakaotalk", "qq", "messenger",
+];
+
+/// Windows that belong to the system, not to something friends want to hear.
+const SHELL_APPS: &[&str] = &[
+    "explorer", "textinputhost", "applicationframehost", "shellexperiencehost", "searchhost", "startmenuexperiencehost",
+    "systemsettings", "lockapp",
+];
+
+fn exe_stem(exe: &str) -> &str {
+    let n = exe.len();
+    if n > 4 && exe[n - 4..].eq_ignore_ascii_case(".exe") {
+        &exe[..n - 4]
+    } else {
+        exe
+    }
+}
+
+fn is_voice_app(exe: &str) -> bool {
+    VOICE_APPS.iter().any(|v| exe_stem(exe).eq_ignore_ascii_case(v))
+}
+
+fn is_shell_app(exe: &str) -> bool {
+    SHELL_APPS.iter().any(|v| exe_stem(exe).eq_ignore_ascii_case(v))
+        || own_exe().is_some_and(|me| exe.eq_ignore_ascii_case(&me))
+}
+
+/// This program's file name, e.g. `shoulder.exe`.
+fn own_exe() -> Option<String> {
+    std::env::current_exe().ok()?.file_name()?.to_str().map(String::from)
+}
+
+/// An app's name to show: `steamwebhelper.exe` → `Steamwebhelper`.
+fn app_name(exe: &str) -> String {
+    let s = exe_stem(exe);
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// "Zen, Steam and 3 more".
+fn name_list(exes: &[String]) -> String {
+    let names: Vec<String> = exes.iter().map(|e| app_name(e)).collect();
+    match names.len() {
+        0 => "none picked".into(),
+        1..=3 => names.join(", "),
+        n => format!("{} and {} more", names[..3].join(", "), n - 3),
+    }
+}
+
+/// The height of a capture tile's picture.
+const TILE_H: f32 = 56.;
+
+/// A "Share" choice: a box (a screen's shape, or a word) with a caption under it.
+fn capture_tile(id: SharedString, big: impl Into<SharedString>, caption: String, w: f32, on: bool) -> Stateful<Div> {
+    let big = big.into();
+    let said = format!("{big} · {caption}");
+    let el = div()
+        .id(id.clone())
+        .p(px(2.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(5.))
         .cursor_pointer()
+        .child(
+            div()
+                .w(px(w))
+                .h(px(TILE_H))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .border_2()
+                .text_size(px(if big.len() <= 2 { 20. } else { 14. }))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .when(on, |d| d.bg(rgb(0x2a2550)).border_color(rgb(ACCENT)).text_color(rgb(TEXT)))
+                .when(!on, |d| {
+                    d.bg(rgb(PANEL)).border_color(rgb(0x2a2a32)).text_color(rgb(MUTED)).hover(|s| s.border_color(rgb(0x4a4a58)))
+                })
+                .child(big),
+        )
+        .child(div().text_size(px(12.)).text_color(rgb(if on { TEXT } else { FAINT })).child(caption))
+        .tag("chip", id.clone(), said);
+    keyboard(el, &id)
+}
+
+/// A row to pick one of a list: a round mark, a title and a line under it.
+fn option_row(id: SharedString, title: String, detail: String, on: bool, suggested: bool) -> Stateful<Div> {
+    let said = if detail.is_empty() { title.clone() } else { format!("{title} — {detail}") };
+    let el = div()
+        .id(id.clone())
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .px(px(12.))
+        .py(px(5.))
+        .rounded(px(8.))
+        .border_1()
+        .cursor_pointer()
+        .when(on, |d| d.bg(rgb(0x2a2550)).border_color(rgb(ACCENT)))
+        .when(!on, |d| d.bg(rgb(PANEL)).border_color(rgb(0x2a2a32)).hover(|s| s.border_color(rgb(0x4a4a58))))
+        .child(
+            div()
+                .flex_none()
+                .size(px(16.))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(if on { ACCENT_HOVER } else { 0x4a4a58 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .children(on.then(|| div().size(px(6.)).rounded_full().bg(rgb(TEXT)))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().text_size(px(14.)).text_color(rgb(TEXT)).truncate().child(title))
+                .children(
+                    (!detail.is_empty())
+                        .then(|| div().text_size(px(12.)).text_color(rgb(FAINT)).truncate().child(detail)),
+                ),
+        )
+        .children(suggested.then(|| {
+            div()
+                .flex_none()
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(px(5.))
+                .bg(rgba((ACCENT << 8) | 0x30))
+                .text_size(px(11.))
+                .text_color(rgb(ACCENT_HOVER))
+                .child("Suggested")
+        }))
+        .tag("chip", id.clone(), said);
+    keyboard(el, &id)
+}
+
+/// A square icon button on the watching controls; what it does (and its key)
+/// shows as a tooltip. `on` draws it highlighted.
+fn icon_button(id: &'static str, icon: &'static str, tip: &'static str, on: bool) -> Stateful<Div> {
+    let el = div()
+        .id(id)
+        .size(px(34.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .rounded(px(7.))
+        .cursor_pointer()
+        .text_color(rgb(if on { TEXT } else { 0xc8c8d2 }))
         .bg(rgb(if on { 0x2a2550 } else { 0x24242c }))
-        .hover(|s| s.bg(rgb(0x34343e)))
-        .child(label)
+        .hover(|s| s.bg(rgb(0x34343e)).text_color(rgb(TEXT)))
+        .child(svg().path(icon).size(px(16.)).flex_none().text_color(rgb(if on { TEXT } else { 0xd4d4dc })))
+        .tooltip(tooltip(tip))
+        .tag("button", id, tip);
+    keyboard(el, &SharedString::from(id))
+}
+
+/// "Keep visible": the bars stop hiding while watching.
+fn pin_box(on: bool) -> Stateful<Div> {
+    let tip = "Keep the title bar and these controls visible";
+    let el = div()
+        .id("pin-bars")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(7.))
+        .h(px(34.))
+        .px(px(8.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .rounded(px(7.))
+        .cursor_pointer()
+        .text_size(px(13.))
+        .text_color(rgb(if on { TEXT } else { MUTED }))
+        .hover(|s| s.bg(rgb(0x24242c)).text_color(rgb(TEXT)))
+        .child(
+            div()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(if on { ACCENT } else { 0x5a5a66 }))
+                .when(on, |d| d.bg(rgb(ACCENT)))
+                .children(on.then(|| svg().path("icons/check.svg").size(px(12.)).text_color(rgb(TEXT)))),
+        )
+        .child("Keep visible")
+        .tooltip(tooltip(tip))
+        .tag("checkbox", "pin-bars", if on { "Keep visible (on)" } else { "Keep visible (off)" });
+    keyboard(el, &SharedString::from("pin-bars"))
+}
+
+/// A tooltip that says `text`.
+fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    move |_, cx| cx.new(|_| Tip(text.into())).into()
+}
+
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(0x2a2a32))
+            .border_1()
+            .border_color(rgb(0x3a3a46))
+            .text_size(px(12.))
+            .text_color(rgb(TEXT))
+            .child(self.0.clone())
+    }
 }
 
 /// Fills its parent without drawing anything, and tells the decoder how many
@@ -2680,13 +3640,17 @@ fn encoder_label(e: &str) -> &str {
     }
 }
 
-fn field(label: &'static str, input: &Entity<TextInput>) -> Div {
+/// A labeled text field, with its error (if any) right under it.
+fn field(label: &'static str, input: &Entity<TextInput>, cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(px(6.))
-        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(label))
+        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(label).tag("text", "", label))
         .child(input.clone())
+        .children(input.read(cx).error().map(|e| {
+            div().text_size(px(13.)).text_color(rgb(ERROR)).child(e.clone()).tag("error", input.read(cx).name(), e)
+        }))
 }
 
 /// Shows the diagnostic logs in the file manager, this run's file selected where possible.
@@ -2706,15 +3670,18 @@ fn open_logs_folder() {
 }
 
 fn hint(s: impl Into<SharedString>) -> Div {
-    div().text_size(px(12.)).text_color(rgb(FAINT)).child(s.into())
+    let s = s.into();
+    div().text_size(px(12.)).text_color(rgb(FAINT)).child(s.clone()).tag("text", "", s)
 }
 
 fn error_line(e: SharedString) -> Div {
-    div().text_size(px(14.)).text_color(rgb(ERROR)).child(e)
+    div().text_size(px(14.)).text_color(rgb(ERROR)).child(e.clone()).tag("error", "", e)
 }
 
 fn kv(k: &'static str, v: String) -> Div {
+    let said = format!("{k} {v}");
     div()
+        .tag("text", "", said)
         .flex()
         .gap(px(8.))
         .text_size(px(14.))
@@ -2723,7 +3690,9 @@ fn kv(k: &'static str, v: String) -> Div {
 }
 
 fn stat(label: &'static str, value: String) -> Div {
+    let said = format!("{label}: {value}");
     div()
+        .tag("text", "", said)
         .flex_1()
         .flex()
         .flex_col()
@@ -2735,9 +3704,38 @@ fn stat(label: &'static str, value: String) -> Div {
         .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(label))
 }
 
+// ---- Keyboard ----
+
+thread_local! {
+    /// Focus handles for the clickable elements, by element id, so Tab reaches
+    /// them and Enter or Space presses them (gpui clicks a focused element).
+    /// `Shell::render` keeps some spare ones, since the element helpers can't
+    /// make them.
+    static FOCUS: RefCell<(HashMap<SharedString, FocusHandle>, Vec<FocusHandle>)> = RefCell::default();
+}
+
+const FOCUS_RING: u32 = 0xc9c2ff;
+
+/// Makes a clickable element a Tab stop, with a ring while the keyboard is on it.
+fn keyboard(el: Stateful<Div>, id: &SharedString) -> Stateful<Div> {
+    let handle = FOCUS.with_borrow_mut(|(by_id, spare)| {
+        by_id.get(id).cloned().or_else(|| {
+            let h = spare.pop()?;
+            by_id.insert(id.clone(), h.clone());
+            Some(h)
+        })
+    });
+    match handle {
+        Some(h) => el.track_focus(&h.tab_stop(true)).focus_visible(|s| s.border_color(rgb(FOCUS_RING))),
+        None => el,
+    }
+}
+
 fn big_button(id: &'static str, label: &'static str, bg: u32, hover: u32) -> Stateful<Div> {
-    div()
+    let el = div()
         .id(id)
+        .border_1()
+        .border_color(gpui::transparent_black())
         .mt(px(4.))
         .h(px(44.))
         .flex()
@@ -2750,11 +3748,15 @@ fn big_button(id: &'static str, label: &'static str, bg: u32, hover: u32) -> Sta
         .text_size(px(16.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(label)
+        .tag("button", id, label);
+    keyboard(el, &SharedString::from(id))
 }
 
 fn tab_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
-    div()
+    let el = div()
         .id(id)
+        .border_1()
+        .border_color(gpui::transparent_black())
         .px(px(16.))
         .py(px(6.))
         .rounded(px(7.))
@@ -2763,11 +3765,14 @@ fn tab_button(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> 
         .when(on, |d| d.bg(rgb(0x2e2e38)).text_color(rgb(TEXT)))
         .when(!on, |d| d.text_color(rgb(MUTED)).hover(|s| s.text_color(rgb(TEXT))))
         .child(label)
+        .tag("tab", id, label);
+    keyboard(el, &SharedString::from(id))
 }
 
 fn chip(id: SharedString, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
+    let label = label.into();
+    let el = div()
+        .id(id.clone())
         .px(px(12.))
         .py(px(6.))
         .rounded(px(7.))
@@ -2781,7 +3786,9 @@ fn chip(id: SharedString, label: impl Into<SharedString>, on: bool) -> Stateful<
                 .text_color(rgb(MUTED))
                 .hover(|s| s.text_color(rgb(TEXT)))
         })
-        .child(label.into())
+        .child(label.clone())
+        .tag("chip", id.clone(), label);
+    keyboard(el, &id)
 }
 
 fn group<const N: usize>(label: &'static str, chips: [Stateful<Div>; N]) -> Div {
@@ -2802,21 +3809,6 @@ fn group_list(label: &'static str, chips: Vec<Stateful<Div>>) -> Div {
         .child(div().flex().flex_wrap().gap(px(6.)).children(chips))
 }
 
-fn scroll_group_list(id: &'static str, label: &'static str, chips: Vec<Stateful<Div>>) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(label))
-        .child(
-            div()
-                .id(id)
-                .max_h(px(140.))
-                .overflow_y_scroll()
-                .child(div().flex().flex_wrap().gap(px(6.)).children(chips)),
-        )
-}
-
 impl Focusable for Shell {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -2825,6 +3817,14 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "devtools")]
+        devtools::begin_frame();
+        // Spare focus handles for the clickable elements drawn this frame (see `keyboard`).
+        FOCUS.with_borrow_mut(|(_, spare)| {
+            while spare.len() < 32 {
+                spare.push(cx.focus_handle());
+            }
+        });
         let page = if self.watching.is_some() {
             self.render_watching(window, cx).into_any_element()
         } else if self.live.is_some() {
@@ -2846,12 +3846,36 @@ impl Render for Shell {
             Chrome::Linux(tiling) => !tiling.is_tiled() && !window.is_maximized(),
             _ => false,
         };
+        // While watching the picture gets the whole window; the title bar
+        // comes over it when the mouse goes to the top (or is pinned).
+        let watching = self.watching.is_some();
+        let top_up = !watching
+            || self.bars_pinned
+            || self.watch_status
+            || self.top_hovered
+            || self.top_shown.is_some_and(|t| t.elapsed() < BAR_LINGER);
+        let bar = top_up.then(|| {
+            titlebar(chrome, window, self.update_badge(cx))
+                .when(watching, |d| d.absolute().top_0().left_0())
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.top_hovered = *hovered;
+                    if !hovered && this.watching.is_some() {
+                        this.show_top(cx);
+                    }
+                }))
+        });
+        let (bar_in_flow, bar_over) = if watching { (None, bar) } else { (bar, None) };
         root.flex()
             .flex_col()
+            .relative()
             .bg(rgb(BG))
             .when(framed, |d| d.border_1().border_color(rgb(0x2c2c34)))
-            .child(titlebar(chrome, window, self.update_badge(cx)))
+            .when(watching, |d| {
+                d.on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| this.watch_mouse_moved(e, window, cx)))
+            })
+            .children(bar_in_flow)
             .child(div().flex_1().min_h_0().relative().child(page))
+            .children(bar_over)
             .when_some(
                 match chrome {
                     Chrome::Linux(tiling) => Some(resize_edges(tiling)),

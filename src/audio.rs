@@ -61,6 +61,14 @@ pub fn sound_apps() -> Vec<SoundApp> {
     Vec::new()
 }
 
+/// Apps recording the microphone right now (Windows; empty elsewhere).
+pub fn mic_apps() -> Vec<String> {
+    #[cfg(windows)]
+    return crate::win::mic_apps();
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
 /// Undoes what sending some apps' sound set up (Linux: the virtual output). Call when the
 /// session ends, before the program may exit.
 pub fn stop_capture() {
