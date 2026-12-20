@@ -365,6 +365,8 @@ struct Shell {
     monitor: u32,
     windows: Vec<WindowTarget>,
     pick_window: bool,
+    /// "Window": every open window is listed, not only the first few.
+    show_all_windows: bool,
     window_id: Option<String>,
     /// Apps with sound, for "All except…" and "Only…".
     apps: Vec<SoundApp>,
@@ -466,6 +468,7 @@ impl Shell {
             monitor: cfg.host_monitor.unwrap_or(0),
             windows: Vec::new(),
             pick_window: false,
+            show_all_windows: false,
             window_id: None,
             apps: Vec::new(),
             window_screens: Vec::new(),
@@ -2431,10 +2434,19 @@ impl Shell {
         if !self.pick_window {
             return None;
         }
+        // A few rows, then "Show all": a list that scrolls inside the page
+        // that scrolls catches the wheel half the time.
+        const FEW: usize = 5;
+        let many = self.windows.len() > FEW + 1;
+        let picked_at = self.windows.iter().position(|w| self.window_id.as_deref() == Some(w.id.as_str()));
+        let shown = |i: usize| !many || self.show_all_windows || i < FEW || Some(i) == picked_at;
+        let hidden = (0..self.windows.len()).filter(|&i| !shown(i)).count();
         let rows: Vec<Stateful<Div>> = self
             .windows
             .iter()
-            .map(|w| {
+            .enumerate()
+            .filter(|(i, _)| shown(*i))
+            .map(|(_, w)| {
                 let id = w.id.clone();
                 let on = self.window_id.as_deref() == Some(id.as_str());
                 let app = if w.app.is_empty() { w.title.clone() } else { app_name(&w.app) };
@@ -2466,16 +2478,20 @@ impl Shell {
                             },
                         ))),
                 )
-                .child(
-                    div()
-                        .id("win-list")
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .children(rows),
-                )
+                .child(div().flex().flex_col().gap(px(4.)).children(rows))
+                .children(many.then(|| {
+                    let label = if self.show_all_windows {
+                        "Show fewer".to_string()
+                    } else {
+                        format!("Show all {} windows ({hidden} more)", self.windows.len())
+                    };
+                    div().flex().child(chip("windows-more".into(), label, false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.show_all_windows = !this.show_all_windows;
+                            cx.notify();
+                        },
+                    )))
+                }))
                 .children(empty.then(|| hint("No windows found. Open the game, then press Refresh."))),
         )
     }
@@ -2680,7 +2696,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(div().id("app-list").max_h(px(176.)).overflow_y_scroll().child(div().flex().flex_wrap().gap(px(6.)).children(chips)))
+                .child(div().flex().flex_wrap().gap(px(6.)).children(chips))
                 .child(hint(explain)),
         )
     }
