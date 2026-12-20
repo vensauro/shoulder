@@ -100,6 +100,101 @@ pub const ALPN_WEB: &[u8] = b"h3";
 pub struct WebCerts {
     dir: PathBuf,
     current: std::sync::Mutex<Option<(u64, Arc<rustls::sign::CertifiedKey>)>>,
+    /// A real certificate for the server's domain, when there is one: browsers
+    /// then trust the server like any website, and links don't expire.
+    trusted: Option<AcmeCert>,
+}
+
+/// The Let's Encrypt certificate a Traefik (Dokploy's, for one) got for
+/// `domain`, read from its `acme.json`. Read again when the file changes,
+/// as Traefik renews it.
+pub struct AcmeCert {
+    path: PathBuf,
+    domain: String,
+    /// When the file was last looked at, its modification time then, and the
+    /// certificate it held.
+    state: std::sync::Mutex<AcmeState>,
+}
+
+#[derive(Default)]
+struct AcmeState {
+    checked: Option<std::time::Instant>,
+    modified: Option<std::time::SystemTime>,
+    cert: Option<Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl AcmeCert {
+    pub fn new(path: PathBuf, domain: String) -> Self {
+        let a = AcmeCert { path, domain: domain.trim().to_ascii_lowercase(), state: Default::default() };
+        match a.get() {
+            Some(_) => println!("Browsers get the certificate for {} from {}", a.domain, a.path.display()),
+            None => eprintln!(
+                "warning: no certificate for {} in {} yet: browsers get short-lived ones until there is",
+                a.domain,
+                a.path.display()
+            ),
+        }
+        a
+    }
+
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// The certificate, looking at the file again at most once a minute.
+    fn get(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let mut s = self.state.lock().unwrap();
+        if s.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return s.cert.clone();
+        }
+        s.checked = Some(std::time::Instant::now());
+        let modified = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if modified.is_some() && modified == s.modified {
+            return s.cert.clone();
+        }
+        s.modified = modified;
+        match std::fs::read(&self.path).map_err(anyhow::Error::from).and_then(|b| acme_cert(&b, &self.domain)) {
+            Ok(c) => s.cert = Some(c),
+            Err(e) => eprintln!("relay: certificate for {} from {}: {e:#}", self.domain, self.path.display()),
+        }
+        s.cert.clone()
+    }
+}
+
+/// Finds `domain`'s certificate in a Traefik `acme.json`: under each resolver,
+/// `Certificates` holds `{domain: {main, sans}, certificate, key}`, the last
+/// two base64 of PEM.
+fn acme_cert(json: &[u8], domain: &str) -> Result<Arc<rustls::sign::CertifiedKey>> {
+    use base64::Engine;
+    use rustls::pki_types::pem::PemObject;
+    let v: serde_json::Value = serde_json::from_slice(json).context("not JSON")?;
+    let covers = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        name == domain || name.strip_prefix("*.").is_some_and(|rest| domain.split_once('.').is_some_and(|(_, d)| d == rest))
+    };
+    let entry = v
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
+        .filter_map(|r| r.get("Certificates").and_then(|c| c.as_array()))
+        .flatten()
+        .find(|c| {
+            let d = &c["domain"];
+            d["main"].as_str().is_some_and(covers)
+                || d["sans"].as_array().is_some_and(|s| s.iter().filter_map(|n| n.as_str()).any(covers))
+        })
+        .with_context(|| format!("no certificate for {domain} in it"))?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let chain = b64.decode(entry["certificate"].as_str().unwrap_or_default()).context("bad certificate")?;
+    let key = b64.decode(entry["key"].as_str().unwrap_or_default()).context("bad key")?;
+    let chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(&chain).collect::<std::result::Result<_, _>>().context("bad certificate PEM")?;
+    if chain.is_empty() {
+        anyhow::bail!("empty certificate");
+    }
+    let key = PrivateKeyDer::from_pem_slice(&key).context("bad key PEM")?;
+    let key = rustls::crypto::ring::sign::any_supported_type(&key)?;
+    Ok(Arc::new(rustls::sign::CertifiedKey::new(chain, key)))
 }
 
 const PERIOD: u64 = 6 * 86400;
@@ -113,8 +208,14 @@ fn unix_now() -> u64 {
 }
 
 impl WebCerts {
-    pub fn new(dir: PathBuf) -> Arc<Self> {
-        Arc::new(WebCerts { dir, current: Default::default() })
+    pub fn new(dir: PathBuf, trusted: Option<AcmeCert>) -> Arc<Self> {
+        Arc::new(WebCerts { dir, current: Default::default(), trusted })
+    }
+
+    /// The domain browsers should use, when the server has a real certificate
+    /// for it now.
+    pub fn trusted_domain(&self) -> Option<String> {
+        self.trusted.as_ref().filter(|t| t.get().is_some()).map(|t| t.domain().to_string())
     }
 
     /// The certificate and key of period `k`, made the first time it's asked for.
@@ -163,6 +264,9 @@ impl WebCerts {
     }
 
     fn certified(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        if let Some(c) = self.trusted.as_ref().and_then(|t| t.get()) {
+            return Some(c);
+        }
         let k = unix_now() / PERIOD;
         let mut cur = self.current.lock().unwrap();
         if let Some((ck, key)) = &*cur {
@@ -316,4 +420,46 @@ pub fn lan_ip() -> Option<std::net::IpAddr> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("8.8.8.8:80").ok()?; // no packet is sent; this only picks a route
     Some(s.local_addr().ok()?.ip())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Traefik acme.json holding one certificate for `names`, as Traefik writes it.
+    pub fn fake_acme_json(names: &[&str]) -> String {
+        use base64::Engine;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(names.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let pem = |label: &str, der: &[u8]| format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", b64.encode(der));
+        serde_json::json!({
+            "letsencrypt": {
+                "Account": { "Email": "", "Registration": null, "PrivateKey": "", "KeyType": "4096" },
+                "Certificates": [{
+                    "domain": { "main": names[0], "sans": &names[1..] },
+                    "certificate": b64.encode(pem("CERTIFICATE", cert.der())),
+                    "key": b64.encode(pem("PRIVATE KEY", &key.serialize_der())),
+                    "Store": "default"
+                }]
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn reads_traefik_acme_json() {
+        let json = fake_acme_json(&["watch.example.com", "www.example.com"]);
+        assert!(acme_cert(json.as_bytes(), "watch.example.com").is_ok());
+        assert!(acme_cert(json.as_bytes(), "www.example.com").is_ok());
+        assert!(acme_cert(json.as_bytes(), "other.example.com").is_err());
+        let wild = fake_acme_json(&["*.example.com"]);
+        assert!(acme_cert(wild.as_bytes(), "play.example.com").is_ok());
+        assert!(acme_cert(wild.as_bytes(), "a.b.example.com").is_err());
+        // A resolver with no certificates yet (null) is fine.
+        assert!(acme_cert(br#"{"letsencrypt":{"Certificates":null}}"#, "x.com").is_err());
+    }
 }

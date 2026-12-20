@@ -44,10 +44,12 @@ impl Link {
 
 /// Where the browser viewer lives. A share link is this page with the stream
 /// in its `#` part, which browsers never send to the page's server.
-/// `SHOULDER_WEB_URL` points links at another copy of it.
-pub fn web_base() -> String {
+/// `SHOULDER_WEB_URL` points links at another copy of it; else the one the
+/// server names (`server_page`), else the project's.
+pub fn web_base(server_page: Option<&str>) -> String {
     std::env::var("SHOULDER_WEB_URL")
         .ok()
+        .or(server_page.map(String::from))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://vensauro.github.io/shoulder/".into())
 }
@@ -57,7 +59,9 @@ pub fn web_base() -> String {
 ///
 /// - In the browser: `https://…/shoulder/#n=<nick>&s=<server>&fp=<hex>&wt=<hash>,<hash>`.
 ///   `wt` are the hashes of the certificates browsers meet on the server (see
-///   `tls::WebCerts`); without them the page can only offer the app.
+///   `tls::WebCerts`). A server with a real certificate for its domain gets
+///   `tls=ca` instead, and `s` is that domain. With neither, the page can
+///   only offer the app.
 /// - For the app: `shoulder://<server>/<nick>#fp=<hex>`, which the system
 ///   hands to the app once it is installed (and the page opens).
 ///
@@ -69,6 +73,8 @@ pub struct WatchLink {
     pub fp: [u8; 32],
     pub nick: String,
     pub web: Vec<String>,
+    /// The server has a certificate browsers trust by themselves.
+    pub trusted: bool,
 }
 
 impl WatchLink {
@@ -83,15 +89,12 @@ impl WatchLink {
 
     /// The browser link, when the server can take browsers.
     pub fn web(&self, base: &str) -> Option<String> {
-        (!self.web.is_empty()).then(|| {
-            format!(
-                "{base}#n={}&s={}&fp={}&wt={}",
-                self.nick,
-                self.short_addr(),
-                hex::encode(self.fp),
-                self.web.join(",")
-            )
-        })
+        let (nick, s, fp) = (&self.nick, self.short_addr(), hex::encode(self.fp));
+        if self.trusted {
+            Some(format!("{base}#n={nick}&s={s}&fp={fp}&tls=ca"))
+        } else {
+            (!self.web.is_empty()).then(|| format!("{base}#n={nick}&s={s}&fp={fp}&wt={}", self.web.join(",")))
+        }
     }
 
     /// Reads either kind of link; `None` when `s` isn't a watch link at all.
@@ -104,7 +107,7 @@ impl WatchLink {
             if nick.is_empty() {
                 return None; // a server link
             }
-            return Some(Self::from_parts(addr, nick, frag.split('&').find_map(|kv| kv.strip_prefix("fp=")), None));
+            return Some(Self::from_parts(addr, nick, frag.split('&').find_map(|kv| kv.strip_prefix("fp=")), None, false));
         }
         if !(s.starts_with("https://") || s.starts_with("http://")) {
             return None;
@@ -112,10 +115,10 @@ impl WatchLink {
         let (_, frag) = s.split_once('#')?;
         let get = |k: &str| frag.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')));
         let nick = get("n")?;
-        Some(Self::from_parts(get("s").unwrap_or(""), nick, get("fp"), get("wt")))
+        Some(Self::from_parts(get("s").unwrap_or(""), nick, get("fp"), get("wt"), get("tls") == Some("ca")))
     }
 
-    fn from_parts(addr: &str, nick: &str, fp: Option<&str>, wt: Option<&str>) -> Result<WatchLink> {
+    fn from_parts(addr: &str, nick: &str, fp: Option<&str>, wt: Option<&str>, trusted: bool) -> Result<WatchLink> {
         if addr.is_empty() {
             bail!("the link has no server address");
         }
@@ -130,6 +133,7 @@ impl WatchLink {
             fp: <[u8; 32]>::try_from(fp.as_slice()).map_err(|_| anyhow!("the fingerprint must be 32 bytes"))?,
             nick,
             web: wt.map(|w| w.split(',').filter(|h| !h.is_empty()).map(String::from).collect()).unwrap_or_default(),
+            trusted,
         })
     }
 }
@@ -166,7 +170,7 @@ mod tests {
 
     #[test]
     fn watch_links() {
-        let l = WatchLink { addr: "play.example.com:4433".into(), fp: [7; 32], nick: "ivens".into(), web: vec!["aa".into(), "bb".into()] };
+        let l = WatchLink { addr: "play.example.com:4433".into(), fp: [7; 32], nick: "ivens".into(), web: vec!["aa".into(), "bb".into()], trusted: false };
         let app = l.app();
         assert_eq!(app, format!("shoulder://play.example.com/ivens#fp={}", hex::encode([7u8; 32])));
         let back = WatchLink::parse(&app).unwrap().unwrap();
@@ -179,6 +183,11 @@ mod tests {
         assert!(WatchLink::parse("ivens").is_none());
         assert!(WatchLink::parse("https://x.test/shoulder/").is_none());
         assert!(WatchLink::parse("shoulder://a.b/ivens").unwrap().is_err());
+        // A server with a real certificate: no hashes, no expiry.
+        let ca = WatchLink { web: vec![], trusted: true, ..l.clone() };
+        let w = ca.web("https://play.example.com/").unwrap();
+        assert!(w.ends_with("&tls=ca"), "{w}");
+        assert_eq!(WatchLink::parse(&w).unwrap().unwrap(), ca);
         // An old server: no browser link, the app link still works.
         assert!(WatchLink { web: vec![], ..l }.web("https://x.test/").is_none());
     }

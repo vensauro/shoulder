@@ -1,9 +1,11 @@
 // The browser viewer: watches a shoulder stream from a share link.
 //
 // The link's `#` part names the stream: n (the host's nick), s (the server),
-// fp (the server's certificate, for "Open in the app") and wt (hashes of the
-// certificates the server shows browsers; see src/tls.rs). Browsers never
-// send the `#` part to this page's server.
+// fp (the server's certificate, for "Open in the app") and either wt (hashes
+// of the short-lived certificates the server shows browsers; see src/tls.rs)
+// or tls=ca (the server has a real certificate for its domain, so the browser
+// checks it like any website's). Browsers never send the `#` part to this
+// page's server.
 //
 // It speaks the app's protocol (src/proto.rs) over WebTransport: a control
 // stream of length-prefixed JSON, and one stream each for video, sound and the
@@ -35,6 +37,7 @@ const link = {
   server: (q.get("s") || "").trim(),
   fp: (q.get("fp") || "").trim(),
   hashes: (q.get("wt") || "").split(",").filter(Boolean),
+  trusted: q.get("tls") === "ca",
 };
 const validNick = (n) => /^[a-z0-9_-]{2,32}$/.test(n);
 const withPort = (a) => (/^\[.*\]:\d+$/.test(a) || /^[^:]+:\d+$/.test(a) ? a : a.includes(":") && !a.startsWith("[") ? `[${a}]:${DEFAULT_PORT}` : `${a}:${DEFAULT_PORT}`);
@@ -69,7 +72,7 @@ function setUpIntro() {
     $("watch-here").disabled = true;
     $("watch-here").style.opacity = 0.5;
     $("hint").hidden = true;
-  } else if (!link.hashes.length) {
+  } else if (!link.hashes.length && !link.trusted) {
     showError("This link is for the app only: the server is too old for browsers.");
     $("watch-here").hidden = true;
   }
@@ -453,9 +456,10 @@ const watcher = {
 
   async session() {
     status("Connecting…");
-    const t = new WebTransport(`https://${withPort(link.server)}/shoulder`, {
-      serverCertificateHashes: link.hashes.map((h) => ({ algorithm: "sha-256", value: b64url(h) })),
-    });
+    const t = new WebTransport(
+      `https://${withPort(link.server)}/shoulder`,
+      link.trusted ? {} : { serverCertificateHashes: link.hashes.map((h) => ({ algorithm: "sha-256", value: b64url(h) })) },
+    );
     this.transport = t;
     t.closed.catch(() => {});
     await t.ready;
@@ -516,7 +520,9 @@ const watcher = {
 function reachMessage(e, attempt) {
   const msg = String((e && e.message) || e || "");
   if (/handshake|certificate|Opening|WebTransportError/i.test(msg) && attempt >= 2) {
-    return `Can't reach ${link.server} from this browser. The link may be too old (they work for about a week): ask for a new one, or open it in the app. Still trying…`;
+    return link.trusted
+      ? `Can't reach ${link.server} from this browser (is its UDP port open?). You can open it in the app instead. Still trying…`
+      : `Can't reach ${link.server} from this browser. The link may be too old (they work for about a week): ask for a new one, or open it in the app. Still trying…`;
   }
   return "Connection lost. Reconnecting…";
 }

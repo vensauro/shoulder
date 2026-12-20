@@ -108,7 +108,16 @@ pub enum ServerMsg {
     Share {
         /// SHA-256 of the certificates browsers may meet here (WebTransport's
         /// `serverCertificateHashes`), base64url: the one in use now, then the next.
+        /// Empty when `domain` is set.
         web: Vec<String>,
+        /// The server has a real certificate for this domain: browsers reach
+        /// it there and trust it like any website, so links don't expire.
+        #[serde(default)]
+        domain: Option<String>,
+        /// Where the browser viewer page is, when the server says
+        /// (else the app's default).
+        #[serde(default)]
+        page: Option<String>,
     },
 }
 

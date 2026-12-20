@@ -3147,7 +3147,9 @@ impl Shell {
                     ));
                 if let Some(link) = l.share_web.clone().or_else(|| l.share_app.clone()) {
                     let copied = l.copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                    let note = if l.share_web.is_some() {
+                    let note = if l.share_web.as_deref().is_some_and(|w| w.ends_with("&tls=ca")) {
+                        "Opens in the app if they have it, otherwise in their browser."
+                    } else if l.share_web.is_some() {
                         "Opens in the app if they have it, otherwise in their browser. It works for about a week."
                     } else {
                         "Only for friends who have the app: this server is too old to take browsers."

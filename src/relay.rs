@@ -50,6 +50,18 @@ pub struct ServeArgs {
     /// Folder for the server certificate (keeps the link fingerprint stable)
     #[arg(long)]
     pub data: Option<PathBuf>,
+    /// The domain browsers reach this server by, with a real certificate for
+    /// it in --acme-json. Share links then point there and don't expire.
+    #[arg(long, env = "SHOULDER_DOMAIN")]
+    pub domain: Option<String>,
+    /// A Traefik acme.json holding a Let's Encrypt certificate for --domain
+    /// (on Dokploy, its Traefik's, mounted read-only)
+    #[arg(long, env = "SHOULDER_ACME_JSON")]
+    pub acme_json: Option<PathBuf>,
+    /// Where the browser viewer page is, for share links. Default with
+    /// --domain: https://<domain>/
+    #[arg(long, env = "SHOULDER_PAGE")]
+    pub page: Option<String>,
 }
 
 pub async fn serve(mut a: ServeArgs) -> Result<()> {
@@ -57,8 +69,21 @@ pub async fn serve(mut a: ServeArgs) -> Result<()> {
     a.password = a.password.filter(|p| !p.trim().is_empty());
     let dir = a.data.unwrap_or_else(|| tls::data_dir().join("server"));
     let id = tls::load_or_create(&dir)?;
-    let web = tls::WebCerts::new(dir.join("web"));
+    a.domain = a.domain.filter(|d| !d.trim().is_empty());
+    let trusted = match (&a.domain, a.acme_json.clone().filter(|p| !p.as_os_str().is_empty())) {
+        (Some(d), Some(p)) => Some(tls::AcmeCert::new(p, d.clone())),
+        (Some(d), None) => {
+            eprintln!("warning: --domain {d} without --acme-json: browsers get short-lived certificates");
+            None
+        }
+        (None, _) => None,
+    };
+    let web = tls::WebCerts::new(dir.join("web"), trusted);
     let ep = tls::server_endpoint(&id, web.clone(), a.listen)?;
+    let page = a
+        .page
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| a.domain.as_ref().map(|d| format!("https://{d}/")));
     let port = a.listen.port();
     let public = a
         .public
@@ -78,6 +103,7 @@ pub async fn serve(mut a: ServeArgs) -> Result<()> {
     }
     println!("Browsers can watch too, from share links (WebTransport on the same UDP port).\n");
     let relay = Relay::new(a.password, None, Some(web));
+    *relay.page.lock().unwrap() = page;
     tokio::select! {
         _ = relay.run(ep) => {}
         _ = tokio::signal::ctrl_c() => {}
@@ -93,6 +119,8 @@ pub struct Relay {
     next_id: AtomicU64,
     /// The certificates browsers meet, for hosts' share links.
     web: Option<Arc<tls::WebCerts>>,
+    /// Where the browser viewer page is, when this server says.
+    page: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -267,6 +295,7 @@ impl Relay {
             only_room,
             next_id: AtomicU64::new(1),
             web,
+            page: Mutex::default(),
         })
     }
 
@@ -283,6 +312,15 @@ impl Relay {
                 }
             });
         }
+    }
+
+    /// How browsers reach this server, for hosts' share links.
+    fn share_msg(&self) -> Option<ServerMsg> {
+        let web = self.web.as_ref()?;
+        Some(match web.trusted_domain() {
+            Some(domain) => ServerMsg::Share { web: Vec::new(), domain: Some(domain), page: self.page.lock().unwrap().clone() },
+            None => ServerMsg::Share { web: web.hashes(), domain: None, page: self.page.lock().unwrap().clone() },
+        })
     }
 
     fn room(&self, name: &str) -> Arc<Mutex<Room>> {
@@ -360,8 +398,10 @@ impl Relay {
                             old.conn.close(1, b"another host connection replaced this one");
                         }
                         let _ = ctx.send(ServerMsg::Welcome);
-                        if let Some(web) = self.web.as_ref().filter(|_| share) {
-                            let _ = ctx.send(ServerMsg::Share { web: web.hashes() });
+                        if share {
+                            if let Some(m) = self.share_msg() {
+                                let _ = ctx.send(m);
+                            }
                         }
                         r.protected = protected;
                         r.host = Some(HostSlot { id, ctrl: ctx.clone(), conn: conn.clone(), adapts });
@@ -443,15 +483,20 @@ impl Relay {
                 // The certificates browsers meet change every few days: links
                 // made from then on need the new hashes.
                 let reshare = {
-                    let (web, ctx) = (self.web.clone().filter(|_| share), ctx.clone());
+                    let (me, ctx) = (self.clone(), ctx.clone());
                     async move {
-                        let Some(web) = web else { return std::future::pending().await };
-                        let mut last = web.hashes();
+                        if !share {
+                            return std::future::pending().await;
+                        }
+                        let mut last = format!("{:?}", me.share_msg());
                         loop {
-                            tokio::time::sleep(Duration::from_secs(3600)).await;
-                            let now = web.hashes();
+                            tokio::time::sleep(Duration::from_secs(600)).await;
+                            let m = me.share_msg();
+                            let now = format!("{m:?}");
                             if now != last {
-                                let _ = ctx.send(ServerMsg::Share { web: now.clone() });
+                                if let Some(m) = m {
+                                    let _ = ctx.send(m);
+                                }
                                 last = now;
                             }
                         }

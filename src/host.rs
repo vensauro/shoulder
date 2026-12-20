@@ -690,7 +690,7 @@ async fn session(
         None => {
             let dir = tls::data_dir().join("host");
             let id = tls::load_or_create(&dir)?;
-            let web = tls::WebCerts::new(dir.join("web"));
+            let web = tls::WebCerts::new(dir.join("web"), None);
             let ep = tls::server_endpoint(&id, web.clone(), a.listen)?;
             tokio::spawn(Relay::new(None, Some(nick.clone()), Some(web)).run(ep.clone()));
             let port = a.listen.port();
@@ -737,13 +737,13 @@ async fn session(
     // A newer one first says how browsers reach it, for the share link.
     let mut early: Option<ServerMsg> = None;
     let mut viewers_can = vec![Codec::H264];
-    let mut web_hashes: Vec<String> = Vec::new();
+    let mut share: Option<(Vec<String>, Option<String>, Option<String>)> = None;
     for _ in 0..2 {
         let Ok(m) = tokio::time::timeout(Duration::from_secs(1), read_msg::<ServerMsg, _>(&mut crecv)).await else {
             break;
         };
         match m? {
-            Some(ServerMsg::Share { web }) => web_hashes = web,
+            Some(ServerMsg::Share { web, domain, page }) => share = Some((web, domain, page)),
             Some(m @ ServerMsg::Viewers { .. }) => {
                 if let ServerMsg::Viewers { codecs, .. } = &m {
                     viewers_can = viewer_codecs(codecs);
@@ -762,12 +762,22 @@ async fn session(
             .and_then(|h| hex::decode(h).ok())
             .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
     });
+    // With a domain the server has a real certificate for, links name the
+    // domain (on the server's port) and its page; otherwise the address
+    // friends type, with the hashes of the server's short-lived certificates.
     let share_event = {
         let (nick, addr) = (nick.clone(), with_port(&friends_server, crate::link::DEFAULT_PORT));
-        move |web: Vec<String>| {
+        move |(web, domain, page): (Vec<String>, Option<String>, Option<String>)| {
             server_fp.map(|fp| {
-                let l = crate::link::WatchLink { addr: addr.clone(), fp, nick: nick.clone(), web };
-                HostEvent::Share { web: l.web(&crate::link::web_base()), app: l.app() }
+                let port = addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(crate::link::DEFAULT_PORT);
+                let l = crate::link::WatchLink {
+                    addr: domain.as_deref().map(|d| with_port(d, port)).unwrap_or_else(|| addr.clone()),
+                    fp,
+                    nick: nick.clone(),
+                    web,
+                    trusted: domain.is_some(),
+                };
+                HostEvent::Share { web: l.web(&crate::link::web_base(page.as_deref())), app: l.app() }
             })
         }
     };
@@ -787,7 +797,7 @@ async fn session(
         protected: password.is_some(),
         lan_only_port: (a.local && a.public.is_none()).then_some(a.listen.port()),
     });
-    if let Some(e) = share_event(web_hashes) {
+    if let Some(e) = share_event(share.unwrap_or_default()) {
         report(e);
     }
 
@@ -1023,8 +1033,8 @@ async fn session(
         let report = report.clone();
         async move {
             let on_msg = |m: ServerMsg| {
-                if let ServerMsg::Share { web } = m {
-                    if let Some(e) = share_event(web) {
+                if let ServerMsg::Share { web, domain, page } = m {
+                    if let Some(e) = share_event((web, domain, page)) {
                         report(e);
                     }
                 } else if let ServerMsg::Struggling { nick, kbps } = m {

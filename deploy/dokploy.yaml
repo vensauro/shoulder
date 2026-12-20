@@ -1,0 +1,34 @@
+# Dokploy, with a domain: the relay and the browser viewer page, the page's
+# Let's Encrypt certificate (from Dokploy's Traefik) shared with the relay so
+# browsers trust it on the UDP port too. See README, "Dokploy".
+#
+# Compose Path: ./deploy/dokploy.yaml
+# Environment:  SHOULDER_PASSWORD=...  SHOULDER_DOMAIN=watch.example.com
+# Domains:      service "web", host = SHOULDER_DOMAIN, port 80, HTTPS, Let's Encrypt
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    environment:
+      SHOULDER_PASSWORD: ${SHOULDER_PASSWORD:?set SHOULDER_PASSWORD}
+      SHOULDER_DOMAIN: ${SHOULDER_DOMAIN:?set SHOULDER_DOMAIN}
+      SHOULDER_PUBLIC: ${SHOULDER_DOMAIN}
+      SHOULDER_ACME_JSON: /traefik/acme.json
+    ports:
+      - "4433:4433/udp"
+    volumes:
+      - shoulder-data:/data
+      # Traefik's folder, read-only: the relay only reads the certificate for
+      # SHOULDER_DOMAIN from acme.json. TRAEFIK_DIR if yours is elsewhere.
+      - ${TRAEFIK_DIR:-/etc/dokploy/traefik/dynamic}:/traefik:ro
+    restart: unless-stopped
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+    expose:
+      - "80"
+    restart: unless-stopped
+volumes:
+  shoulder-data:
