@@ -45,6 +45,12 @@ pub struct Config {
     pub host_monitor: Option<u32>,
     #[serde(default)]
     pub host_sound: Option<SoundChoice>,
+    /// "Everything except voice chat": known voice chats the host lets friends
+    /// hear anyway, and other apps the host counts as voice chat (exe names).
+    #[serde(default)]
+    pub host_voice_kept: Vec<String>,
+    #[serde(default)]
+    pub host_voice_added: Vec<String>,
     /// Register global Ctrl+Shift+P pause hotkey on Windows while live (opt-in).
     #[serde(default)]
     pub host_pause_hotkey: bool,

@@ -14,6 +14,8 @@ use gpui::{
 };
 use unicode_segmentation::*;
 
+use super::Tagged;
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("TextInput")),
@@ -44,11 +46,31 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             masked,
+            name: "",
         }
+    }
+
+    /// Names the field for the devtools control port.
+    pub fn named(mut self, name: &'static str) -> Self {
+        self.name = name;
+        self
     }
 
     pub fn text(&self) -> String {
         self.content.to_string()
+    }
+
+    /// Puts `text` in the field, the cursor at its end.
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = text.to_string().into();
+        self.selected_range = text.len()..text.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    pub fn masked(&self) -> bool {
+        self.masked
     }
 }
 
@@ -74,6 +96,8 @@ actions!(
 
 pub struct TextInput {
     masked: bool,
+    /// What the devtools control port calls it.
+    name: &'static str,
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
@@ -731,6 +755,7 @@ impl Render for TextInput {
                     })
                     .child(TextElement { input: cx.entity() }),
             )
+            .tag("input", self.name, self.placeholder.clone())
     }
 }
 

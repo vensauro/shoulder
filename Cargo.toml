@@ -24,6 +24,9 @@ client = [
     "dep:windows",
     "dep:windows-core",
 ]
+# A control port that lets agents and scripts drive the running app (see
+# src/ui/devtools.rs and tools/devtools-mcp). Never in release builds.
+devtools = ["client", "dep:raw-window-handle", "windows?/Win32_Storage_Xps"]
 
 [dependencies]
 anyhow = "1"
@@ -50,6 +53,7 @@ unicode-segmentation = { version = "1", optional = true }
 opus2 = { version = "0.4", features = ["bundled"], optional = true }
 yuvutils-rs = { version = "0.8", optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true }
+raw-window-handle = { version = "0.6", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"], optional = true }

@@ -1,0 +1,81 @@
+# shoulder: UX review
+
+A walk through the desktop app (v0.5.1, Windows) against Nielsen's 10
+usability heuristics and Hick's Law (fewer, clearer choices at each step;
+progressive disclosure; sensible defaults). It was driven live through the
+devtools control port; the live (hosting) and watching-with-a-picture screens
+were read from `src/ui/mod.rs`, since going live or watching a real person was
+out of bounds.
+
+Severity: 0 = not a problem, 1 = cosmetic, 2 = minor, 3 = major, 4 = catastrophe.
+
+What already works well, and should stay: one main action per tab, a big
+primary button with "Enter to …" under it, errors in plain words, the "isn't
+live yet, this starts by itself" waiting screen, Remove asking first with the
+exact list of what goes, the update badge only when there is one, the quality
+summary on the closed drawer, and choices remembered between runs.
+
+## Fixed in this pass
+
+| # | Where | Issue | Heuristic | Sev | Fix |
+|---|-------|-------|-----------|-----|-----|
+| 1 | Settings → Watch/Host | Text typed in Settings and never saved was used anyway: Watch showed `Server: not a server!!` and watched with it, and it vanished on restart. Settings has a Save button, so unsaved edits shouldn't act. | 4 Consistency, 5 Error prevention | 3 | Leaving Settings without saving puts its three fields back as they were on opening it. Save keeps them. |
+| 2 | Settings | No way out without saving except clicking another tab; Esc did nothing. | 3 User control and freedom | 2 | Esc leaves Settings without saving, back to the tab you came from. The hint says so: "Enter to save · Esc to leave without saving". |
+| 3 | Watch/Host → Settings redirect | When the server was missing or invalid, the app sent you to Settings with the error but put the cursor in "Your nick", not the field to fix. | 9 Help users recover from errors | 2 | The server address field gets the focus. |
+| 4 | Host → Quality & options | Presets and the separate resolution/FPS/Mbps choices showed at once (12 choices). The preset labels left out the bitrate, so the saved 1080p · 60 · 6 Mbps matched none and none was highlighted, though "Balanced (1080p60)" looked like it. | Hick's Law; 1 Visibility of system status; 6 Recognition over recall | 2 | Presets first, with their full values ("Balanced · 1080p 60 fps · 10 Mbps"), plus a "Custom…" chip. The separate choices show only under Custom, which is picked by itself when the saved quality is no preset. |
+| 5 | Settings | "Remove from this computer" sat between Version and Diagnostics, so the one action that can't be undone was in the middle of routine ones. | 5 Error prevention | 2 | It's now the last section. |
+| 6 | Settings vs Host | Two fields both called "Your nick" held different values (benchy / ivens), with nothing saying how they differ. The Settings subtitle talked only about the server. | 4 Consistency; 2 Match with the real world | 2 | Settings' field is "Your nick when watching", its hint points to the Host tab for the hosting nick, and the subtitle says "Your nick and the server…". (Merging them is proposal P2.) |
+| 7 | Whole window | The forms had a fixed width (460/560 px): a narrow window cut them off on both sides, with no way to scroll sideways. | 7 Flexibility; 8 Aesthetic design | 2 | Forms shrink to the window (max width kept), and the window has a minimum size (520×420) below which nothing fits. |
+| 8 | Watching bar | In a narrow window Stats and Fullscreen fell off the right edge; the "isn't live yet" line touched the edges. | 7 Flexibility | 2 | The bar wraps onto a second row; the status text has side padding and is centred. |
+| 9 | Watch tab hint | "Enter to watch · F11 fullscreen · Esc to come back" taught keys for a screen you're not on yet, and F11 differs from the "Fullscreen (F)" the watching bar shows. | 8 Minimalist design; 4 Consistency | 1 | Just "Enter to watch". The watching screen already shows its own keys. |
+| 10 | Host → Camera | Camera's refresh chip was a bare "↻" while Sound's and Device's say "↻ Refresh". | 4 Consistency | 1 | "↻ Refresh" everywhere. |
+
+## Second pass: what to share and what friends hear
+
+The Host tab's two most important choices were the weakest part of the app.
+
+| # | Where | Issue | Heuristic | Sev | Fix |
+|---|-------|-------|-----------|-----|-----|
+| 11 | Host → Capture | Screens were text chips ("Screen 2 · 1440×2560"), the same as "Window…" and "Device…". You had to read and work out which screen is which. | 2 Match with the real world; 6 Recognition over recall | 2 | "Share" shows each screen as a tile in its own shape (a portrait screen is tall and narrow), its number inside and its resolution under it. Window and Device are tiles of the same height, captioned "one app" and "OBS, capture card". |
+| 12 | Host → Window picker | Windows were chips "app — title" cut at 38 characters, wrapping in a grid that was hard to scan. Shoulder's own window was in the list. | 8 Aesthetic design; 6 Recognition over recall | 2 | One row per window: the app's name, its title under it (left out when it only repeats the name), with a radio mark. Shoulder's own window is left out. "↻ Refresh" sits by the heading, and an empty list says what to do. |
+| 13 | Host → Sound | Four modes (All / All except… / Only… / Off), then a grid of raw exe names, then two lines of help. To keep Discord out you had to know to pick "All except…" and then find Discord in the grid. Nothing tied the sound to what you share. | Hick's Law; 5 Error prevention; 7 Flexibility | 3 | Sound is now up to five plain-language choices that fit what you share, each with a line saying what it means. The one that fits best is marked "Suggested":<br>• **Only *App*** when sharing a window: just that window's app.<br>• **Only apps on Screen *N*** when sharing one of several screens: the apps with a window on that screen that make sound (voice chats left out).<br>• **Everything except voice chat** when a known voice chat is running (Discord, TeamSpeak, Mumble, Zoom, Teams, Slack…).<br>• **Everything**, which warns "Includes Discord: friends will hear themselves." when a voice chat is running.<br>• **No sound**.<br>• **Choose apps…** opens the old picker as a fallback, with picked apps first and friendly names. |
+| 14 | Host → Sound | When you change what you share, a sound choice made for the old window or screen would quietly stop fitting. | 1 Visibility; 4 Consistency | 2 | If you picked "Only *App*" or "Only apps on Screen *N*", the sound follows when you pick another window or screen. |
+| 15 | Host → Choose apps | The list showed only apps that had already made sound, so a game that hadn't played anything yet couldn't be picked. The "♪ = playing now" help showed even when no app had the ♪. | 6 Recognition over recall; 8 Minimalist design | 1 | The list also shows apps with an open window. Order: picked, playing, made sound, then open windows. The ♪ help only shows when a ♪ does. |
+| 16 | Host → Sound, first time | Someone hosting for the first time had to read the sound choices and pick one, though the right one was already marked "Suggested". | 7 Flexibility and efficiency; Hick's Law | 2 | Until a sound choice is saved or clicked, the suggested one is picked, and it changes with what is shared (a window, then a screen). Once the user clicks a choice, it stays. |
+| 17 | Host → Everything except voice chat | Which apps counted as voice chat was a fixed list you couldn't see or change. A call in an app not on the list (a browser call, a new Discord client) wasn't caught, and a messenger you wanted friends to hear (say Telegram playing a video) was always left out. | 1 Visibility; 3 User control and freedom; 5 Error prevention | 2 | The list is bigger (Discord clients, gamer voice apps, meeting apps, messengers with calls). When this choice is picked, the voice chats found show under it as ticked chips ("✓ Discord"): untick one to let friends hear it. Apps recording the microphone right now also show, unticked, as "*App* · on the mic", so a call in an app not on the list can be ticked. Games with voice chat use the mic too, so the mic alone never leaves an app out. Choices are remembered (`host_voice_kept`, `host_voice_added`) when you go live. |
+
+How the screen suggestion works: `win::window_monitor` (new, in `src/win.rs`)
+asks Windows which screen each open window is on. That is matched against the
+apps that have an audio session, and the screen's apps are sent as an "Only"
+list. Apps opened on that screen after going live aren't in the list; picking
+the suggestion again (or switching screens) refreshes it. On Linux the window
+and "except voice chat" suggestions work where the app knows window app names
+and per-app sound (PipeWire); the per-screen one is Windows only.
+
+Left for later:
+- Keep the "apps on this screen" list current while live, so apps opened later are included. Today it's fixed when you go live; doing this needs the host to update its capture list.
+- Small previews of each screen and window, instead of the plain tiles and rows.
+
+## Proposals (not done: bigger, or not verifiable without going live)
+
+| # | Where | Issue | Heuristic | Sev | Proposal |
+|---|-------|-------|-----------|-----|----------|
+| P1 | Host tab | At the default 1280×760 the Go live button is below the fold, under capture (4 choices), sound (4 + an app list), camera (5+) and the drawer. First-time hosts see a wall of chips. | Hick's Law; 8 Minimalist design | 3 | Keep nick, password and Go live up top; show each section as a one-line summary ("Sound: all except Discord, redylive…  Change") that opens on click, like the quality drawer already does. Or keep the Go live bar pinned to the bottom of the window. |
+| P2 | Nicks | Two nicks (watching / hosting) are one concept to most people. | 4 Consistency; Hick's Law | 2 | One "Your nick" in Settings used for both; the Host tab shows it with "Change". Needs a config migration (`viewer_nick` / `host_nick`). |
+| P3 | Live screen | A fixed 500 + 48 + 480 px row: below ~1030 px wide the preview is cut off, and the column doesn't scroll. | 7 Flexibility | 2 | Let the two columns wrap and the page scroll. Not done because it can't be checked here without going live. |
+| P4 | Error lines | Errors stay after the input is corrected (e.g. the server error stays up while you retype the address), and they show above the button, away from the field they're about, pushing the button down. | 1 Visibility; 9 Recover from errors | 2 | Clear an error when its field changes (needs a change event from `TextInput`), and put field errors right under their field with a red border. |
+| P5 | Saved server that doesn't parse | A bad saved address is dropped silently, and Watch then says "First, the server your friends use." as if none was ever set. | 9 Recover from errors | 1 | Keep the bad text in the field and show the parse error. |
+| P6 | Keyboard | Tab only cycles the text fields; chips, tabs and buttons can't be reached or pressed from the keyboard. | 7 Flexibility (accessibility) | 2 | Focus rings and Tab/Space on chips and buttons; Ctrl+1/2/3 for the tabs. |
+| P7 | Watching volume | The volume control is ten bars 11 px wide each: hard to hit (Fitts's Law). | 7 Flexibility | 1 | Bigger hit area for the whole control (click/drag along it); the scroll wheel and ↑/↓ already work. |
+| P8 | Host: Enter goes live | On the Host tab the cursor starts in "Stream password", and Enter there starts streaming the screen straight away. That's quick, but easy to hit while tabbing through. | 5 Error prevention | 1 | Fine to keep; or make Enter only go live from the nick or password field after it was typed in this visit. |
+| P9 | Sound hint | "♪ = playing now" is explained even when no app has the ♪; the hint is two lines of small text under the chips. | 8 Minimalist design | 1 | Show the ♪ explanation only when one is shown; shorten the rest. |
+| P10 | Help | There's no in-app help beyond hints (e.g. what a server is, how a friend gets started). | 10 Help and documentation | 1 | A "How does this work?" link to a short page on the release site, from the Watch tab's empty state. |
+
+## Files
+
+- `src/ui/mod.rs`: fixes 1–17.
+- `src/ui/text_input.rs`: `TextInput::set_text`, to put the saved values back (fix 1).
+- `src/win.rs`: `window_monitor`, which screen a window is on (fix 13).
+- `src/win.rs`: `mic_apps`, the apps recording the default microphone now; `session_pids` takes the device direction (fix 17).
+- `src/audio.rs`: `mic_apps`, empty outside Windows (fix 17).
+- `src/config.rs`: `host_voice_kept` and `host_voice_added` (fix 17).

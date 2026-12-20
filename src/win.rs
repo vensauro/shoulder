@@ -122,13 +122,13 @@ fn com() {
     }
 }
 
-/// Session process ids on the default output, with whether each plays now.
-fn session_pids() -> Result<Vec<(u32, bool)>> {
+/// Session process ids on the default output (or microphone), with whether each plays (records) now.
+fn session_pids(flow: EDataFlow) -> Result<Vec<(u32, bool)>> {
     com();
     let mut out = Vec::new();
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let dev = en.GetDefaultAudioEndpoint(flow, eConsole)?;
         let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None)?;
         let sessions = mgr.GetSessionEnumerator()?;
         for i in 0..sessions.GetCount()? {
@@ -147,7 +147,7 @@ fn session_pids() -> Result<Vec<(u32, bool)>> {
 
 /// Apps that have played sound since they started, playing ones first.
 pub fn audio_apps() -> Vec<App> {
-    let Ok(pids) = std::thread::spawn(session_pids).join().unwrap_or_else(|_| Err(anyhow!("panic"))) else {
+    let Ok(pids) = std::thread::spawn(|| session_pids(eRender)).join().unwrap_or_else(|_| Err(anyhow!("panic"))) else {
         return Vec::new();
     };
     let procs = processes();
@@ -166,6 +166,25 @@ pub fn audio_apps() -> Vec<App> {
     let mut v: Vec<App> = by_exe.into_values().collect();
     v.sort_by_key(|a| (!a.active, a.exe.to_ascii_lowercase()));
     v
+}
+
+/// Apps recording the default microphone right now (executable names): a
+/// voice chat in a call, but also a game with voice chat on or a recorder.
+pub fn mic_apps() -> Vec<String> {
+    let Ok(pids) = std::thread::spawn(|| session_pids(eCapture)).join().unwrap_or_else(|_| Err(anyhow!("panic"))) else {
+        return Vec::new();
+    };
+    let procs = processes();
+    let me = std::process::id();
+    let mut out: Vec<String> = Vec::new();
+    for (pid, active) in pids {
+        let root = app_root(&procs, pid);
+        let Some(p) = procs.get(&root) else { continue };
+        if active && pid != me && !out.iter().any(|e| e.eq_ignore_ascii_case(&p.exe)) {
+            out.push(p.exe.clone());
+        }
+    }
+    out
 }
 
 /// The root process of each running copy of `exe`.
@@ -327,7 +346,7 @@ fn wanted(pick: &AppAudio) -> Vec<(u32, bool)> {
                 vec![(me, false)]
             } else {
                 // Several separate copies: leave out the one with a sound session.
-                let playing = session_pids()
+                let playing = session_pids(eRender)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|(p, _)| app_root(&procs, p))
@@ -335,7 +354,7 @@ fn wanted(pick: &AppAudio) -> Vec<(u32, bool)> {
                 vec![(playing.unwrap_or(roots[0]), false)]
             }
         }
-        AppAudio::Except(exes) => session_pids()
+        AppAudio::Except(exes) => session_pids(eRender)
             .unwrap_or_default()
             .into_iter()
             .map(|(p, _)| app_root(&procs, p))
@@ -545,6 +564,19 @@ pub fn register_pause_hotkey(on_press: impl Fn() + Send + 'static) -> Option<Glo
             None
         }
     }
+}
+
+/// The screen (`Monitor::index`) showing most of a window from `windows()`
+/// (its `hwnd=0x...` id), for "the sound of the apps on this screen".
+pub fn window_monitor(id: &str, monitors: &[Monitor]) -> Option<u32> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    let hwnd = usize::from_str_radix(id.strip_prefix("hwnd=0x")?, 16).ok()?;
+    let m = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONULL) };
+    if m.0.is_null() {
+        return None;
+    }
+    monitors.iter().find(|x| x.handle == m.0 as usize as u64).map(|x| x.index)
 }
 
 /// Visible top-level windows on Windows: `(hwnd=0x..., title, exe_name)`.
