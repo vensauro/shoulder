@@ -4418,7 +4418,7 @@ fn live_stat(label: &'static str, value: String, graph: Option<Div>) -> Div {
                 .items_end()
                 .justify_between()
                 .gap(px(8.))
-                .child(div().text_size(px(22.)).font_weight(gpui::FontWeight::BOLD).child(value))
+                .child(div().flex_none().text_size(px(22.)).font_weight(gpui::FontWeight::BOLD).child(value))
                 .children(graph),
         )
         .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(label))
@@ -4430,10 +4430,20 @@ fn sparkline(values: &[f32]) -> Div {
     const H: f32 = 26.;
     let max = values.iter().copied().fold(0.5_f32, f32::max);
     let n = values.len();
-    div().flex().items_end().gap(px(1.)).h(px(H)).children(values.iter().enumerate().map(|(i, v)| {
-        let h = (v / max * H).clamp(1., H);
-        div().w(px(3.)).h(px(h)).rounded(px(1.)).bg(rgb(if i + 1 == n { ACCENT_HOVER } else { 0x3d3580 }))
-    }))
+    // Takes the room it has and cuts the oldest bars off on the left, so it never spills out of its tile.
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_end()
+        .justify_end()
+        .gap(px(1.))
+        .h(px(H))
+        .children(values.iter().enumerate().map(|(i, v)| {
+            let h = (v / max * H).clamp(1., H);
+            div().flex_none().w(px(3.)).h(px(h)).rounded(px(1.)).bg(rgb(if i + 1 == n { ACCENT_HOVER } else { 0x3d3580 }))
+        }))
 }
 
 /// A round mark with a friend's first letter, its colour picked from the nick.
