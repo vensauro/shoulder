@@ -4,7 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Watch on shoulder</title>
+<title>shoulder: watch friends play</title>
+<meta name="description" content="Native screen sharing for playing games with friends. Open a share link to watch in your browser, or get the app for the smoothest picture.">
+<meta name="theme-color" content="#141418">
+<meta property="og:title" content="shoulder: watch friends play">
+<meta property="og:description" content="Native screen sharing for playing games with friends. Friends type your nick, and they're watching.">
+<meta property="og:image" content="icon.png">
 <link rel="icon" href="icon.png">
 <style>
   :root {
@@ -39,6 +44,47 @@
   .secondary:hover { border-color: var(--accent); }
   .row { display: flex; gap: 10px; flex-wrap: wrap; }
   .row > * { flex: 1 1 160px; }
+  a { color: var(--accent-hover); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .primary:disabled { opacity: .5; cursor: not-allowed; }
+
+  /* Landing (no stream in the link) */
+  .landing { min-height: 100%; display: flex; flex-direction: column; align-items: center;
+    padding: 56px 20px 28px; gap: 40px;
+    background: radial-gradient(900px 420px at 50% -120px, rgba(108,92,255,.22), transparent 70%); }
+  .hero { max-width: 620px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 18px; }
+  .hero .logo { width: 72px; height: 72px; border-radius: 18px; box-shadow: 0 8px 40px rgba(108,92,255,.35); }
+  .hero h1 { font-size: clamp(32px, 6vw, 46px); letter-spacing: -.02em; }
+  .hero h1 span { color: var(--accent-hover); }
+  .hero p { margin: 0; font-size: 17px; }
+  .cta { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .cta .primary { padding: 14px 26px; }
+  .others { font-size: 13px; }
+  .others a { color: var(--muted); }
+  .paste { width: 100%; max-width: 520px; display: flex; gap: 8px; }
+  .paste input { flex: 1; }
+  .paste button { padding: 0 16px; }
+  .steps { width: 100%; max-width: 820px; display: grid; gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .step { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px; }
+  .step b { display: block; margin-bottom: 4px; }
+  .step .n { display: inline-flex; width: 26px; height: 26px; border-radius: 50%; align-items: center;
+    justify-content: center; background: rgba(108,92,255,.18); color: var(--accent-hover);
+    font-weight: 700; font-size: 13px; margin-bottom: 10px; }
+  .step p { margin: 0; color: var(--muted); font-size: 14px; }
+  footer { color: var(--faint); font-size: 13px; text-align: center; margin-top: auto; }
+  footer a { color: var(--muted); }
+
+  /* Spinner + live badge */
+  .spin { width: 28px; height: 28px; border: 3px solid rgba(255,255,255,.15); border-top-color: var(--accent);
+    border-radius: 50%; animation: spin .8s linear infinite; margin: 0 auto 14px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .live { display: inline-flex; align-items: center; gap: 6px; background: var(--live); color: white;
+    font-size: 11px; font-weight: 700; letter-spacing: .06em; padding: 3px 8px; border-radius: 6px; }
+  .live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: white;
+    animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  @media (prefers-reduced-motion: reduce) { .spin, .live::before { animation: none; } }
 
   /* Watching */
   #stage { position: fixed; inset: 0; background: black; }
@@ -68,15 +114,37 @@
 <body>
 
 <!-- Opened without a stream in the link -->
-<div class="page" id="nolink" hidden>
-  <div class="card">
-    <div class="brand"><img src="icon.png" alt="">shoulder</div>
-    <h1>Watch friends play</h1>
-    <p class="muted" style="margin:0">This page plays a shoulder stream from a link someone sends you.
-      To share your own screen, or for the smoothest picture, get the app.</p>
-    <a class="button primary" id="get-app-1" href="#">Get the app</a>
-  </div>
-</div>
+<main class="landing" id="nolink" hidden>
+  <section class="hero">
+    <img class="logo" src="icon.png" alt="">
+    <h1>Watch friends <span>play</span></h1>
+    <p class="muted">Native screen sharing for gaming together: GPU capture, AV1/HEVC/H.264,
+      sound and camera, end-to-end encrypted with a password. Friends type your nick, and they're watching.</p>
+    <div class="cta">
+      <a class="button primary" id="get-app-1" href="#">Get the app</a>
+      <span class="others" id="others"></span>
+    </div>
+  </section>
+
+  <form class="paste" id="paste">
+    <input id="paste-link" placeholder="Got a share link? Paste it here" autocomplete="off" aria-label="Share link">
+    <button class="secondary" type="submit">Watch</button>
+  </form>
+  <div class="error" id="paste-error" hidden></div>
+
+  <section class="steps">
+    <div class="step"><span class="n">1</span><b>Go live</b>
+      <p>Pick a screen or window in the app. It encodes on your GPU, so your game keeps its frames.</p></div>
+    <div class="step"><span class="n">2</span><b>Send a link</b>
+      <p>Copy the share link from the app and send it to friends, wherever you chat.</p></div>
+    <div class="step"><span class="n">3</span><b>They watch</b>
+      <p>In the app for the smoothest picture, or right here in Chrome or Edge with nothing to install.</p></div>
+  </section>
+
+  <footer>Free and open source ·
+    <a href="https://github.com/vensauro/shoulder">GitHub</a> ·
+    <a href="https://github.com/vensauro/shoulder/releases">All releases</a></footer>
+</main>
 
 <!-- A stream to watch -->
 <div class="page" id="intro" hidden>
@@ -107,10 +175,11 @@
 <div id="stage" hidden>
   <canvas id="video"></canvas>
   <canvas id="cam" class="c0" hidden title="Click: move · C: hide"></canvas>
-  <div id="status"></div>
+  <div id="status" hidden><div><div class="spin" id="spin"></div><span id="status-text"></span></div></div>
   <pre id="stats" hidden></pre>
   <div id="bar">
     <button id="back" title="Esc">Back</button>
+    <span class="live" id="live-badge" hidden>LIVE</span>
     <span class="who">Watching <b id="bar-host"></b></span>
     <span class="spacer"></span>
     <button id="mute" title="M">Mute</button>

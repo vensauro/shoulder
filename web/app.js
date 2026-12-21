@@ -51,9 +51,49 @@ function b64url(s) {
 for (const id of ["get-app-1", "get-app-2"]) $(id).href = RELEASES;
 
 if (!validNick(link.nick) || !link.server) {
-  $("nolink").hidden = false;
+  setUpLanding();
 } else {
   setUpIntro();
+}
+
+/// The page without a stream: a download for this computer, and a box to
+/// paste a share link into.
+function setUpLanding() {
+  $("nolink").hidden = false;
+  const dl = (file) => `${RELEASES}/download/${file}`;
+  const ua = navigator.userAgent;
+  const win = /Windows/i.test(ua), linux = /Linux/i.test(ua) && !/Android/i.test(ua);
+  const get = $("get-app-1");
+  if (win) {
+    get.href = dl("shoulder-windows-x86_64.exe");
+    say(get, "Download for Windows");
+    $("others").innerHTML = `Also for <a href="${dl("shoulder-linux-x86_64")}">Linux</a>`;
+  } else if (linux) {
+    get.href = dl("shoulder-linux-x86_64");
+    say(get, "Download for Linux");
+    $("others").innerHTML = `Also for <a href="${dl("shoulder-windows-x86_64.exe")}">Windows</a> · <code>chmod +x</code> it after downloading`;
+  } else {
+    $("others").textContent = "For Windows and Linux";
+  }
+  $("paste").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = $("paste-link").value.trim();
+    const hash = text.includes("#") ? text.slice(text.indexOf("#") + 1) : "";
+    const p = new URLSearchParams(hash);
+    const err = $("paste-error");
+    if (text.startsWith("shoulder://")) {
+      err.hidden = false;
+      say(err, "That's an app link: open it with the shoulder app, or ask for the web share link.");
+      return;
+    }
+    if (!validNick((p.get("n") || "").trim().toLowerCase()) || !p.get("s")) {
+      err.hidden = false;
+      say(err, "That doesn't look like a shoulder share link.");
+      return;
+    }
+    location.hash = hash;
+    location.reload();
+  });
 }
 
 function setUpIntro() {
@@ -64,7 +104,7 @@ function setUpIntro() {
   $("intro").hidden = false;
   const open = $("open-app");
   if (/^[0-9a-f]{64}$/i.test(link.fp)) open.href = appLink();
-  else open.hidden = true;
+  else { open.hidden = true; $("hint").hidden = true; }
   $("me").value = localStorage.getItem("shoulder-nick") || "";
   const missing = unsupported();
   if (missing) {
@@ -374,8 +414,12 @@ class AudioPipe {
 
 // ---- Watching ----
 
+/// The message over the picture; one still in progress ("…") gets a spinner.
 function status(text) {
-  say($("status"), text || "");
+  text = text || "";
+  say($("status-text"), text);
+  $("status").hidden = !text;
+  $("spin").hidden = !text.endsWith("…");
 }
 
 const watcher = {
@@ -579,6 +623,7 @@ class Session {
       p.needKey = true;
     }
     document.title = `Watch ${link.nick} on shoulder`;
+    $("live-badge").hidden = true;
     status(`${link.nick} isn't live yet. This starts by itself when they are.`);
     $("cam").hidden = true;
   }
@@ -657,6 +702,7 @@ class Session {
     this.cam.close();
     if (this.audio) this.audio.close();
     $("cam").hidden = true;
+    $("live-badge").hidden = true;
   }
 }
 
@@ -679,6 +725,7 @@ applyVolume();
 
 function markLive() {
   document.title = `● ${link.nick} — shoulder`;
+  $("live-badge").hidden = false;
 }
 
 function toggleFullscreen() {
