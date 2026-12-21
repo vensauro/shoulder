@@ -87,6 +87,8 @@
   code { font: 13px/1.6 ui-monospace, Consolas, monospace; }
   footer { color: var(--faint); font-size: 13px; text-align: center; margin-top: auto; }
   footer a { color: var(--muted); }
+  .lang { background: none; color: var(--muted); padding: 0; font-size: 13px; text-decoration: underline; }
+  .lang:hover { color: var(--text); }
 
   /* Spinner + live badge */
   .spin { width: 28px; height: 28px; border: 3px solid rgba(255,255,255,.15); border-top-color: var(--accent);
@@ -130,48 +132,48 @@
 <main class="landing" id="nolink" hidden>
   <section class="hero">
     <img class="logo" src="icon.png" alt="">
-    <h1>Watch friends <span>play</span></h1>
-    <p class="muted">Native screen sharing for gaming together: GPU capture, AV1/HEVC/H.264,
+    <h1 data-t="headline">Watch friends <span>play</span></h1>
+    <p class="muted" data-t="tagline">Native screen sharing for gaming together: GPU capture, AV1/HEVC/H.264,
       sound and camera, end-to-end encrypted with a password. Friends type your nick, and they're watching.</p>
     <div class="cta">
-      <a class="button primary" id="get-app-1" href="#">Get the app</a>
+      <a class="button primary" id="get-app-1" href="#" data-t="getApp">Get the app</a>
       <span class="others" id="others"></span>
-      <span class="others muted">To stream over the internet, you also need <a href="#server">a server</a>. Watching a friend? They have one.</span>
+      <span class="others muted" data-t="needServer">To stream over the internet, you also need <a href="#server">a server</a>. Watching a friend? They have one.</span>
     </div>
   </section>
 
   <form class="paste" id="paste">
     <input id="paste-link" placeholder="Got a share link? Paste it here" autocomplete="off" aria-label="Share link">
-    <button class="secondary" type="submit">Watch</button>
+    <button class="secondary" type="submit" data-t="watch">Watch</button>
   </form>
   <div class="error" id="paste-error" hidden></div>
 
   <section class="steps">
-    <div class="step"><span class="n">1</span><b>Set up a server</b>
-      <p>Once, by one of you. It passes the stream on to everyone. <a href="#server">How to run one</a></p></div>
-    <div class="step"><span class="n">2</span><b>Go live</b>
-      <p>Pick a screen or window in the app. It encodes on your GPU, so your game keeps its frames.</p></div>
-    <div class="step"><span class="n">3</span><b>Send a link</b>
-      <p>Copy the share link from the app and send it to friends, wherever you chat.</p></div>
-    <div class="step"><span class="n">4</span><b>They watch</b>
-      <p>In the app for the smoothest picture, or right here in Chrome or Edge with nothing to install.</p></div>
+    <div class="step"><span class="n">1</span><b data-t="step1">Set up a server</b>
+      <p data-t="step1p">Once, by one of you. It passes the stream on to everyone. <a href="#server">How to run one</a></p></div>
+    <div class="step"><span class="n">2</span><b data-t="step2">Go live</b>
+      <p data-t="step2p">Pick a screen or window in the app. It encodes on your GPU, so your game keeps its frames.</p></div>
+    <div class="step"><span class="n">3</span><b data-t="step3">Send a link</b>
+      <p data-t="step3p">Copy the share link from the app and send it to friends, wherever you chat.</p></div>
+    <div class="step"><span class="n">4</span><b data-t="step4">They watch</b>
+      <p data-t="step4p">In the app for the smoothest picture, or right here in Chrome or Edge with nothing to install.</p></div>
   </section>
 
   <section class="server" id="server">
-    <h2>Run your own server</h2>
-    <p>There is no public shoulder server: you host one, and your friends share it. You upload your stream
+    <h2 data-t="ownServer">Run your own server</h2>
+    <p data-t="ownServerP">There is no public shoulder server: you host one, and your friends share it. You upload your stream
       once, and the server copies it to everyone watching.</p>
     <ul>
-      <li><b>A Linux machine with a public IP.</b> A small VPS is plenty to run it: 1 vCPU, 512 MB of memory.</li>
-      <li><b>UDP port 4433 open</b> in its firewall, and in the provider's panel if it has one.</li>
-      <li><b>Upload for every viewer.</b> 10 Mbps to 4 friends is 40 Mbps, about 18 GB per hour.</li>
-      <li>A domain is optional, and there is no certificate to set up.</li>
+      <li data-t="needLinux"><b>A Linux machine with a public IP.</b> A small VPS is plenty to run it: 1 vCPU, 512 MB of memory.</li>
+      <li data-t="needPort"><b>UDP port 4433 open</b> in its firewall, and in the provider's panel if it has one.</li>
+      <li data-t="needUpload"><b>Upload for every viewer.</b> 10 Mbps to 4 friends is 40 Mbps, about 18 GB per hour.</li>
+      <li data-t="needDomain">A domain is optional, and there is no certificate to set up.</li>
     </ul>
 
     <details open>
       <summary>Docker Compose</summary>
       <div class="how">
-        <p>Needs Git and Docker with Compose. It builds the server from source, so the first start takes a while.</p>
+        <p data-t="composeP">Needs Git and Docker with Compose. It builds the server from source, so the first start takes a while.</p>
         <pre tabindex="0"><code>git clone https://github.com/vensauro/shoulder.git
 cd shoulder
 
@@ -186,7 +188,7 @@ docker compose -f deploy/compose.yaml up -d --build</code></pre>
     <details>
       <summary>Docker</summary>
       <div class="how">
-        <p>The same server, without Compose. Keep the <code>/data</code> volume: it holds the server's certificate.</p>
+        <p data-t="dockerP">The same server, without Compose. Keep the <code>/data</code> volume: it holds the server's certificate.</p>
         <pre tabindex="0"><code>git clone https://github.com/vensauro/shoulder.git
 cd shoulder
 docker build -f deploy/Dockerfile -t shoulder-relay .
@@ -199,27 +201,28 @@ docker run -d --name shoulder --restart unless-stopped \
       </div>
     </details>
     <details>
-      <summary>Download the server <span>· one file, no Docker</span></summary>
+      <summary data-t="fileTitle">Download the server <span>· one file, no Docker</span></summary>
       <div class="how">
-        <p><a href="https://github.com/vensauro/shoulder/releases/latest/download/shoulder-server-linux-x86_64">shoulder-server-linux-x86_64</a>
+        <p data-t="fileP"><a href="https://github.com/vensauro/shoulder/releases/latest/download/shoulder-server-linux-x86_64">shoulder-server-linux-x86_64</a>
           runs on any x86-64 Linux.</p>
         <pre tabindex="0"><code>curl -fL -o shoulder-server https://github.com/vensauro/shoulder/releases/latest/download/shoulder-server-linux-x86_64
 chmod +x shoulder-server
 SHOULDER_PASSWORD=pick-a-long-one ./shoulder-server serve --public your-server-ip-or-domain</code></pre>
-        <p>It runs until you close the terminal. To keep it running and start it with the machine, use the
+        <p data-t="fileKeep">It runs until you close the terminal. To keep it running and start it with the machine, use the
           <a href="https://github.com/vensauro/shoulder/blob/main/deploy/shoulder-relay.service">systemd service</a>.</p>
       </div>
     </details>
 
-    <p><b>Then, in the app:</b> open Settings and enter the server's address and password. The password is only
+    <p data-t="thenApp"><b>Then, in the app:</b> open Settings and enter the server's address and password. The password is only
       for people who stream. Friends who watch never need it.</p>
-    <p>Using Dokploy, a home server or your own PC instead? See the
+    <p data-t="otherWays">Using Dokploy, a home server or your own PC instead? See the
       <a href="https://github.com/vensauro/shoulder/blob/main/docs/server.md">full server guide</a>.</p>
   </section>
 
-  <footer>Free and open source ·
+  <footer><span data-t="footer">Free and open source ·
     <a href="https://github.com/vensauro/shoulder">GitHub</a> ·
-    <a href="https://github.com/vensauro/shoulder/releases">All releases</a></footer>
+    <a href="https://github.com/vensauro/shoulder/releases">All releases</a></span> ·
+    <button class="lang" type="button"></button></footer>
 </main>
 
 <!-- A stream to watch -->
@@ -227,24 +230,25 @@ SHOULDER_PASSWORD=pick-a-long-one ./shoulder-server serve --public your-server-i
   <form class="card" id="start">
     <div class="brand"><img src="icon.png" alt="">shoulder</div>
     <div>
-      <h1>Watch <span id="host"></span></h1>
+      <h1 data-t="watchWho">Watch <span id="host"></span></h1>
       <div class="faint" id="server-line"></div>
     </div>
     <div>
-      <label for="me">Your nick (they see it)</label>
+      <label for="me" data-t="yourNick">Your nick (they see it)</label>
       <input id="me" maxlength="32" autocomplete="nickname" placeholder="optional">
     </div>
     <div id="pw-box" hidden>
-      <label for="pw">Stream password</label>
+      <label for="pw" data-t="streamPassword">Stream password</label>
       <input id="pw" type="password" autocomplete="off">
     </div>
     <div class="error" id="error" hidden></div>
-    <button class="primary" id="watch-here" type="submit">Watch here</button>
+    <button class="primary" id="watch-here" type="submit" data-t="watchHere">Watch here</button>
     <div class="row">
-      <a class="button secondary" id="open-app" href="#">Open in the app</a>
-      <a class="button secondary" id="get-app-2" href="#">Get the app</a>
+      <a class="button secondary" id="open-app" href="#" data-t="openApp">Open in the app</a>
+      <a class="button secondary" id="get-app-2" href="#" data-t="getApp">Get the app</a>
     </div>
-    <div class="faint" id="hint">Have the shoulder app? "Open in the app" plays it there, smoother.</div>
+    <div class="faint" id="hint" data-t="hint">Have the shoulder app? "Open in the app" plays it there, smoother.</div>
+    <button class="lang" type="button"></button>
   </form>
 </div>
 
@@ -254,15 +258,15 @@ SHOULDER_PASSWORD=pick-a-long-one ./shoulder-server serve --public your-server-i
   <div id="status" hidden><div><div class="spin" id="spin"></div><span id="status-text"></span></div></div>
   <pre id="stats" hidden></pre>
   <div id="bar">
-    <button id="back" title="Esc">Back</button>
-    <span class="live" id="live-badge" hidden>LIVE</span>
-    <span class="who">Watching <b id="bar-host"></b></span>
+    <button id="back" title="Esc" data-t="back">Back</button>
+    <span class="live" id="live-badge" hidden data-t="live">LIVE</span>
+    <span class="who" data-t="watching">Watching <b id="bar-host"></b></span>
     <span class="spacer"></span>
-    <button id="mute" title="M">Mute</button>
+    <button id="mute" title="M" data-t="mute">Mute</button>
     <input id="vol" type="range" min="0" max="1" step="0.05" value="1" title="Volume (↑ ↓)">
-    <button id="cam-toggle" title="C" hidden>Hide camera</button>
-    <button id="stats-toggle" title="I">Stats</button>
-    <button id="full" title="F or double-click">Fullscreen</button>
+    <button id="cam-toggle" title="C" hidden data-t="hideCamera">Hide camera</button>
+    <button id="stats-toggle" title="I" data-t="stats">Stats</button>
+    <button id="full" title="F or double-click" data-t="fullscreen">Fullscreen</button>
   </div>
 </div>
 

@@ -25,7 +25,7 @@ fn run(cmd: &str, args: &[&str]) -> Result<String> {
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .with_context(|| format!("could not run {cmd}"))?;
+        .with_context(|| trf!("could not run {cmd}", "não foi possível rodar {cmd}"))?;
     if !out.status.success() {
         bail!("{cmd} {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -205,7 +205,11 @@ fn unload_stale() {
 /// Starts sending only the apps `pick` names.
 pub fn capture_apps(pick: &AppAudio, tx: mpsc::Sender<Chunk>) -> Result<String> {
     if !available() {
-        bail!("choosing apps' sound on Linux needs PipeWire with pipewire-pulse (pw-link, pw-dump, pactl)");
+        bail!(tr!(
+            "choosing apps' sound on Linux needs PipeWire with pipewire-pulse (pw-link, pw-dump, pactl)",
+            "escolher o som dos apps no Linux precisa do PipeWire com pipewire-pulse (pw-link, pw-dump, \
+             pactl)",
+        ));
     }
     unload_stale();
     let default = run("pactl", &["get-default-sink"]).map(|s| s.trim().to_string()).ok();
@@ -250,8 +254,8 @@ pub fn capture_apps(pick: &AppAudio, tx: mpsc::Sender<Chunk>) -> Result<String> 
     });
     let names = |v: &[String]| v.join(", ");
     Ok(match pick {
-        AppAudio::All => "everything".into(),
-        AppAudio::Only(v) => format!("only {} (PipeWire)", names(v)),
-        AppAudio::Except(v) => format!("everything except {} (PipeWire)", names(v)),
+        AppAudio::All => tr!("everything", "tudo").into(),
+        AppAudio::Only(v) => trf!("only {} (PipeWire)", "só {} (PipeWire)", names(v)),
+        AppAudio::Except(v) => trf!("everything except {} (PipeWire)", "tudo, menos {} (PipeWire)", names(v)),
     })
 }

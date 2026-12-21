@@ -31,6 +31,8 @@ Two computers are best. One is enough for most of it: open the app twice, or use
       Continue and Skip work.
 - [ ] Without ffmpeg, the app says so (and offers to download it on Windows).
 
+- [ ] In both languages (Settings → Language), no text is cut off and none is left in the other one.
+
 **Stream**
 - [ ] A screen, a window and a device each go live.
 - [ ] Friends hear the game, and don't hear themselves with "Everything except voice chat".

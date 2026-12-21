@@ -36,6 +36,7 @@ pub fn install() {
     let text = format!(
         "[Desktop Entry]\nType=Application\nName=Shoulder\n\
          Comment=Share your screen with friends while you play\n\
+         Comment[pt_BR]=Compartilhe sua tela com os amigos enquanto joga\n\
          Exec=\"{exe}\" %u\nIcon={APP_ID}\nStartupWMClass={APP_ID}\n\
          Categories=Network;Video;Game;\nTerminal=false\n\
          MimeType=x-scheme-handler/shoulder;\n"
