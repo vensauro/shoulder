@@ -3,7 +3,7 @@
 //! On Windows the screen comes from Desktop Duplication (`ddagrab`), which
 //! keeps frames on the GPU so NVENC/AMF encode them without a copy through the
 //! CPU. On Linux it comes from X11 (`x11grab`). Encoder settings favour latency:
-//! no B-frames, constant bitrate with a ~2-frame buffer and a keyframe every 2 s.
+//! no B-frames, constant bitrate with a ~2-frame buffer and a keyframe every second.
 
 use crate::proto::Codec;
 use anyhow::{bail, Context, Result};

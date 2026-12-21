@@ -403,6 +403,8 @@ fn state(s: &Shell, window: &Window, cx: &App) -> Value {
                 "muted": s.muted,
                 "stats_shown": s.show_stats,
                 "camera_hidden": s.cam_hidden,
+                "video_paused": w.watch.video_paused(),
+                "resuming": w.resuming.as_ref().is_some_and(super::Resuming::showing),
             });
         }
         (None, Some(l)) => {
