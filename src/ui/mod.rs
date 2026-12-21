@@ -293,6 +293,36 @@ impl Picture {
     }
 }
 
+/// Hidden (minimized) for this long, the window stops the video it shows: a
+/// quick look elsewhere doesn't.
+const PAUSE_HIDDEN_AFTER: Duration = Duration::from_secs(2);
+/// "Resuming" stays at least this long, to be readable…
+const RESUMING_MIN: Duration = Duration::from_millis(1200);
+/// …and at most this long: then something else holds the picture (the host paused).
+const RESUMING_MAX: Duration = Duration::from_secs(5);
+const RESUMING_TEXT: &str = "Video was paused while minimized. Resuming…";
+
+/// The window is back, and the video starts again at the next keyframe.
+struct Resuming {
+    since: Instant,
+    /// The first new picture came.
+    live: bool,
+}
+
+impl Resuming {
+    fn start() -> Self {
+        Self { since: Instant::now(), live: false }
+    }
+
+    fn got_frame(&mut self, received_at: Option<Instant>) {
+        self.live |= received_at.is_none_or(|t| t >= self.since);
+    }
+
+    fn showing(&self) -> bool {
+        self.since.elapsed() < if self.live { RESUMING_MIN } else { RESUMING_MAX }
+    }
+}
+
 struct Watching {
     watch: Watch,
     nick: String,
@@ -308,6 +338,7 @@ struct Watching {
     dropped: u64,
     dropped_s: u64,
     cam: CamImage,
+    resuming: Option<Resuming>,
     _events: Task<()>,
 }
 
@@ -340,6 +371,7 @@ struct Preview {
     watch: Watch,
     picture: Picture,
     cam: CamImage,
+    resuming: Option<Resuming>,
     _events: Task<()>,
 }
 
@@ -491,6 +523,10 @@ struct Shell {
     thumbs_drawn: bool,
     thumbs_stale: Vec<Arc<RenderImage>>,
     _thumbs_task: Option<Task<()>>,
+    /// Stops the video once the window has been hidden for a moment, or takes
+    /// "Resuming" away.
+    _hidden_task: Option<Task<()>>,
+    _visibility: gpui::Subscription,
     /// "Device…": send a camera-like device (OBS, a capture card) instead of the screen.
     pick_device: bool,
     device: Option<String>,
@@ -525,7 +561,7 @@ struct Shell {
 }
 
 impl Shell {
-    fn new(mut launch: Launch, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(mut launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = Config::load();
         // One that can't be read stays as typed, and says so (`check_server`).
         let saved_server = cfg
@@ -599,6 +635,8 @@ impl Shell {
             thumbs_drawn: false,
             thumbs_stale: Vec::new(),
             _thumbs_task: None,
+            _hidden_task: None,
+            _visibility: cx.observe_window_visibility(window, Self::on_visibility),
             pick_device: false,
             device: cfg.host_device.clone(),
             cam_hidden: cfg.watch_cam_hidden,
@@ -1562,10 +1600,55 @@ impl Shell {
             dropped: 0,
             dropped_s: 0,
             cam: CamImage::default(),
+            resuming: None,
             _events: events,
         });
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Minimized (or on another virtual desktop), nobody sees the video: it
+    /// stops until the window is back. The sound goes on.
+    fn on_visibility(&mut self, v: gpui::WindowVisibility, window: &mut Window, cx: &mut Context<Self>) {
+        if !v.is_visible() {
+            self._hidden_task = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(PAUSE_HIDDEN_AFTER).await;
+                let _ = this.update_in(cx, |s, window, _| {
+                    if let Some(w) = &s.watching {
+                        w.watch.pause_video(true);
+                        // The taskbar still shows the title.
+                        window.set_window_title(&format!("{} · video paused — shoulder", w.nick));
+                    }
+                    if let Some(p) = s.live.as_ref().and_then(|l| l.preview.as_ref()) {
+                        p.watch.pause_video(true);
+                    }
+                });
+            }));
+            return;
+        }
+        self._hidden_task = None;
+        let mut resumed = false;
+        if let Some(w) = self.watching.as_mut().filter(|w| w.watch.video_paused()) {
+            w.watch.pause_video(false);
+            w.resuming = Some(Resuming::start());
+            // Count from now, not across the pause.
+            w.watch.shared.bytes.store(0, Relaxed);
+            (w.shown, w.fps, w.mbps, w.stats_at) = (0, 0.0, 0.0, Instant::now());
+            resumed = true;
+        }
+        if let Some(p) = self.live.as_mut().and_then(|l| l.preview.as_mut()).filter(|p| p.watch.video_paused()) {
+            p.watch.pause_video(false);
+            p.resuming = Some(Resuming::start());
+            resumed = true;
+        }
+        if resumed {
+            self._hidden_task = Some(cx.spawn(async move |this, cx| {
+                // With no new pictures, nothing else redraws the window.
+                cx.background_executor().timer(RESUMING_MAX).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }));
+            cx.notify();
+        }
     }
 
     fn on_watch_event(&mut self, ev: Event, cx: &mut Context<Self>) {
@@ -1574,6 +1657,9 @@ impl Shell {
             Event::Frame => {
                 if let Some(f) = w.watch.shared.take_frame() {
                     w.res = Some(f.source);
+                    if let Some(r) = &mut w.resuming {
+                        r.got_frame(f.received_at);
+                    }
                     if let Some(t) = f.received_at {
                         w.decode_ms = t.elapsed().as_millis() as u64;
                     }
@@ -2053,7 +2139,7 @@ impl Shell {
                         }
                     }
                 });
-                l.preview = Some(Preview { watch, picture: Picture::default(), cam: CamImage::default(), _events: events });
+                l.preview = Some(Preview { watch, picture: Picture::default(), cam: CamImage::default(), resuming: None, _events: events });
             }
             Err(e) => l.restarted = Some((Instant::now(), format!("preview failed: {e:#}"))),
         }
@@ -2064,6 +2150,9 @@ impl Shell {
         let Some(p) = self.live.as_mut().and_then(|l| l.preview.as_mut()) else { return };
         if let Event::Frame = ev {
             if let Some(f) = p.watch.shared.take_frame() {
+                if let Some(r) = &mut p.resuming {
+                    r.got_frame(f.received_at);
+                }
                 let Some(buf) = image::RgbaImage::from_raw(f.w, f.h, f.bgra) else { return };
                 let img = Arc::new(RenderImage::new([image::Frame::new(buf)]));
                 p.picture.set(img);
@@ -3569,7 +3658,8 @@ impl Shell {
                         Some(i) => screen.child(fit_picture(i.clone())),
                         None => screen.child("Starting the preview…"),
                     };
-                    screen.children(p.cam.showing(&p.watch.shared).map(|(i, aspect)| {
+                    let resuming = p.resuming.as_ref().is_some_and(Resuming::showing);
+                    screen.children(resuming.then(|| resuming_note(8.))).children(p.cam.showing(&p.watch.shared).map(|(i, aspect)| {
                         let w = 110.;
                         div()
                             .absolute()
@@ -3728,6 +3818,7 @@ impl Shell {
                 .child(kv("Resolution", res))
                 .children(w.watch.shared.decoder().map(|d| kv("Video", d)))
         });
+        let resuming = status.is_none() && w.resuming.as_ref().is_some_and(Resuming::showing);
         let nick = w.nick.clone();
         let image = w.picture.image.clone();
         let shared = w.watch.shared.clone();
@@ -3840,6 +3931,8 @@ impl Shell {
                     )
             }))
             .children(cam_box)
+            // Clear of the title bar, which is over the picture.
+            .children(resuming.then(|| resuming_note(TITLEBAR + 14.)))
             .children(stats_panel)
             .children(controls)
     }
@@ -4306,8 +4399,23 @@ impl Render for Tip {
     }
 }
 
-/// Fills its parent without drawing anything, and tells the decoder how many
-/// device pixels the picture gets, so it can send smaller frames to a small view.
+/// Over the last picture, `top` below its edge: why it stands still for a moment.
+fn resuming_note(top: f32) -> Div {
+    div().absolute().top(px(top)).left_0().w_full().flex().justify_center().child(
+        div()
+            .px(px(16.))
+            .py(px(9.))
+            .rounded(px(10.))
+            .bg(gpui::rgba(0x0e0e12eb))
+            .border_1()
+            .border_color(rgb(0x2c2c34))
+            .text_size(px(14.))
+            .text_color(rgb(TEXT))
+            .child(RESUMING_TEXT)
+            .tag("text", "resuming", RESUMING_TEXT),
+    )
+}
+
 /// A picture shrunk to fit its parent (which must be `relative`), with black
 /// bars where the shapes differ. Absolute, so its box is the parent's: in the
 /// flow `img` sizes its box by the picture's aspect ratio, so in a window
@@ -4317,6 +4425,8 @@ fn fit_picture(i: Arc<RenderImage>) -> gpui::Img {
     img(i).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain)
 }
 
+/// Fills its parent without drawing anything, and tells the decoder how many
+/// device pixels the picture gets, so it can send smaller frames to a small view.
 fn view_meter(shared: Arc<Shared>) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
@@ -5066,5 +5176,21 @@ mod tests {
         assert_eq!(stale.len(), 1);
         assert!(Arc::ptr_eq(&stale[0], &drawn));
         assert!(p.stale.is_empty());
+    }
+
+    #[test]
+    fn resuming_waits_for_a_new_picture() {
+        let since = Instant::now().checked_sub(RESUMING_MIN * 2).unwrap();
+        let mut r = Resuming { since, live: false };
+        assert!(r.showing());
+        // One from before the pause doesn't count.
+        r.got_frame(since.checked_sub(Duration::from_secs(1)));
+        assert!(r.showing());
+        r.got_frame(Some(Instant::now()));
+        assert!(!r.showing());
+        // Readable even when the picture is back at once.
+        assert!(Resuming { since: Instant::now(), live: true }.showing());
+        // No picture for long: something else is the reason.
+        assert!(!Resuming { since: Instant::now().checked_sub(RESUMING_MAX).unwrap(), live: false }.showing());
     }
 }

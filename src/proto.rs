@@ -73,12 +73,21 @@ pub enum ClientMsg {
     /// The relay throws away what it has queued for this viewer and starts
     /// again at the next keyframe.
     Behind,
+    /// Viewer: stop sending the video and camera (`on: false`, nobody sees
+    /// them), or start again at the next keyframe. Sound goes on. Only for a
+    /// relay whose welcome says it `pauses`: an older one stops listening to
+    /// this viewer at a message it doesn't know.
+    Video { on: bool },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
-    Welcome,
+    Welcome {
+        /// This relay understands [`ClientMsg::Video`]. Older ones leave it out.
+        #[serde(default)]
+        pauses: bool,
+    },
     Error { msg: String },
     HostOnline { protected: bool },
     HostOffline,

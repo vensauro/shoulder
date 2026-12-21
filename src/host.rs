@@ -728,7 +728,7 @@ async fn session(
     })
     .await?;
     match read_msg::<ServerMsg, _>(&mut crecv).await? {
-        Some(ServerMsg::Welcome) => {}
+        Some(ServerMsg::Welcome { .. }) => {}
         Some(ServerMsg::Error { msg }) => bail!("the server refused: {msg}"),
         other => bail!("unexpected answer from the server: {other:?}"),
     }

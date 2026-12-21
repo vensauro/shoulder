@@ -65,6 +65,9 @@ On Wayland, the desktop asks once which screen or window to share and remembers 
 On the **Watch** tab, type your friend's name, or paste the link they sent. If they aren't live yet,
 it waits and starts by itself.
 
+Minimize the window to only listen: the video stops, saving your connection and your PC, and is back
+about a second after you restore it.
+
 | | |
 |---|---|
 | **F**, **F11** or double-click | Fullscreen |
