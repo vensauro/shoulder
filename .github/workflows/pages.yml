@@ -1,5 +1,6 @@
 # Publishes the browser viewer (web/) to GitHub Pages: what share links open.
-# Turn Pages on once in Settings > Pages > Source: "GitHub Actions".
+# Turn Pages on once in Settings > Pages > Source: "GitHub Actions" (a run before
+# that fails in configure-pages with "Not Found"; re-run it from the Actions tab).
 name: pages
 
 on:
