@@ -1,6 +1,6 @@
 # Dokploy, with a domain: the relay and the browser viewer page, the page's
 # Let's Encrypt certificate (from Dokploy's Traefik) shared with the relay so
-# browsers trust it on the UDP port too. See README, "Dokploy".
+# browsers trust it on the UDP port too. See docs/server.md, "Dokploy".
 #
 # Compose Path: ./deploy/dokploy.yaml
 # Environment:  SHOULDER_PASSWORD=...  SHOULDER_DOMAIN=watch.example.com
