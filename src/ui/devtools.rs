@@ -433,6 +433,7 @@ fn state(s: &Shell, window: &Window, cx: &App) -> Value {
         }
         (None, None) => {
             v["tab"] = json!(match s.tab {
+                Tab::Setup => "setup",
                 Tab::Watch => "watch",
                 Tab::Host => "host",
                 Tab::Settings => "settings",

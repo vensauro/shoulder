@@ -84,6 +84,9 @@ pub struct Config {
     /// Watching: the title bar and the controls stay up instead of hiding.
     #[serde(default)]
     pub watch_bars_pinned: bool,
+    /// The first-run screen (server address, password) was answered or skipped.
+    #[serde(default)]
+    pub setup_done: bool,
 }
 
 /// What sound the Host tab sends.
