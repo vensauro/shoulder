@@ -251,6 +251,8 @@ pub fn run(launch: Launch) -> Result<()> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    /// First run: the server address (and its password) before anything else.
+    Setup,
     Watch,
     Host,
     /// Server address and password, set once.
@@ -514,9 +516,12 @@ impl Shell {
             async {}
         })
         .detach();
+        // Nothing works without a server, and nobody looks in Settings first:
+        // ask for it up front, once. A share link brings its own server.
+        let first_run = server.trim().is_empty() && !cfg.setup_done && launch.watch.is_none();
         Shell {
             focus: cx.focus_handle(),
-            tab: Tab::Watch,
+            tab: if first_run { Tab::Setup } else { Tab::Watch },
             ffmpeg: Ffmpeg::Checking,
             _ffmpeg_task: None,
             update: Update::None,
@@ -526,7 +531,7 @@ impl Shell {
             remove_confirm: false,
             remove_error: None,
             nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens, or a link they sent", &nick, false).named("nick")),
-            password: cx.new(|cx| TextInput::new(cx, "only if the host set one", "", true).named("password")),
+            password: cx.new(|cx| TextInput::new(cx, "only if they set one", "", true).named("password")),
             my_nick: cx.new(|cx| TextInput::new(cx, "what friends type to watch you", &my_nick, false).named("my_nick")),
             server: cx.new(|cx| TextInput::new(cx, "e.g. play.example.com:4433", &server, false).named("server")),
             error: None,
@@ -534,7 +539,7 @@ impl Shell {
             recent: cfg.recent(),
             h_password: cx.new(|cx| TextInput::new(cx, "optional", &h_password, true).named("h_password")),
             server_password: cx.new(|cx| {
-                TextInput::new(cx, "only to host, if the server has one", &server_password, true).named("server_password")
+                TextInput::new(cx, "only to stream, if the server has one", &server_password, true).named("server_password")
             }),
             back_to: Tab::Watch,
             settings_before: None,
@@ -911,7 +916,7 @@ impl Shell {
     fn render_ffmpeg(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (text, error) = match &self.ffmpeg {
             Ffmpeg::Checking | Ffmpeg::Found => return None,
-            Ffmpeg::Missing => ("ffmpeg isn't on this computer. The app needs it to watch and to host.".to_string(), None),
+            Ffmpeg::Missing => ("ffmpeg isn't on this computer. The app needs it to watch and to stream.".to_string(), None),
             Ffmpeg::Downloading(_got) => {
                 #[cfg(windows)]
                 let t = format!(
@@ -970,6 +975,7 @@ impl Shell {
 
     fn fields(&self) -> Vec<&Entity<TextInput>> {
         match self.tab {
+            Tab::Setup => vec![&self.server, &self.server_password],
             Tab::Watch => vec![&self.nick, &self.password],
             Tab::Host => vec![&self.my_nick, &self.h_password],
             Tab::Settings => vec![&self.my_nick, &self.server, &self.server_password],
@@ -978,6 +984,7 @@ impl Shell {
 
     fn focus_first(&self, window: &mut Window, cx: &mut Context<Self>) {
         let target = match self.tab {
+            Tab::Setup => &self.server,
             Tab::Watch => &self.nick,
             Tab::Host if self.my_nick.read(cx).text().is_empty() => &self.my_nick,
             Tab::Host => &self.h_password,
@@ -1281,6 +1288,7 @@ impl Shell {
             return;
         };
         match self.tab {
+            Tab::Setup => self.finish_setup(window, cx),
             Tab::Watch => self.submit_watch(window, cx),
             // Going live shows the screen to others: Enter only moves to the
             // next field, and Ctrl+Enter or the button goes live.
@@ -1348,6 +1356,40 @@ impl Shell {
         self.set_tab(back, window, cx);
     }
 
+    /// The first-run screen's Continue: a server is needed; its password isn't.
+    fn finish_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let server = self.server.read(cx).text().trim().to_string();
+        let password = self.server_password.read(cx).text();
+        if server.is_empty() {
+            self.server.update(cx, |f, cx| f.set_error("Type the server address, or skip for now.", cx));
+            window.focus(&self.server.focus_handle(cx), cx);
+            return;
+        }
+        if let Err(e) = Server::parse(&server) {
+            self.server.update(cx, |f, cx| f.set_error(format!("{e}"), cx));
+            window.focus(&self.server.focus_handle(cx), cx);
+            return;
+        }
+        let _ = Config::update(|c| {
+            c.setup_done = true;
+            if crate::config::BUILT_IN_SERVER != Some(server.as_str()) {
+                c.server = Some(server.clone());
+            }
+            if !password.is_empty() {
+                c.server_passwords.insert(server, password);
+            }
+        });
+        self.set_tab(Tab::Watch, window, cx);
+    }
+
+    /// The first-run screen's "Skip for now": no server (stream on this
+    /// network only, or watch from a link); Settings still has the fields.
+    fn skip_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = Config::update(|c| c.setup_done = true);
+        self.server.update(cx, |f, cx| f.clear_error(cx));
+        self.set_tab(Tab::Watch, window, cx);
+    }
+
     /// Esc on the home screen: Settings closes without saving.
     fn home_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab == Tab::Settings {
@@ -1378,7 +1420,7 @@ impl Shell {
         let password = self.password.read(cx).text();
         let server_text = self.server.read(cx).text();
         if !valid_nick(&nick) {
-            self.nick.update(cx, |f, cx| f.set_error("Type the host's nick: 2-32 letters, digits, - or _.", cx));
+            self.nick.update(cx, |f, cx| f.set_error("Type your friend's name: 2-32 letters, digits, - or _.", cx));
             window.focus(&self.nick.focus_handle(cx), cx);
             cx.notify();
             return;
@@ -1673,7 +1715,7 @@ impl Shell {
         let server_text = self.server.read(cx).text().trim().to_string();
         let server_password = self.server_password.read(cx).text();
         if !valid_nick(&nick) {
-            self.my_nick.update(cx, |f, cx| f.set_error("Pick a nick: 2-32 letters, digits, - or _.", cx));
+            self.my_nick.update(cx, |f, cx| f.set_error("Pick a name: 2-32 letters, digits, - or _.", cx));
             window.focus(&self.my_nick.focus_handle(cx), cx);
             cx.notify();
             return;
@@ -2057,6 +2099,7 @@ impl Shell {
         {
             window.focus(&self.password.focus_handle(cx), cx);
         }
+        let setup = self.tab == Tab::Setup;
         let tabs = div()
             .flex()
             .gap(px(6.))
@@ -2066,20 +2109,21 @@ impl Shell {
             .child(tab_button("tab-watch", "Watch", self.tab == Tab::Watch).on_click(
                 cx.listener(|this, _, window, cx| this.set_tab(Tab::Watch, window, cx)),
             ))
-            .child(tab_button("tab-host", "Host", self.tab == Tab::Host).on_click(
+            .child(tab_button("tab-host", "Stream", self.tab == Tab::Host).on_click(
                 cx.listener(|this, _, window, cx| this.set_tab(Tab::Host, window, cx)),
             ))
             .child(tab_button("tab-settings", "Settings", self.tab == Tab::Settings).on_click(
                 cx.listener(|this, _, window, cx| this.set_tab(Tab::Settings, window, cx)),
             ));
         let (subtitle, body): (&str, AnyElement) = match self.tab {
-            Tab::Watch => ("Watch a friend play. Type their nick.", self.render_watch_form(cx).into_any_element()),
+            Tab::Setup => ("First, the server you and your friends use.", self.render_setup(cx).into_any_element()),
+            Tab::Watch => ("Watch a friend's stream. Type their name.", self.render_watch_form(cx).into_any_element()),
             Tab::Host => (
-                "Stream your screen. Friends watch by typing your nick.",
+                "Stream your screen. Friends watch by typing your name.",
                 self.render_host_form(cx).into_any_element(),
             ),
             Tab::Settings => (
-                "Your nick and the server you and your friends use. Set them once.",
+                "Your name and the server you and your friends use.",
                 self.render_settings(cx).into_any_element(),
             ),
         };
@@ -2115,7 +2159,7 @@ impl Shell {
                                             .items_center()
                                             .justify_between()
                                             .child(div().text_size(px(30.)).font_weight(gpui::FontWeight::BOLD).child("shoulder"))
-                                            .child(tabs),
+                                            .children((!setup).then_some(tabs)),
                                     )
                                     .child(div().text_size(px(15.)).text_color(rgb(MUTED)).child(subtitle)),
                             )
@@ -2147,7 +2191,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(field("Host's nick", &self.nick, cx))
+            .child(field("Friend's name", &self.nick, cx))
             .children(self.render_recent(cx))
             .child(field("Password", &self.password, cx))
             .child(self.server_line(cx))
@@ -2189,9 +2233,9 @@ impl Shell {
             .child(step(
                 "1",
                 "Your friend goes live",
-                "They open shoulder, pick what to share on the Host tab and press Go live.",
+                "They open shoulder, pick what to share on the Stream tab and press Go live.",
             ))
-            .child(step("2", "You type their nick", "The nick they host with. A password only if they set one."))
+            .child(step("2", "You type their name", "The name they stream as. A password only if they set one."))
             .child(step(
                 "3",
                 "Watch",
@@ -2298,12 +2342,38 @@ impl Shell {
         row.child(keyboard(change, &"change-server".into()))
     }
 
+    /// First run: the server, before the tabs.
+    fn render_setup(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let form = card("Connect to a server")
+            .child(field("Server address", &self.server, cx))
+            .child(field("Server password (optional)", &self.server_password, cx))
+            .child(hint(
+                "Ask whoever runs the server for its address, like play.example.com:4433. \
+                 The password is only needed to stream, if the server has one.",
+            ))
+            .child(
+                big_button("setup-continue", "Continue", ACCENT, ACCENT_HOVER)
+                    .on_click(cx.listener(|this, _, window, cx| this.finish_setup(window, cx))),
+            )
+            .child(
+                div().flex().child(
+                    chip("setup-skip".into(), "Skip for now", false)
+                        .on_click(cx.listener(|this, _, window, cx| this.skip_setup(window, cx))),
+                ),
+            )
+            .child(hint(
+                "Skip if a friend sent you a link (paste it on the Watch tab), or to stream on your \
+                 local network only. You can change this later in Settings.",
+            ));
+        div().w_full().max_w(px(460.)).child(form)
+    }
+
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let you = card("You and the server")
-            .child(field("Your nick", &self.my_nick, cx))
-            .child(hint("What friends type to watch you, and what a host sees when you watch."))
+            .child(field("Your name", &self.my_nick, cx))
+            .child(hint("What friends type to watch you, and what a streamer sees when you watch."))
             .child(field("Server address", &self.server, cx))
-            .child(field("Server password", &self.server_password, cx))
+            .child(field("Server password (optional)", &self.server_password, cx))
             .child(hint(
                 "The address is what the server's owner gave you, like play.example.com:4433. \
                  Server password is only needed to host on it. Leave address empty to host locally.",
@@ -2532,7 +2602,7 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(14.))
-                    .child(field("Your nick", &self.my_nick, cx).flex_1().min_w_0())
+                    .child(field("Your name", &self.my_nick, cx).flex_1().min_w_0())
                     .child(field("Stream password", &self.h_password, cx).flex_1().min_w_0()),
             )
             .child(hint("A stream password encrypts the video end-to-end.").mt(px(-8.)))
