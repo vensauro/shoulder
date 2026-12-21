@@ -3467,7 +3467,7 @@ impl Shell {
                 Some(p) => {
                     let screen = screen.relative().child(view_meter(p.watch.shared.clone()));
                     let screen = match &p.image {
-                        Some(i) => screen.child(img(i.clone()).size_full().object_fit(ObjectFit::Contain)),
+                        Some(i) => screen.child(fit_picture(i.clone())),
                         None => screen.child("Starting the preview…"),
                     };
                     screen.children(p.cam.showing(&p.watch.shared).map(|(i, aspect)| {
@@ -3708,7 +3708,7 @@ impl Shell {
             .children(
                 image
                     .clone()
-                    .map(|i| img(i).size_full().object_fit(ObjectFit::Contain)),
+                    .map(fit_picture),
             )
             .children(status.map(|s| {
                 div()
@@ -4079,8 +4079,9 @@ fn option_row_with(
                 .h(px(40.))
                 .rounded(px(4.))
                 .overflow_hidden()
+                .relative()
                 .bg(rgb(if i.is_some() { 0x000000 } else { 0x24242a }))
-                .children(i.map(|i| img(i).size_full().object_fit(ObjectFit::Contain)))
+                .children(i.map(fit_picture))
         }))
         // The picked row has its detail on a line of its own; the others keep it
         // beside the title, on one line, so the list stays short.
@@ -4209,6 +4210,15 @@ impl Render for Tip {
 
 /// Fills its parent without drawing anything, and tells the decoder how many
 /// device pixels the picture gets, so it can send smaller frames to a small view.
+/// A picture shrunk to fit its parent (which must be `relative`), with black
+/// bars where the shapes differ. Absolute, so its box is the parent's: in the
+/// flow `img` sizes its box by the picture's aspect ratio, so in a window
+/// wider than the picture the box came out taller than the window and the
+/// bottom was cut off.
+fn fit_picture(i: Arc<RenderImage>) -> gpui::Img {
+    img(i).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain)
+}
+
 fn view_meter(shared: Arc<Shared>) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
