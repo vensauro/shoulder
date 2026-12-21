@@ -374,6 +374,10 @@ fn state(s: &Shell, window: &Window, cx: &App) -> Value {
     } else {
         "home"
     };
+    #[cfg(windows)]
+    let in_tray = s.tray.is_some();
+    #[cfg(not(windows))]
+    let in_tray = false;
     let size = window.viewport_size();
     let mut v = json!({
         "screen": screen,
@@ -384,6 +388,7 @@ fn state(s: &Shell, window: &Window, cx: &App) -> Value {
             "fullscreen": window.is_fullscreen(),
             "active": window.is_window_active(),
         },
+        "in_tray": in_tray,
         "focused": focused,
         "log_file": crate::diag::path(),
     });

@@ -21,12 +21,13 @@ client = [
     "dep:opus2",
     "dep:yuvutils-rs",
     "dep:mimalloc",
+    "dep:raw-window-handle",
     "dep:windows",
     "dep:windows-core",
 ]
 # A control port that lets agents and scripts drive the running app (see
 # src/ui/devtools.rs and tools/devtools-mcp). Never in release builds.
-devtools = ["client", "dep:raw-window-handle", "windows?/Win32_Storage_Xps"]
+devtools = ["client", "windows?/Win32_Storage_Xps"]
 
 [dependencies]
 anyhow = "1"
@@ -58,7 +59,6 @@ unicode-segmentation = { version = "1", optional = true }
 opus2 = { version = "0.4", features = ["bundled"], optional = true }
 yuvutils-rs = { version = "0.8", optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true }
-raw-window-handle = { version = "0.6", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"], optional = true }
@@ -68,6 +68,8 @@ gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"], optional = 
 
 # Per-app audio capture (process loopback), audio sessions and the monitor list.
 [target.'cfg(windows)'.dependencies]
+# The app window's own handle, to hide it to the tray.
+raw-window-handle = { version = "0.6", optional = true }
 windows-core = { version = "0.61", optional = true }
 windows = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
@@ -87,6 +89,9 @@ windows = { version = "0.61", optional = true, features = [
     "Win32_Storage_Xps",
     # shoulder:// links open the app (src/handler.rs).
     "Win32_System_Registry",
+    # The tray icon (src/tray.rs).
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]

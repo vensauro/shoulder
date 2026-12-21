@@ -23,6 +23,8 @@ use crate::capture::{Camera, Screen, WindowTarget};
 use crate::config::{Config, Quality, Server, SoundChoice, SoundMode};
 use crate::host::{HostArgs, HostEvent, Hosting};
 use crate::proto::{normalize_nick, valid_nick};
+#[cfg(windows)]
+use crate::tray::{Tray, TrayEvent, TrayState};
 use crate::viewer::{Event, Shared, State, Watch, WatchParams};
 use anyhow::Result;
 use gpui::{
@@ -96,6 +98,9 @@ fn logo() -> Arc<gpui::Image> {
 /// An arrow into a tray: a new version can be installed.
 const UPDATE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2v7.6"/><path d="M4.6 6.6 8 10l3.4-3.4"/><path d="M2.6 11.2v1.4c0 .7.5 1.2 1.2 1.2h8.4c.7 0 1.2-.5 1.2-1.2v-1.4"/></svg>"##;
 
+/// A chevron down, beside minimize's line: the window goes to the tray.
+const ICON_TRAY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6 8 10.5 12.5 6"/></svg>"##;
+
 /// The watching bar's icons, 16×16, drawn with strokes (`svg()` uses them as a mask).
 const ICON_BACK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8H3"/><path d="M7 4 3 8l4 4"/></svg>"##;
 const ICON_SOUND: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6v4H5l3.5 3V3L5 6z"/><path d="M11 5.6a3.4 3.4 0 0 1 0 4.8"/><path d="M12.9 3.7a6 6 0 0 1 0 8.6"/></svg>"##;
@@ -119,6 +124,7 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
         Ok(match path {
             "icons/update.svg" => Some(UPDATE_SVG.as_bytes().into()),
+            "icons/tray.svg" => Some(ICON_TRAY.as_bytes().into()),
             "icons/back.svg" => Some(ICON_BACK.as_bytes().into()),
             "icons/sound.svg" => Some(ICON_SOUND.as_bytes().into()),
             "icons/muted.svg" => Some(ICON_MUTED.as_bytes().into()),
@@ -403,6 +409,27 @@ struct Live {
     _tick: Task<()>,
 }
 
+/// The window is hidden, and this is what's left of it.
+#[cfg(windows)]
+struct InTray {
+    tray: Tray,
+    _events: Task<()>,
+}
+
+/// What the tray icon says while live.
+#[cfg(windows)]
+fn tray_state(l: &Live) -> TrayState {
+    let what = if l.paused {
+        "paused"
+    } else if l.live_since.is_some() {
+        "live"
+    } else {
+        "connecting…"
+    };
+    let friends = l.viewers.saturating_sub(l.preview.is_some() as usize);
+    TrayState { tip: format!("Shoulder: {what} · {friends} watching"), paused: Some(l.paused) }
+}
+
 /// Whether ffmpeg is there: nothing can be watched or hosted without it.
 enum Ffmpeg {
     Checking,
@@ -504,6 +531,9 @@ struct Shell {
     custom_quality: bool,
     h_error: Option<SharedString>,
     live: Option<Live>,
+    /// While the window is hidden (see `hide_to_tray`).
+    #[cfg(windows)]
+    tray: Option<InTray>,
     // Watching: sound volume (0..=1) and mute; the controls show after a mouse move.
     volume: f32,
     muted: bool,
@@ -541,6 +571,10 @@ impl Shell {
         launch.fullscreen = false;
         cx.on_app_quit(|this: &mut Shell, _| {
             this.live = None; // stops ffmpeg and leaves the server
+            #[cfg(windows)]
+            {
+                this.tray = None;
+            }
             if this.watching.take().is_some() {
                 this.save_volume();
             }
@@ -608,6 +642,8 @@ impl Shell {
             custom_quality: !QUALITY_PRESETS.iter().any(|(_, p)| *p == cfg.host_quality.unwrap_or_default()),
             h_error: None,
             live: None,
+            #[cfg(windows)]
+            tray: None,
             volume: cfg.watch_volume.unwrap_or(1.0).clamp(0.0, 1.0),
             muted: cfg.watch_muted,
             show_stats: false,
@@ -769,6 +805,33 @@ impl Shell {
         } else {
             badge.into_any_element()
         })
+    }
+
+    /// Next to minimize while live: hides the window to the tray.
+    #[cfg(windows)]
+    fn tray_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.live.as_ref()?;
+        let tip = "Hide to the tray (the stream goes on)";
+        let b = div()
+            .id("win-tray")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.))
+            .h_full()
+            .hover(|s| s.bg(rgb(PANEL)))
+            .child(svg().path("icons/tray.svg").size(px(15.)).flex_none().text_color(rgb(MUTED)))
+            .tooltip(tooltip(tip))
+            .on_click(cx.listener(|this, _, window, cx| this.hide_to_tray(window, cx)))
+            .tag("button", "win-tray", tip);
+        Some(b.into_any_element())
+    }
+
+    /// Only Windows: a Wayland window can't hide itself, and GNOME shows no
+    /// tray icons.
+    #[cfg(not(windows))]
+    fn tray_button(&self, _: &mut Context<Self>) -> Option<AnyElement> {
+        None
     }
 
     /// Settings: deletes what the app keeps on this computer, and the app,
@@ -2015,6 +2078,13 @@ impl Shell {
             },
             HostMsg::Ended(why) => {
                 self.live = None;
+                #[cfg(windows)]
+                if let Some(t) = &self.tray {
+                    // The window stays hidden: coming up by itself could push
+                    // a fullscreen game back.
+                    let why = why.as_deref().unwrap_or("Open Shoulder to go live again.");
+                    t.tray.announce(TrayState { tip: format!("The stream ended. {why}"), paused: None });
+                }
                 self.h_error = why.map(SharedString::from);
             }
             #[cfg(windows)]
@@ -2023,7 +2093,71 @@ impl Shell {
                 l.hosting.set_paused(l.paused);
             }
         }
+        #[cfg(windows)]
+        self.update_tray();
         cx.notify();
+    }
+
+    /// Hides the window, leaving an icon near the clock that brings it back.
+    /// The stream goes on.
+    #[cfg(windows)]
+    fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Some(state) = self.live.as_ref().map(tray_state) else { return };
+        let hwnd = match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as usize,
+            _ => return window.minimize_window(),
+        };
+        let (tx, rx) = async_channel::unbounded();
+        let tray = Tray::show(state, move |e| {
+            let _ = tx.try_send(e);
+        });
+        // Without an icon there would be no way back.
+        let Some(tray) = tray else { return window.minimize_window() };
+        let events = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(e) = rx.recv().await {
+                let front = !matches!(e, TrayEvent::Lost);
+                match this.update_in(cx, |s, window, cx| s.on_tray(e, window, cx)) {
+                    Ok(true) => {
+                        crate::tray::show_window(hwnd, front);
+                        // Last: it drops this task.
+                        let _ = this.update(cx, |s, _| s.tray = None);
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        self.tray = Some(InTray { tray, _events: events });
+        crate::tray::hide_window(hwnd);
+    }
+
+    /// Whether the window should come back.
+    #[cfg(windows)]
+    fn on_tray(&mut self, e: TrayEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match e {
+            TrayEvent::Open | TrayEvent::Lost => true,
+            TrayEvent::TogglePause => {
+                self.toggle_pause(&TogglePause, window, cx);
+                self.update_tray();
+                false
+            }
+            TrayEvent::Stop => {
+                // It may have ended by itself with the menu open.
+                if self.live.is_some() {
+                    self.stop_live(window, cx);
+                }
+                true
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn update_tray(&self) {
+        if let (Some(t), Some(l)) = (&self.tray, &self.live) {
+            t.tray.set(tray_state(l));
+        }
     }
 
     fn toggle_pause(&mut self, _: &TogglePause, _: &mut Window, cx: &mut Context<Self>) {
@@ -3626,9 +3760,9 @@ impl Shell {
 
         #[cfg(windows)]
         let pause_hint = if self.pause_hotkey {
-            "You can minimize this window and play: P here (or Ctrl+Shift+P anywhere) pauses. Closing the window stops the stream."
+            "You can minimize this window, or hide it to the tray, and play: P here (or Ctrl+Shift+P anywhere) pauses. Closing the window stops the stream."
         } else {
-            "You can minimize this window and play: P here pauses. Closing the window stops the stream."
+            "You can minimize this window, or hide it to the tray, and play: P here pauses. Closing the window stops the stream."
         };
         #[cfg(not(windows))]
         let pause_hint = "You can minimize this window and play: P here pauses. Closing the window stops the stream.";
@@ -4797,7 +4931,7 @@ impl Render for Shell {
             || self.top_hovered
             || self.top_shown.is_some_and(|t| t.elapsed() < BAR_LINGER);
         let bar = top_up.then(|| {
-            titlebar(chrome, window, self.update_badge(cx))
+            titlebar(chrome, window, self.update_badge(cx), self.tray_button(cx))
                 .when(watching, |d| d.absolute().top_0().left_0())
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.top_hovered = *hovered;
@@ -4867,7 +5001,12 @@ const TRAFFIC_LIGHTS: f32 = 78.;
 
 /// The app's title bar: the name, room to drag the window by, and minimize,
 /// maximize and close (macOS keeps its own traffic lights instead).
-fn titlebar(chrome: Chrome, window: &Window, update: Option<AnyElement>) -> Stateful<Div> {
+fn titlebar(
+    chrome: Chrome,
+    window: &Window,
+    update: Option<AnyElement>,
+    tray: Option<AnyElement>,
+) -> Stateful<Div> {
     let maximized = window.is_maximized();
     let windows = matches!(chrome, Chrome::Windows);
     let button = |id: &'static str, area: WindowControlArea, icon: Div| {
@@ -4958,6 +5097,7 @@ fn titlebar(chrome: Chrome, window: &Window, update: Option<AnyElement>) -> Stat
                     .flex()
                     .items_center()
                     .when(!windows, |d| d.gap(px(4.)))
+                    .children(tray)
                     .child(button(
                         "win-min",
                         WindowControlArea::Min,
