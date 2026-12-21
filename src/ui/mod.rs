@@ -259,12 +259,44 @@ enum Tab {
     Settings,
 }
 
+/// The newest picture of a video. A minimized window gets frames but isn't
+/// drawn, so only pictures that were drawn wait for the next render to be freed
+/// from the GPU atlas; the others are freed as soon as they're replaced.
+#[derive(Default)]
+struct Picture {
+    image: Option<Arc<RenderImage>>,
+    /// `image` was in a render, so the GPU atlas may hold it.
+    drawn: bool,
+    /// Drawn and since replaced.
+    stale: Vec<Arc<RenderImage>>,
+}
+
+impl Picture {
+    fn set(&mut self, image: Arc<RenderImage>) {
+        let old = self.image.replace(image);
+        if std::mem::take(&mut self.drawn) {
+            self.stale.extend(old);
+        }
+    }
+
+    /// Call on every render that may show the picture.
+    fn on_render(&mut self, window: &mut Window) {
+        for old in self.start_draw() {
+            let _ = window.drop_image(old);
+        }
+    }
+
+    /// Marks the picture drawn; returns the ones to free from the GPU atlas.
+    fn start_draw(&mut self) -> Vec<Arc<RenderImage>> {
+        self.drawn = self.image.is_some();
+        std::mem::take(&mut self.stale)
+    }
+}
+
 struct Watching {
     watch: Watch,
     nick: String,
-    image: Option<Arc<RenderImage>>,
-    /// Images replaced this frame; freed from the GPU atlas on the next render.
-    stale: Vec<Arc<RenderImage>>,
+    picture: Picture,
     stats_at: Instant,
     shown: u64,
     fps: f64,
@@ -282,34 +314,31 @@ struct Watching {
 /// The host's camera picture, while watching.
 #[derive(Default)]
 struct CamImage {
-    image: Option<Arc<RenderImage>>,
+    picture: Picture,
     /// Its width / height.
     aspect: f32,
 }
 
 impl CamImage {
-    /// Takes the newest camera picture, if there is one; the old image goes to `stale`.
-    fn update(&mut self, shared: &Shared, stale: &mut Vec<Arc<RenderImage>>) -> bool {
+    /// Takes the newest camera picture, if there is one.
+    fn update(&mut self, shared: &Shared) -> bool {
         let Some(f) = shared.take_cam() else { return false };
         let Some(buf) = image::RgbaImage::from_raw(f.w, f.h, f.bgra) else { return false };
         self.aspect = f.w as f32 / f.h.max(1) as f32;
-        if let Some(old) = self.image.replace(Arc::new(RenderImage::new([image::Frame::new(buf)]))) {
-            stale.push(old);
-        }
+        self.picture.set(Arc::new(RenderImage::new([image::Frame::new(buf)])));
         true
     }
 
     /// The picture while the host's camera is on.
     fn showing(&self, shared: &Shared) -> Option<(Arc<RenderImage>, f32)> {
-        self.image.clone().filter(|_| shared.cam_live()).map(|i| (i, self.aspect))
+        self.picture.image.clone().filter(|_| shared.cam_live()).map(|i| (i, self.aspect))
     }
 }
 
 /// Your own stream, watched back through the server.
 struct Preview {
     watch: Watch,
-    image: Option<Arc<RenderImage>>,
-    stale: Vec<Arc<RenderImage>>,
+    picture: Picture,
     cam: CamImage,
     _events: Task<()>,
 }
@@ -458,6 +487,8 @@ struct Shell {
     /// Host: small pictures of the screens (`screen-N`) and windows (their id),
     /// taken again every few seconds while the tab is open (Windows only).
     thumbs: HashMap<String, Arc<RenderImage>>,
+    /// `thumbs` were in a render (see `Picture`).
+    thumbs_drawn: bool,
     thumbs_stale: Vec<Arc<RenderImage>>,
     _thumbs_task: Option<Task<()>>,
     /// "Device…": send a camera-like device (OBS, a capture card) instead of the screen.
@@ -565,6 +596,7 @@ impl Shell {
             _cameras_task: None,
             camera_open: false,
             thumbs: HashMap::new(),
+            thumbs_drawn: false,
             thumbs_stale: Vec::new(),
             _thumbs_task: None,
             pick_device: false,
@@ -1061,7 +1093,9 @@ impl Shell {
                         fresh.insert(key, Arc::new(RenderImage::new([image::Frame::new(buf)])));
                     }
                     let old = std::mem::replace(&mut this.thumbs, fresh);
-                    this.thumbs_stale.extend(old.into_values());
+                    if std::mem::take(&mut this.thumbs_drawn) {
+                        this.thumbs_stale.extend(old.into_values());
+                    }
                     cx.notify();
                 }) else {
                     break;
@@ -1516,8 +1550,7 @@ impl Shell {
         self.watching = Some(Watching {
             watch,
             nick,
-            image: None,
-            stale: Vec::new(),
+            picture: Picture::default(),
             stats_at: Instant::now(),
             shown: 0,
             fps: 0.0,
@@ -1546,15 +1579,13 @@ impl Shell {
                     }
                     let Some(buf) = image::RgbaImage::from_raw(f.w, f.h, f.bgra) else { return };
                     let img = Arc::new(RenderImage::new([image::Frame::new(buf)]));
-                    if let Some(old) = w.image.replace(img) {
-                        w.stale.push(old);
-                    }
+                    w.picture.set(img);
                     w.shown += 1;
                     cx.notify();
                 }
             }
             Event::Cam => {
-                if w.cam.update(&w.watch.shared, &mut w.stale) && !self.cam_hidden {
+                if w.cam.update(&w.watch.shared) && !self.cam_hidden {
                     cx.notify();
                 }
             }
@@ -2022,7 +2053,7 @@ impl Shell {
                         }
                     }
                 });
-                l.preview = Some(Preview { watch, image: None, stale: Vec::new(), cam: CamImage::default(), _events: events });
+                l.preview = Some(Preview { watch, picture: Picture::default(), cam: CamImage::default(), _events: events });
             }
             Err(e) => l.restarted = Some((Instant::now(), format!("preview failed: {e:#}"))),
         }
@@ -2035,13 +2066,11 @@ impl Shell {
             if let Some(f) = p.watch.shared.take_frame() {
                 let Some(buf) = image::RgbaImage::from_raw(f.w, f.h, f.bgra) else { return };
                 let img = Arc::new(RenderImage::new([image::Frame::new(buf)]));
-                if let Some(old) = p.image.replace(img) {
-                    p.stale.push(old);
-                }
+                p.picture.set(img);
             }
         }
         if let Event::Cam = ev {
-            p.cam.update(&p.watch.shared, &mut p.stale);
+            p.cam.update(&p.watch.shared);
         }
         cx.notify();
     }
@@ -2092,6 +2121,7 @@ impl Shell {
         for old in self.thumbs_stale.drain(..) {
             let _ = window.drop_image(old);
         }
+        self.thumbs_drawn = true;
         // A password problem sends us back here: point at the password field.
         if self.tab == Tab::Watch
             && self.password.read(cx).error().is_some()
@@ -3191,9 +3221,8 @@ impl Shell {
 
     fn render_live(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(p) = self.live.as_mut().and_then(|l| l.preview.as_mut()) {
-            for old in p.stale.drain(..) {
-                let _ = window.drop_image(old);
-            }
+            p.picture.on_render(window);
+            p.cam.picture.on_render(window);
         }
         let l = self.live.as_ref().unwrap();
         // The preview is a viewer too; count friends only.
@@ -3536,7 +3565,7 @@ impl Shell {
                 ),
                 Some(p) => {
                     let screen = screen.relative().child(view_meter(p.watch.shared.clone()));
-                    let screen = match &p.image {
+                    let screen = match &p.picture.image {
                         Some(i) => screen.child(fit_picture(i.clone())),
                         None => screen.child("Starting the preview…"),
                     };
@@ -3632,9 +3661,8 @@ impl Shell {
 
     fn render_watching(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let w = self.watching.as_mut().unwrap();
-        for old in w.stale.drain(..) {
-            let _ = window.drop_image(old);
-        }
+        w.picture.on_render(window);
+        w.cam.picture.on_render(window);
         let dt = w.stats_at.elapsed();
         if dt >= Duration::from_secs(1) {
             let s = dt.as_secs_f64();
@@ -3652,7 +3680,7 @@ impl Shell {
         let status: Option<String> = match &state {
             State::Connecting => Some("Connecting…".into()),
             State::Waiting => Some(format!("{} isn't live yet. This starts by itself when they are.", w.nick)),
-            State::Live if w.image.is_none() => Some(match w.watch.shared.problem() {
+            State::Live if w.picture.image.is_none() => Some(match w.watch.shared.problem() {
                 Some(p) => p,
                 None => format!("{} is live. Waiting for the picture…", w.nick),
             }),
@@ -3701,7 +3729,7 @@ impl Shell {
                 .children(w.watch.shared.decoder().map(|d| kv("Video", d)))
         });
         let nick = w.nick.clone();
-        let image = w.image.clone();
+        let image = w.picture.image.clone();
         let shared = w.watch.shared.clone();
         let cam = w.cam.showing(&shared).filter(|_| status.is_none());
         let has_cam = cam.is_some();
@@ -5013,4 +5041,30 @@ fn resize_edge(pos: gpui::Point<Pixels>, size: gpui::Size<Pixels>, tiling: Tilin
         (_, _, _, true) => ResizeEdge::Right,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame() -> Arc<RenderImage> {
+        Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(1, 1))]))
+    }
+
+    #[test]
+    fn undrawn_frames_are_not_kept() {
+        let mut p = Picture::default();
+        let drawn = frame();
+        p.set(drawn.clone());
+        assert!(p.start_draw().is_empty());
+        // Minimized: frames arrive, nothing is drawn.
+        for _ in 0..100 {
+            p.set(frame());
+        }
+        // Only the one the GPU atlas holds waits to be freed.
+        let stale = p.start_draw();
+        assert_eq!(stale.len(), 1);
+        assert!(Arc::ptr_eq(&stale[0], &drawn));
+        assert!(p.stale.is_empty());
+    }
 }

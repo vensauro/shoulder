@@ -391,7 +391,7 @@ fn state(s: &Shell, window: &Window, cx: &App) -> Value {
         (Some(w), _) => {
             v["watching"] = json!({
                 "nick": w.nick,
-                "has_picture": w.image.is_some(),
+                "has_picture": w.picture.image.is_some(),
                 "fps": w.fps,
                 "mbps": w.mbps,
                 "resolution": w.res,
