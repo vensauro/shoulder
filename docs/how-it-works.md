@@ -147,6 +147,7 @@ yourself opens the release page instead.
 | `src/conn.rs` | The app's QUIC connections and browsers' WebTransport sessions, as one kind for the relay |
 | `src/link.rs`, `src/handler.rs` | Server and share links; making `shoulder://` links open the app |
 | `web/` | The browser viewer (`app.js`), and `web/crypto`: its decryption, built to WebAssembly |
+| `src/lang.rs`, `web/lang.js` | English and Brazilian Portuguese: each text of the app is written in both where it's used (`tr!`, `trf!`); the page's are in `lang.js` |
 | `src/config.rs` | Saved server, trusted certificates, nick tokens, Wayland permission |
 | `src/crypto.rs`, `src/tls.rs`, `src/proto.rs` | Encryption and key derivation, QUIC/TLS (and the certificates browsers meet), wire format |
 | `src/audio.rs`, `src/flv.rs` | Audio capture/playback; reading ffmpeg's output frame by frame |

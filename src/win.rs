@@ -248,13 +248,16 @@ fn loopback_client(pid: u32, include: bool) -> Result<IAudioClient> {
         let (tx, rx) = channel();
         let handler: IActivateAudioInterfaceCompletionHandler = Activated(Mutex::new(tx)).into();
         let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*pv), &handler)
-            .context("this needs Windows 10 version 2004 or later")?;
-        rx.recv_timeout(Duration::from_secs(5)).context("Windows did not open the app's audio")?;
+            .context(tr!(
+                "this needs Windows 10 version 2004 or later",
+                "isto precisa do Windows 10 versão 2004 ou mais recente",
+            ))?;
+        rx.recv_timeout(Duration::from_secs(5)).context(tr!("Windows did not open the app's audio", "o Windows não abriu o áudio do app"))?;
         let mut hr = HRESULT(0);
         let mut unk = None;
         op.GetActivateResult(&mut hr, &mut unk)?;
-        hr.ok().context("opening the app's audio")?;
-        let client: IAudioClient = unk.context("no audio client")?.cast()?;
+        hr.ok().context(tr!("opening the app's audio", "abrindo o áudio do app"))?;
+        let client: IAudioClient = unk.context(tr!("no audio client", "sem cliente de áudio"))?.cast()?;
         let fmt = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             nChannels: 2,
@@ -376,9 +379,9 @@ fn wanted(pick: &AppAudio) -> Vec<(u32, bool)> {
 pub fn capture_apps(pick: &AppAudio, tx: mpsc::Sender<Chunk>) -> Result<String> {
     let names = |v: &[String]| v.iter().map(|e| e.trim_end_matches(".exe")).collect::<Vec<_>>().join(", ");
     let label = match pick {
-        AppAudio::All => bail!("no apps chosen"),
-        AppAudio::Only(v) => format!("only {}", names(v)),
-        AppAudio::Except(v) => format!("everything except {}", names(v)),
+        AppAudio::All => bail!(tr!("no apps chosen", "nenhum app escolhido")),
+        AppAudio::Only(v) => trf!("only {}", "só {}", names(v)),
+        AppAudio::Except(v) => trf!("everything except {}", "tudo, menos {}", names(v)),
     };
     let sources: Arc<Mutex<Vec<Source>>> = Arc::default();
     let failed: Arc<Mutex<HashSet<(u32, bool)>>> = Arc::default();

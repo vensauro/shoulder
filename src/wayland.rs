@@ -68,12 +68,20 @@ impl Drop for PortalCapture {
 
 pub async fn start(fps: u32, height: Option<u32>) -> Result<PortalCapture> {
     which("gst-launch-1.0").context(
-        "Wayland capture needs GStreamer: install gstreamer1.0-tools and gstreamer1.0-pipewire \
+        tr!(
+            "Wayland capture needs GStreamer: install gstreamer1.0-tools and gstreamer1.0-pipewire \
          (Fedora: gstreamer1-plugins-base-tools pipewire-gstreamer; Arch: gstreamer gst-plugin-pipewire)",
+            "A captura no Wayland precisa do GStreamer: instale gstreamer1.0-tools e gstreamer1.0-pipewire \
+             (Fedora: gstreamer1-plugins-base-tools pipewire-gstreamer; Arch: gstreamer gst-plugin-pipewire)",
+        ),
     )?;
     let proxy = Screencast::new()
         .await
-        .context("no screen-sharing portal: install xdg-desktop-portal and your desktop's portal backend")?;
+        .context(tr!(
+            "no screen-sharing portal: install xdg-desktop-portal and your desktop's portal backend",
+            "sem portal de compartilhamento de tela: instale o xdg-desktop-portal e o backend do seu \
+             ambiente gráfico",
+        ))?;
     let session = proxy.create_session(CreateSessionOptions::default()).await?;
     let token = Config::load().portal_restore_token;
     proxy
@@ -95,12 +103,12 @@ pub async fn start(fps: u32, height: Option<u32>) -> Result<PortalCapture> {
         .start(&session, None, StartCastOptions::default())
         .await?
         .response()
-        .context("screen sharing was cancelled")?;
+        .context(tr!("screen sharing was cancelled", "o compartilhamento de tela foi cancelado"))?;
     if let Some(t) = streams.restore_token() {
         let t = t.to_string();
         let _ = Config::update(|c| c.portal_restore_token = Some(t));
     }
-    let stream = streams.streams().first().context("the portal returned no stream")?;
+    let stream = streams.streams().first().context(tr!("the portal returned no stream", "o portal não devolveu nenhuma transmissão"))?;
     let node = stream.pipe_wire_node_id();
     let (sw, sh) = stream.size().unwrap_or((1920, 1080));
     let (sw, sh) = (sw.max(2) as u32, sh.max(2) as u32);
@@ -153,7 +161,7 @@ fn spawn_gst(fd: &OwnedFd, node: u32, w: u32, h: u32, fps: u32) -> Result<Child>
             Ok(())
         });
     }
-    cmd.spawn().context("starting gst-launch-1.0")
+    cmd.spawn().context(tr!("starting gst-launch-1.0", "iniciando o gst-launch-1.0"))
 }
 
 fn which(bin: &str) -> Option<std::path::PathBuf> {

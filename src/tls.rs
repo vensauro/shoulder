@@ -315,7 +315,7 @@ pub fn server_endpoint(id: &Identity, web: Arc<WebCerts>, listen: SocketAddr) ->
     tls.alpn_protocols = vec![ALPN.to_vec(), ALPN_WEB.to_vec()];
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(transport());
-    quinn::Endpoint::server(cfg, listen).with_context(|| format!("cannot listen on UDP {listen}"))
+    quinn::Endpoint::server(cfg, listen).with_context(|| trf!("cannot listen on UDP {listen}", "não foi possível abrir a porta UDP {listen}"))
 }
 
 /// Connects and checks the server certificate against the pinned fingerprint.
@@ -329,9 +329,9 @@ pub async fn connect(
 ) -> Result<(quinn::Endpoint, quinn::Connection, [u8; 32])> {
     let target = tokio::net::lookup_host(addr)
         .await
-        .with_context(|| format!("cannot resolve {addr}"))?
+        .with_context(|| trf!("cannot resolve {addr}", "não foi possível encontrar {addr}"))?
         .next()
-        .with_context(|| format!("{addr} has no address"))?;
+        .with_context(|| trf!("{addr} has no address", "{addr} não tem endereço"))?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(Pinned { fp, provider: provider.clone(), seen: Default::default() });
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -347,9 +347,11 @@ pub async fn connect(
     ep.set_default_client_config(cfg);
     let conn = tokio::time::timeout(Duration::from_secs(10), ep.connect(target, "shoulder")?)
         .await
-        .with_context(|| format!("no answer from {addr} (is the UDP port open?)"))?
-        .with_context(|| format!("connecting to {addr}"))?;
-    let seen = verifier.seen.lock().unwrap().context("server sent no certificate")?;
+        .with_context(|| trf!(
+            "no answer from {addr} (is the UDP port open?)",
+            "sem resposta de {addr} (a porta UDP está aberta?)"))?
+        .with_context(|| trf!("connecting to {addr}", "conectando a {addr}"))?;
+    let seen = verifier.seen.lock().unwrap().context(tr!("server sent no certificate", "o servidor não enviou certificado"))?;
     Ok((ep, conn, seen))
 }
 

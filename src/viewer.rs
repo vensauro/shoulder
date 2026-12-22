@@ -472,7 +472,7 @@ async fn net_loop(
             return; // retrying can't help; the UI asks for the password
         }
         let msg = match r {
-            Ok(()) => "disconnected".to_string(),
+            Ok(()) => tr!("disconnected", "desconectado").to_string(),
             Err(e) => format!("{e:#}"),
         };
         set_state(&shared, &notify, State::Trouble(msg));
@@ -510,8 +510,8 @@ async fn session(
     .await?;
     let pauses = match read_msg::<ServerMsg, _>(&mut r).await? {
         Some(ServerMsg::Welcome { pauses }) => pauses,
-        Some(ServerMsg::Error { msg }) => bail!("{msg}"),
-        other => bail!("unexpected answer: {other:?}"),
+        Some(ServerMsg::Error { msg }) => bail!(crate::lang::refusal(msg)),
+        other => bail!(trf!("unexpected answer: {other:?}", "resposta inesperada: {other:?}")),
     };
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ClientMsg>();
     let control_out = async {
@@ -918,7 +918,7 @@ fn start_cam_decoder(codec: Codec, shared: Arc<Shared>, notify: Notify) -> Resul
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| anyhow::anyhow!("starting ffmpeg: {e}"))?;
+        .map_err(|e| anyhow::anyhow!(trf!("starting ffmpeg: {e}", "iniciando o ffmpeg: {e}")))?;
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
@@ -972,8 +972,10 @@ fn decode_loop(
             set_problem(
                 &shared,
                 &notify,
-                Some(format!(
+                Some(trf!(
                     "This stream is {}, which this computer can't decode. Updating ffmpeg may help.",
+                    "Esta transmissão é {}, que este computador não consegue decodificar. Atualizar o ffmpeg pode \
+                     ajudar.",
                     d.codec.label()
                 )),
             );
@@ -992,7 +994,7 @@ fn decode_loop(
                 crate::diag!(shared.diag.tag(), "decoder started: {} · {}", d.codec.label(), method.label());
                 set_problem(&shared, &notify, None);
             }
-            Err(e) => set_problem(&shared, &notify, Some(format!("decoder: {e:#}"))),
+            Err(e) => set_problem(&shared, &notify, Some(trf!("decoder: {e:#}", "decodificador: {e:#}"))),
         }
     };
     for msg in rx {
@@ -1082,7 +1084,7 @@ fn start_decoder(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| anyhow::anyhow!("starting ffmpeg: {e}"))?;
+        .map_err(|e| anyhow::anyhow!(trf!("starting ffmpeg: {e}", "iniciando o ffmpeg: {e}")))?;
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {

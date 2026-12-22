@@ -15,6 +15,9 @@
 // arriving late the relay is asked to drop what it holds for us.
 
 import { loadCrypto } from "./crypto.js";
+import { tr, translatePage } from "./lang.js";
+
+translatePage();
 
 const PROTO_VERSION = 2;
 const KIND_VIDEO = 1, KIND_AUDIO = 2, KIND_CAM = 3;
@@ -66,14 +69,14 @@ function setUpLanding() {
   const get = $("get-app-1");
   if (win) {
     get.href = dl("shoulder-windows-x86_64.exe");
-    say(get, "Download for Windows");
-    $("others").innerHTML = `Also for <a href="${dl("shoulder-linux-x86_64")}">Linux</a>`;
+    say(get, tr("Download for Windows", "Baixar para Windows"));
+    $("others").innerHTML = `${tr("Also for", "Também para")} <a href="${dl("shoulder-linux-x86_64")}">Linux</a>`;
   } else if (linux) {
     get.href = dl("shoulder-linux-x86_64");
-    say(get, "Download for Linux");
-    $("others").innerHTML = `Also for <a href="${dl("shoulder-windows-x86_64.exe")}">Windows</a> · <code>chmod +x</code> it after downloading`;
+    say(get, tr("Download for Linux", "Baixar para Linux"));
+    $("others").innerHTML = `${tr("Also for", "Também para")} <a href="${dl("shoulder-windows-x86_64.exe")}">Windows</a> · ${tr("<code>chmod +x</code> it after downloading", "rode <code>chmod +x</code> nele depois de baixar")}`;
   } else {
-    $("others").textContent = "For Windows and Linux";
+    $("others").textContent = tr("For Windows and Linux", "Para Windows e Linux");
   }
   $("paste").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -83,12 +86,12 @@ function setUpLanding() {
     const err = $("paste-error");
     if (text.startsWith("shoulder://")) {
       err.hidden = false;
-      say(err, "That's an app link: open it with the shoulder app, or ask for the web share link.");
+      say(err, tr("That's an app link: open it with the shoulder app, or ask for the web share link.", "Esse link é do app: abra com o app do shoulder, ou peça o link para navegador."));
       return;
     }
     if (!validNick((p.get("n") || "").trim().toLowerCase()) || !p.get("s")) {
       err.hidden = false;
-      say(err, "That doesn't look like a shoulder share link.");
+      say(err, tr("That doesn't look like a shoulder share link.", "Isso não parece um link do shoulder."));
       return;
     }
     location.hash = hash;
@@ -97,10 +100,10 @@ function setUpLanding() {
 }
 
 function setUpIntro() {
-  document.title = `Watch ${link.nick} on shoulder`;
+  document.title = tr(`Watch ${link.nick} on shoulder`, `Assistir ${link.nick} no shoulder`);
   say($("host"), link.nick);
   say($("bar-host"), link.nick);
-  say($("server-line"), `on ${link.server}`);
+  say($("server-line"), tr(`on ${link.server}`, `em ${link.server}`));
   $("intro").hidden = false;
   const open = $("open-app");
   if (/^[0-9a-f]{64}$/i.test(link.fp)) open.href = appLink();
@@ -113,7 +116,7 @@ function setUpIntro() {
     $("watch-here").style.opacity = 0.5;
     $("hint").hidden = true;
   } else if (!link.hashes.length && !link.trusted) {
-    showError("This link is for the app only: the server is too old for browsers.");
+    showError(tr("This link is for the app only: the server is too old for browsers.", "Este link é só para o app: o servidor é antigo demais para navegadores."));
     $("watch-here").hidden = true;
   }
   $("start").addEventListener("submit", (e) => {
@@ -125,9 +128,9 @@ function setUpIntro() {
 }
 
 function unsupported() {
-  if (!window.isSecureContext) return "This page must be opened over https.";
+  if (!window.isSecureContext) return tr("This page must be opened over https.", "Esta página precisa ser aberta por https.");
   if (!("WebTransport" in window) || !("VideoDecoder" in window) || !("AudioDecoder" in window)) {
-    return "This browser can't play shoulder streams. Use Chrome or Edge, or open it in the app.";
+    return tr("This browser can't play shoulder streams. Use Chrome or Edge, or open it in the app.", "Este navegador não reproduz transmissões do shoulder. Use o Chrome ou o Edge, ou abra no app.");
   }
   return null;
 }
@@ -285,7 +288,7 @@ class VideoPipe {
     } catch (e) {
       console.warn("can't decode", this.config.codec, e);
       this.decoder = null;
-      status(`This browser can't play this stream (${this.config.label}). Open it in the app.`);
+      status(tr(`This browser can't play this stream (${this.config.label}). Open it in the app.`, `Este navegador não reproduz esta transmissão (${this.config.label}). Abra no app.`));
     }
     this.needKey = true;
   }
@@ -448,7 +451,7 @@ const watcher = {
       try {
         this.crypto = await loadCrypto(await (await fetch("crypto.wasm")).arrayBuffer());
       } catch (e) {
-        showError(`This page didn't load completely (${e.message}). Reload it.`);
+        showError(tr(`This page didn't load completely (${e.message}). Reload it.`, `Esta página não carregou por completo (${e.message}). Recarregue.`));
         return;
       }
     }
@@ -499,7 +502,7 @@ const watcher = {
   },
 
   async session() {
-    status("Connecting…");
+    status(tr("Connecting…", "Conectando…"));
     const t = new WebTransport(
       `https://${withPort(link.server)}/shoulder`,
       link.trusted ? {} : { serverCertificateHashes: link.hashes.map((h) => ({ algorithm: "sha-256", value: b64url(h) })) },
@@ -521,7 +524,7 @@ const watcher = {
     });
     const first = await ctl.msg();
     if (!first) throw new Error("the server closed the connection");
-    if (first.t === "error") throw Object.assign(new Error(first.msg), { fatal: true });
+    if (first.t === "error") throw Object.assign(new Error(refusal(first.msg)), { fatal: true });
     if (first.t !== "welcome") throw new Error(`unexpected answer: ${first.t}`);
     this.attempt = 0;
 
@@ -532,13 +535,13 @@ const watcher = {
         if (!m) throw new Error("the server closed the connection");
         if (m.t === "host_online") {
           if (m.protected && !this.password) {
-            throw Object.assign(new Error(`${link.nick} set a password for this stream.`), { fatal: true, needPassword: true });
+            throw Object.assign(new Error(tr(`${link.nick} set a password for this stream.`, `${link.nick} definiu uma senha para esta transmissão.`)), { fatal: true, needPassword: true });
           }
-          if (m.protected) status("Unlocking…");
+          if (m.protected) status(tr("Unlocking…", "Desbloqueando…"));
           // Argon2id takes a moment: let the status show first.
           await new Promise((r) => setTimeout(r, 30));
           s.setKey(this.crypto.opener(this.crypto.roomKey(link.nick, m.protected ? this.password : ""), link.nick));
-          if (!s.video.drawn) status("Starting…");
+          if (!s.video.drawn) status(tr("Starting…", "Iniciando…"));
         } else if (m.t === "host_offline") {
           s.waiting();
         }
@@ -561,14 +564,23 @@ const watcher = {
   },
 };
 
+/// Why the server refused us. Servers only speak English (src/relay.rs); a
+/// reason this page doesn't know is shown as it came.
+function refusal(msg) {
+  if (msg === "invalid nick") return tr(msg, "nome inválido");
+  if (msg.startsWith("version mismatch")) return tr(msg, "esta página e o servidor são de versões incompatíveis");
+  if (/^nobody called .* is hosting here$/.test(msg)) return tr(msg, `ninguém chamado ${link.nick} está transmitindo aqui`);
+  return msg;
+}
+
 function reachMessage(e, attempt) {
   const msg = String((e && e.message) || e || "");
   if (/handshake|certificate|Opening|WebTransportError/i.test(msg) && attempt >= 2) {
     return link.trusted
-      ? `Can't reach ${link.server} from this browser (is its UDP port open?). You can open it in the app instead. Still trying…`
-      : `Can't reach ${link.server} from this browser. The link may be too old (they work for about a week): ask for a new one, or open it in the app. Still trying…`;
+      ? tr(`Can't reach ${link.server} from this browser (is its UDP port open?). You can open it in the app instead. Still trying…`, `Não foi possível acessar ${link.server} por este navegador (a porta UDP está aberta?). Você pode abrir no app. Ainda tentando…`)
+      : tr(`Can't reach ${link.server} from this browser. The link may be too old (they work for about a week): ask for a new one, or open it in the app. Still trying…`, `Não foi possível acessar ${link.server} por este navegador. O link pode estar velho (eles funcionam por cerca de uma semana): peça um novo, ou abra no app. Ainda tentando…`);
   }
-  return "Connection lost. Reconnecting…";
+  return tr("Connection lost. Reconnecting…", "Conexão perdida. Reconectando…");
 }
 
 /// The codecs this browser decodes, best first (names as in src/proto.rs).
@@ -622,9 +634,9 @@ class Session {
       p.drawn = 0;
       p.needKey = true;
     }
-    document.title = `Watch ${link.nick} on shoulder`;
+    document.title = tr(`Watch ${link.nick} on shoulder`, `Assistir ${link.nick} no shoulder`);
     $("live-badge").hidden = true;
-    status(`${link.nick} isn't live yet. This starts by itself when they are.`);
+    status(tr(`${link.nick} isn't live yet. This starts by itself when they are.`, `${link.nick} ainda não está ao vivo. Começa sozinho quando entrar.`));
     $("cam").hidden = true;
   }
 
@@ -643,7 +655,7 @@ class Session {
         const r = open(rec);
         if (!r) {
           if (kind === KIND_VIDEO) {
-            this.fail(Object.assign(new Error("Wrong password."), { fatal: true, needPassword: true }));
+            this.fail(Object.assign(new Error(tr("Wrong password.", "Senha incorreta.")), { fatal: true, needPassword: true }));
           }
           continue;
         }
@@ -717,7 +729,7 @@ $("cam").className = `c${camCorner}`;
 
 function applyVolume() {
   if (watcher.gain) watcher.gain.gain.value = muted ? 0 : volume;
-  say($("mute"), muted ? "Unmute" : "Mute");
+  say($("mute"), muted ? tr("Unmute", "Ativar som") : tr("Mute", "Silenciar"));
   localStorage.setItem("shoulder-muted", muted ? "1" : "0");
   localStorage.setItem("shoulder-volume", String(volume));
 }
@@ -737,9 +749,9 @@ function toggleCam() {
   camHidden = !camHidden;
   localStorage.setItem("shoulder-cam-hidden", camHidden ? "1" : "0");
   $("cam").hidden = camHidden || !stats.session || !stats.session.cam.drawn;
-  say($("cam-toggle"), camHidden ? "Show camera" : "Hide camera");
+  say($("cam-toggle"), camHidden ? tr("Show camera", "Mostrar câmera") : tr("Hide camera", "Esconder câmera"));
 }
-say($("cam-toggle"), camHidden ? "Show camera" : "Hide camera");
+say($("cam-toggle"), camHidden ? tr("Show camera", "Mostrar câmera") : tr("Hide camera", "Esconder câmera"));
 
 $("back").onclick = () => watcher.stop();
 $("mute").onclick = () => { muted = !muted; applyVolume(); };
@@ -797,9 +809,9 @@ setInterval(() => {
   if ($("stats").hidden) return;
   const lines = [
     `${v.config ? v.config.label : "–"} · ${v.canvas.width}×${v.canvas.height}`,
-    `${decoded} fps decoded, ${fps} shown · ${mbps.toFixed(1)} Mbps`,
-    `late ${s.timing ? Math.round(s.timing.late) : 0} ms · skipped ${skipped}`,
-    `decoder queue ${v.decoder ? v.decoder.decodeQueueSize : 0}`,
+    tr(`${decoded} fps decoded, ${fps} shown · ${mbps.toFixed(1)} Mbps`, `${decoded} fps decodificados, ${fps} exibidos · ${mbps.toFixed(1)} Mbps`),
+    tr(`late ${s.timing ? Math.round(s.timing.late) : 0} ms · skipped ${skipped}`, `atraso ${s.timing ? Math.round(s.timing.late) : 0} ms · pulados ${skipped}`),
+    tr(`decoder queue ${v.decoder ? v.decoder.decodeQueueSize : 0}`, `fila do decodificador ${v.decoder ? v.decoder.decodeQueueSize : 0}`),
   ];
   say($("stats"), lines.join("\n"));
 }, 1000);

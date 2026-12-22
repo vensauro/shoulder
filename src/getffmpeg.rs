@@ -32,7 +32,7 @@ fn system(program: &str) -> Command {
 }
 
 fn run(mut c: Command, what: &str, progress: &dyn Fn()) -> Result<()> {
-    let mut child = c.spawn().with_context(|| format!("starting {what}"))?;
+    let mut child = c.spawn().with_context(|| trf!("starting {what}", "iniciando {what}"))?;
     let mut stderr = child.stderr.take();
     let status = loop {
         if let Some(s) = child.try_wait()? {
@@ -47,7 +47,7 @@ fn run(mut c: Command, what: &str, progress: &dyn Fn()) -> Result<()> {
             let _ = e.read_to_string(&mut msg);
         }
         let msg = msg.trim();
-        bail!("{what} failed{}{msg}", if msg.is_empty() { "" } else { ": " });
+        bail!(trf!("{what} failed{}{msg}", "{what} falhou{}{msg}", if msg.is_empty() { "" } else { ": " }));
     }
     Ok(())
 }
@@ -75,14 +75,17 @@ pub fn downloaded_size() -> Option<u64> {
 /// Deletes the ffmpeg the app downloaded (its whole folder). Fails while
 /// a stream is using it.
 pub fn remove() -> Result<()> {
-    let dir = own_ffmpeg().parent().context("ffmpeg folder")?.to_path_buf();
+    let dir = own_ffmpeg().parent().context(tr!("ffmpeg folder", "pasta do ffmpeg"))?.to_path_buf();
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            bail!("ffmpeg is in use: stop watching and hosting first")
+            bail!(tr!(
+                "ffmpeg is in use: stop watching and hosting first",
+                "o ffmpeg está em uso: pare de assistir e de transmitir primeiro",
+            ))
         }
-        Err(e) => Err(e).with_context(|| format!("deleting {}", dir.display())),
+        Err(e) => Err(e).with_context(|| trf!("deleting {}", "apagando {}", dir.display())),
     }
 }
 
@@ -90,10 +93,10 @@ pub fn remove() -> Result<()> {
 /// downloaded so far, now and then. Blocks until done (a minute or so).
 pub fn download(progress: impl Fn(u64)) -> Result<PathBuf> {
     let dest = own_ffmpeg();
-    let dir = dest.parent().context("ffmpeg folder")?;
+    let dir = dest.parent().context(tr!("ffmpeg folder", "pasta do ffmpeg"))?;
     let work = dir.with_file_name("ffmpeg-download");
     let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+    std::fs::create_dir_all(&work).with_context(|| trf!("creating {}", "criando {}", work.display()))?;
     let result = (|| {
         let zip = work.join("ffmpeg.zip");
         let mut curl = system("curl.exe");
@@ -108,14 +111,14 @@ pub fn download(progress: impl Fn(u64)) -> Result<PathBuf> {
         tar.arg("-xf").arg(&zip).arg("-C").arg(&out);
         run(tar, "unpacking ffmpeg", &|| {})?;
 
-        let exe = find_exe(&out).context("the download has no ffmpeg.exe")?;
+        let exe = find_exe(&out).context(tr!("the download has no ffmpeg.exe", "o download não tem o ffmpeg.exe"))?;
         std::fs::create_dir_all(dir)?;
         let _ = std::fs::remove_file(&dest);
-        std::fs::rename(&exe, &dest).with_context(|| format!("moving ffmpeg to {}", dest.display()))?;
+        std::fs::rename(&exe, &dest).with_context(|| trf!("moving ffmpeg to {}", "movendo o ffmpeg para {}", dest.display()))?;
         anyhow::Ok(())
     })();
     let _ = std::fs::remove_dir_all(&work);
     result?;
-    check_ffmpeg().context("the downloaded ffmpeg doesn't start")?;
+    check_ffmpeg().context(tr!("the downloaded ffmpeg doesn't start", "o ffmpeg baixado não inicia"))?;
     Ok(dest)
 }

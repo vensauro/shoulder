@@ -34,6 +34,9 @@ An `ffmpeg` next to the program is used before the installed one.
 friends. Get it from whoever runs one, or [run your own](docs/server.md). Press **Skip for now** if a
 friend sent you a link, or to stream only on your local network.
 
+**Language:** English or Brazilian Portuguese, the same as your system. Settings → **Language** changes
+it. The browser page has the same choice at the bottom.
+
 **Updates:** the app shows **Update to vX** when there is a new version. One click downloads, checks
 and restarts it, never while you're live or watching.
 
