@@ -35,7 +35,7 @@ jobs:
       - name: Put the site together
         run: |
           mkdir site
-          cp web/index.html web/app.js web/crypto.js web/icon.png site/
+          cp web/index.html web/app.js web/crypto.js web/lang.js web/icon.png site/
           cp web/crypto/target/wasm32-unknown-unknown/release/shoulder_crypto.wasm site/crypto.wasm
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

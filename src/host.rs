@@ -648,9 +648,12 @@ async fn session(
         .map(normalize_nick)
         .or(cfg.nick())
         .or_else(default_nick)
-        .context("choose a nick with --nick")?;
+        .context(tr!("choose a nick with --nick", "escolha um nome com --nick"))?;
     if !valid_nick(&nick) {
-        bail!("nicks use 2-32 lowercase letters, digits, - or _ (got {nick:?})");
+        bail!(trf!(
+            "nicks use 2-32 lowercase letters, digits, - or _ (got {nick:?})",
+            "nomes usam de 2 a 32 letras minúsculas, números, - ou _ (recebido: {nick:?})",
+        ));
     }
     let token = cfg.host_tokens.get(&nick).cloned().unwrap_or_else(|| hex::encode(random_bytes::<16>()));
     {
@@ -728,9 +731,12 @@ async fn session(
     })
     .await?;
     match read_msg::<ServerMsg, _>(&mut crecv).await? {
-        Some(ServerMsg::Welcome) => {}
-        Some(ServerMsg::Error { msg }) => bail!("the server refused: {msg}"),
-        other => bail!("unexpected answer from the server: {other:?}"),
+        Some(ServerMsg::Welcome { .. }) => {}
+        Some(ServerMsg::Error { msg }) => {
+            let msg = crate::lang::refusal(msg);
+            bail!(trf!("the server refused: {msg}", "o servidor recusou: {msg}"));
+        }
+        other => bail!(trf!("unexpected answer from the server: {other:?}", "resposta inesperada do servidor: {other:?}")),
     }
     // The server says right away who is watching and what they can decode, so
     // the first codec already suits them. An older server says nothing of codecs.
@@ -823,7 +829,11 @@ async fn session(
             })?;
             if let Some(cam) = a.camera.as_deref().filter(|c| !c.trim().is_empty()) {
                 if tokio::task::block_in_place(|| capture::resolve_camera(cam)).is_ok_and(|c| c.id == found.0.id) {
-                    bail!("{} can't be both the main picture and the camera", found.0.name);
+                    bail!(trf!(
+                        "{} can't be both the main picture and the camera",
+                        "{} não pode ser a imagem principal e a câmera ao mesmo tempo",
+                        found.0.name
+                    ));
                 }
             }
             Some(found)
@@ -842,10 +852,10 @@ async fn session(
     };
     let (mut source, mut detail) = open_source(&mut opts, &a.capture).await?;
     if detail.is_none() {
-        detail = window.map(|w| format!("window: {}", w.title));
+        detail = window.map(|w| trf!("window: {}", "janela: {}", w.title));
     }
     if let Some((c, _)) = &device {
-        detail = Some(format!("device: {}", c.name));
+        detail = Some(trf!("device: {}", "dispositivo: {}", c.name));
     }
     choice.apply(&mut opts);
     let mut child = source.spawn(encoder, &opts).await?;
@@ -903,14 +913,16 @@ async fn session(
                             report(capture_event(&opts));
                             continue;
                         }
-                        Err(e) => break format!("could not change the video codec or bitrate: {e:#}"),
+                        Err(e) => break trf!(
+                            "could not change the video codec or bitrate: {e:#}",
+                            "não foi possível mudar o codec ou o bitrate do vídeo: {e:#}"),
                     }
                 }
                 let why = match r {
                     Ok(()) => {
                         std::thread::sleep(Duration::from_millis(200)); // let its last words arrive
                         match capture::LAST_ERROR.lock().unwrap().clone() {
-                            e if e.is_empty() => "ffmpeg stopped".to_string(),
+                            e if e.is_empty() => tr!("ffmpeg stopped", "o ffmpeg parou").to_string(),
                             e => e,
                         }
                     }
@@ -920,7 +932,7 @@ async fn session(
                 // a game going fullscreen, a resolution change, a UAC prompt. Start again.
                 recent.retain(|t| t.elapsed() < Duration::from_secs(60));
                 if recent.len() >= 5 {
-                    break format!("the screen capture stopped: {why}");
+                    break trf!("the screen capture stopped: {why}", "a captura da tela parou: {why}");
                 }
                 recent.push(Instant::now());
                 let encoder_failed = capture::ENCODER_FAILED.load(std::sync::atomic::Ordering::SeqCst);
@@ -928,8 +940,9 @@ async fn session(
                     // Not one frame: this encoder can't make this codec from this
                     // screen (it passed the test at start on other frames).
                     choice.give_up(opts.codec);
-                    report(HostEvent::Restarted(format!(
+                    report(HostEvent::Restarted(trf!(
                         "{} doesn't work with this screen here ({why}); using {} instead",
+                        "{} não funciona com esta tela aqui ({why}); usando {}",
                         opts.codec.label(),
                         choice.current().label()
                     )));
@@ -944,7 +957,9 @@ async fn session(
                         proc.set(c);
                         report(capture_event(&opts));
                     }
-                    Err(e) => break format!("could not restart the screen capture: {e:#}"),
+                    Err(e) => break trf!(
+                        "could not restart the screen capture: {e:#}",
+                        "não foi possível reiniciar a captura da tela: {e:#}"),
                 }
             };
             drop(source); // ends the Wayland screen-cast, if any
@@ -1088,9 +1103,9 @@ async fn session(
                             let r = adapt.notice(now, kbps);
                             if r.is_some() {
                                 why = Some(if nick == "(preview)" {
-                                    "the preview's connection is slow".into()
+                                    tr!("the preview's connection is slow", "a conexão da prévia está lenta").into()
                                 } else {
-                                    format!("{nick}'s connection is slow")
+                                    trf!("{nick}'s connection is slow", "a conexão de {nick} está lenta")
                                 });
                             }
                             r
@@ -1098,7 +1113,7 @@ async fn session(
                         Some(Notice::Upload) => {
                             let r = adapt.notice(now, None);
                             if r.is_some() {
-                                why = Some("your upload is too slow".into());
+                                why = Some(tr!("your upload is too slow", "seu upload está lento demais").into());
                             }
                             r
                         }
@@ -1173,15 +1188,15 @@ async fn session(
         }
     };
     let result = tokio::select! {
-        r = video => r.and(Err(anyhow!("video stream closed"))),
+        r = video => r.and(Err(anyhow!(tr!("video stream closed", "o envio do vídeo foi encerrado")))),
         _ = net => Ok(()),
         _ = camera => Ok(()),
         r = audio => r,
         r = switcher => r,
         r = adapter => r,
-        r = control => r.and(Err(anyhow!("the server closed the connection"))),
+        r = control => r.and(Err(anyhow!(tr!("the server closed the connection", "o servidor encerrou a conexão")))),
         m = done_rx => Err(anyhow!(m.unwrap_or_default())),
-        _ = conn.closed() => Err(anyhow!("lost the connection to the server")),
+        _ = conn.closed() => Err(anyhow!(tr!("lost the connection to the server", "a conexão com o servidor caiu"))),
         _ = stop => Ok(()),
     };
     drop(_reap);
@@ -1207,7 +1222,7 @@ async fn open_source(opts: &mut Opts, mode: &str) -> Result<(Source, Option<Stri
         if wayland && opts.device.is_none() {
             let cap = crate::wayland::start(opts.fps, opts.height).await?;
             opts.raw_input = Some((cap.width, cap.height));
-            let detail = format!("Wayland portal, {}x{}", cap.width, cap.height);
+            let detail = trf!("Wayland portal, {}x{}", "portal do Wayland, {}x{}", cap.width, cap.height);
             return Ok((Source::Portal(cap), Some(detail)));
         }
     }
@@ -1277,7 +1292,10 @@ fn video_pump(
         }
         d.from_encoder(tag.body.len(), tag.ts);
         let Some((_, packet)) = flv::video_packet(&tag.body) else {
-            bail!("ffmpeg produced a codec this app doesn't know");
+            bail!(tr!(
+                "ffmpeg produced a codec this app doesn't know",
+                "o ffmpeg produziu um codec que este app não conhece",
+            ));
         };
         let (flags, key) = match packet {
             flv::Packet::Config => (F_CONFIG, false),
@@ -1292,7 +1310,7 @@ fn video_pump(
         pt.extend_from_slice(&tag.body);
         if flags & F_CONFIG != 0 {
             let rec = sealer.seal(flags, &pt);
-            tx.blocking_send(rec).map_err(|_| anyhow!("network closed"))?;
+            tx.blocking_send(rec).map_err(|_| anyhow!(tr!("network closed", "a rede foi encerrada")))?;
             continue;
         }
         if paused.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1345,7 +1363,7 @@ fn video_pump(
                     report(HostEvent::Slow);
                 }
             }
-            Err(TrySendError::Closed(_)) => bail!("network closed"),
+            Err(TrySendError::Closed(_)) => bail!(tr!("network closed", "a rede foi encerrada")),
         }
         let dt = t0.elapsed();
         if dt >= stats_every {
@@ -1408,7 +1426,7 @@ fn camera_thread(
         }
         std::thread::sleep(Duration::from_millis(200)); // let its last words arrive
         let why = match last.lock().unwrap().clone() {
-            w if w.is_empty() => "ffmpeg stopped".to_string(),
+            w if w.is_empty() => tr!("ffmpeg stopped", "o ffmpeg parou").to_string(),
             w => w,
         };
         crate::diag!("camera", "stopped after {sent} frames (size {mode}): {why}");

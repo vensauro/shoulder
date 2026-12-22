@@ -27,7 +27,7 @@ game audio (WASAPI loopback / PipeWire monitor) ──────────�
 
 Every connection is QUIC with TLS 1.3. The wire format is in `src/proto.rs`:
 
-- One **control** stream of JSON messages: hello, who is watching, codecs, "I'm behind".
+- One **control** stream of JSON messages: hello, who is watching, codecs, "I'm behind", "pause my video".
 - One stream each for **video**, **audio** and **camera**, made of encrypted records. The server
   reads only a flags byte on each (keyframe, codec setup, Opus), which it needs to let a slow
   viewer skip ahead. The flags are authenticated, so it can't change them unnoticed.
@@ -90,6 +90,14 @@ in fast games at 6–10 Mbps. Which one is sent is picked by itself:
 `shoulder encoders` shows what your PC encodes. Watching with `--swdec` decodes on the CPU and asks
 for H.264.
 
+## When the window is minimized
+
+Two seconds after the app's window is minimized (or left on another virtual desktop), a viewer stops
+its video and camera: the app decodes nothing, and asks the server not to send them. The sound goes
+on. When the window is back, the last picture stays with a note saying why until the next keyframe,
+at most about a second. The streamer's own preview does the same. An older server keeps sending, and
+the app throws the video away undecoded.
+
 ## When a connection is too slow
 
 - Video that waited more than 300 ms in the server for a slow viewer is dropped up to the next
@@ -139,6 +147,7 @@ yourself opens the release page instead.
 | `src/conn.rs` | The app's QUIC connections and browsers' WebTransport sessions, as one kind for the relay |
 | `src/link.rs`, `src/handler.rs` | Server and share links; making `shoulder://` links open the app |
 | `web/` | The browser viewer (`app.js`), and `web/crypto`: its decryption, built to WebAssembly |
+| `src/lang.rs`, `web/lang.js` | English and Brazilian Portuguese: each text of the app is written in both where it's used (`tr!`, `trf!`); the page's are in `lang.js` |
 | `src/config.rs` | Saved server, trusted certificates, nick tokens, Wayland permission |
 | `src/crypto.rs`, `src/tls.rs`, `src/proto.rs` | Encryption and key derivation, QUIC/TLS (and the certificates browsers meet), wire format |
 | `src/audio.rs`, `src/flv.rs` | Audio capture/playback; reading ffmpeg's output frame by frame |

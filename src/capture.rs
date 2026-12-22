@@ -3,7 +3,7 @@
 //! On Windows the screen comes from Desktop Duplication (`ddagrab`), which
 //! keeps frames on the GPU so NVENC/AMF encode them without a copy through the
 //! CPU. On Linux it comes from X11 (`x11grab`). Encoder settings favour latency:
-//! no B-frames, constant bitrate with a ~2-frame buffer and a keyframe every 2 s.
+//! no B-frames, constant bitrate with a ~2-frame buffer and a keyframe every second.
 
 use crate::proto::Codec;
 use anyhow::{bail, Context, Result};
@@ -128,11 +128,18 @@ pub fn check_ffmpeg() -> Result<()> {
     if !ok {
         #[cfg(windows)]
         bail!(
-            "ffmpeg was not found. Download it from the app, or run:  shoulder get-ffmpeg  \
-             (or install it with:  winget install Gyan.FFmpeg)"
+            tr!(
+                "ffmpeg was not found. Download it from the app, or run:  shoulder get-ffmpeg  \
+             (or install it with:  winget install Gyan.FFmpeg)",
+                "O ffmpeg não foi encontrado. Baixe pelo app, ou rode:  shoulder get-ffmpeg  (ou instale com:  \
+                 winget install Gyan.FFmpeg)",
+            )
         );
         #[cfg(not(windows))]
-        bail!("ffmpeg was not found. Install it with your package manager, e.g.  sudo apt install ffmpeg");
+        bail!(tr!(
+            "ffmpeg was not found. Install it with your package manager, e.g.  sudo apt install ffmpeg",
+            "O ffmpeg não foi encontrado. Instale pelo gerenciador de pacotes, ex.:  sudo apt install ffmpeg",
+        ));
     }
     Ok(())
 }
@@ -182,7 +189,10 @@ pub fn pick(pref: &str) -> Result<(Encoder, Vec<Codec>)> {
                 return Ok((e, codecs));
             }
         }
-        bail!("no H.264 encoder works (not even x264); check your ffmpeg build");
+        bail!(tr!(
+            "no H.264 encoder works (not even x264); check your ffmpeg build",
+            "nenhum codificador H.264 funciona (nem o x264); verifique seu ffmpeg",
+        ));
     }
     let Some(&e) = Encoder::candidates().iter().find(|e| e.name() == pref) else {
         let names: Vec<_> = Encoder::candidates().iter().map(|e| e.name()).collect();
@@ -318,7 +328,10 @@ pub fn resolve_window(query: &str) -> Result<WindowTarget> {
     windows()
         .into_iter()
         .find(|w| w.title.to_lowercase().contains(&ql) || w.app.to_lowercase().contains(&ql))
-        .ok_or_else(|| anyhow::anyhow!("no open window matching {query:?} (see `shoulder devices`)"))
+        .ok_or_else(|| anyhow::anyhow!(trf!(
+            "no open window matching {query:?} (see `shoulder devices`)",
+            "nenhuma janela aberta corresponde a {query:?} (veja `shoulder devices`)",
+        )))
 }
 
 #[allow(dead_code)] // some fields are only used on one platform
@@ -632,7 +645,7 @@ pub fn spawn(e: Encoder, o: &Opts, stdin: Stdio) -> Result<Child> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("starting ffmpeg")?;
+        .context(tr!("starting ffmpeg", "iniciando o ffmpeg"))?;
     let err = child.stderr.take().unwrap();
     std::thread::spawn(move || {
         use std::io::BufRead;
@@ -758,9 +771,11 @@ pub fn resolve_camera(query: &str) -> Result<Camera> {
         .with_context(|| {
             let names: Vec<_> = cams.iter().map(|c| c.name.as_str()).collect();
             if names.is_empty() {
-                format!("no camera called {q:?}: this computer has none (see `shoulder devices`)")
+                trf!(
+                    "no camera called {q:?}: this computer has none (see `shoulder devices`)",
+                    "nenhuma câmera chamada {q:?}: este computador não tem câmeras (veja `shoulder devices`)")
             } else {
-                format!("no camera called {q:?}; there are: {}", names.join(", "))
+                trf!("no camera called {q:?}; there are: {}", "nenhuma câmera chamada {q:?}; as disponíveis são: {}", names.join(", "))
             }
         })
 }
@@ -808,7 +823,7 @@ pub fn device_mode(id: &str, fps: u32) -> Result<usize> {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .context("starting ffmpeg")?;
+            .context(tr!("starting ffmpeg", "iniciando o ffmpeg"))?;
         let start = std::time::Instant::now();
         let status = loop {
             if let Some(s) = child.try_wait()? {
@@ -833,11 +848,14 @@ pub fn device_mode(id: &str, fps: u32) -> Result<usize> {
             .lines()
             .filter(|l| !l.trim().is_empty() && !l.contains("[VCAMDS]"))
             .last()
-            .unwrap_or(if status.is_none() { "no picture within 8 s" } else { "it would not open" })
+            .unwrap_or(if status.is_none() { tr!("no picture within 8 s", "nenhuma imagem em 8 s") } else { tr!("it would not open", "ele não abriu") })
             .trim()
             .to_string();
     }
-    bail!("could not open it: {why} (is another app using it?)")
+    bail!(trf!(
+        "could not open it: {why} (is another app using it?)",
+        "não foi possível abrir: {why} (outro app está usando?)",
+    ))
 }
 
 /// How many ways [`camera_args`] knows to open a camera: 720p30, 480p30,
@@ -894,7 +912,7 @@ pub fn spawn_camera(id: &str, mode: usize) -> Result<(Child, std::sync::Arc<std:
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("starting ffmpeg for the camera")?;
+        .context(tr!("starting ffmpeg for the camera", "iniciando o ffmpeg para a câmera"))?;
     let last = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let err = child.stderr.take().unwrap();
     let l = last.clone();

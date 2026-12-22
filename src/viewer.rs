@@ -18,7 +18,7 @@ use anyhow::{bail, Result};
 use std::collections::VecDeque;
 use std::io::{BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -241,6 +241,11 @@ pub struct Shared {
     /// The host's camera: the newest picture, and when the last one came.
     cam: Mutex<Option<Frame>>,
     cam_at: Mutex<Option<Instant>>,
+    /// Nobody sees the picture (the window is minimized): no video is decoded,
+    /// nor sent by a relay that can pause it.
+    paused: watch::Sender<bool>,
+    /// Set after a pause, until the keyframe the video starts again at.
+    resync: AtomicBool,
     /// The connection now, so stopping can tell the server we left (or it
     /// keeps us as a viewer until the connection times out).
     conn: Mutex<Option<(quinn::Endpoint, quinn::Connection)>>,
@@ -390,6 +395,30 @@ impl Watch {
         Ok(Watch { shared, rt: Some(rt), decoder, cam_decoder, player })
     }
 
+    /// Stops the video and the camera while nobody sees them; the sound goes
+    /// on. Afterwards the picture comes back at the next keyframe, within
+    /// about a second.
+    pub fn pause_video(&self, paused: bool) {
+        let s = &self.shared;
+        if *s.paused.borrow() == paused {
+            return;
+        }
+        crate::diag!(s.diag.tag(), "video {}", if paused { "paused: the window is hidden" } else { "on again" });
+        if !paused {
+            s.resync.store(true, Relaxed);
+            // The silence was on purpose: not a gap to report, nor lateness.
+            *s.diag.last.lock().unwrap() = None;
+            *s.diag.last_taken.lock().unwrap() = None;
+            // Measured anew: the host may have started over meanwhile.
+            *s.timing.lock().unwrap() = None;
+        }
+        s.paused.send_replace(paused);
+    }
+
+    pub fn video_paused(&self) -> bool {
+        *self.shared.paused.borrow()
+    }
+
     /// Sound volume from 0 (muted) to 1. Does nothing when there is no sound.
     pub fn set_volume(&self, v: f32) {
         if let Some(p) = &self.player {
@@ -443,7 +472,7 @@ async fn net_loop(
             return; // retrying can't help; the UI asks for the password
         }
         let msg = match r {
-            Ok(()) => "disconnected".to_string(),
+            Ok(()) => tr!("disconnected", "desconectado").to_string(),
             Err(e) => format!("{e:#}"),
         };
         set_state(&shared, &notify, State::Trouble(msg));
@@ -479,14 +508,24 @@ async fn session(
         cam: true,
     })
     .await?;
-    match read_msg::<ServerMsg, _>(&mut r).await? {
-        Some(ServerMsg::Welcome) => {}
-        Some(ServerMsg::Error { msg }) => bail!("{msg}"),
-        other => bail!("unexpected answer: {other:?}"),
-    }
+    let pauses = match read_msg::<ServerMsg, _>(&mut r).await? {
+        Some(ServerMsg::Welcome { pauses }) => pauses,
+        Some(ServerMsg::Error { msg }) => bail!(crate::lang::refusal(msg)),
+        other => bail!(trf!("unexpected answer: {other:?}", "resposta inesperada: {other:?}")),
+    };
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ClientMsg>();
     let control_out = async {
-        while let Some(m) = ctl_rx.recv().await {
+        let mut paused = shared.paused.subscribe();
+        // Reconnected while the window is hidden: say so again.
+        if *paused.borrow_and_update() {
+            paused.mark_changed();
+        }
+        loop {
+            let m = tokio::select! {
+                Some(m) = ctl_rx.recv() => m,
+                Ok(()) = paused.changed(), if pauses => ClientMsg::Video { on: !*paused.borrow_and_update() },
+                else => break,
+            };
             write_msg(&mut s, &m).await?;
         }
         std::future::pending::<()>().await;
@@ -649,6 +688,10 @@ async fn video_reader(
     while let Some(rec) = read_record(&mut u).await? {
         let now = Instant::now();
         shared.bytes.fetch_add(rec.len() as u64, Relaxed);
+        // Nobody sees it. An older relay keeps sending; the setup is still needed.
+        if *shared.paused.borrow() && rec.first().is_some_and(|f| f & F_CONFIG == 0) {
+            continue;
+        }
         let (flags, pt) = current_key(&mut keys).await?.open(&rec)?;
         if pt.len() < 4 {
             continue;
@@ -659,6 +702,16 @@ async fn video_reader(
             let m = DecMsg::Config(body);
             tokio::task::block_in_place(|| dtx.send(m))?;
             continue;
+        }
+        if shared.resync.load(Relaxed) {
+            if flags & F_KEY == 0 {
+                continue;
+            }
+            shared.resync.store(false, Relaxed);
+            need_key = false;
+            behind_since = None;
+            // A frame the decoder kept from before the pause isn't it being slow.
+            shared.in_flight.lock().unwrap().iter_mut().for_each(|t| *t = now);
         }
         shared.diag.arrival(now, ts, rec.len());
         if arrived(shared, ts, now) {
@@ -761,6 +814,10 @@ async fn cam_reader(
     let mut need_key = false;
     while let Some(rec) = read_record(&mut u).await? {
         shared.bytes.fetch_add(rec.len() as u64, Relaxed);
+        if *shared.paused.borrow() && rec.first().is_some_and(|f| f & F_CONFIG == 0) {
+            need_key = true;
+            continue;
+        }
         let Ok((flags, pt)) = current_key(&mut keys).await?.open(&rec) else { continue };
         if pt.len() < 4 {
             continue;
@@ -861,7 +918,7 @@ fn start_cam_decoder(codec: Codec, shared: Arc<Shared>, notify: Notify) -> Resul
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| anyhow::anyhow!("starting ffmpeg: {e}"))?;
+        .map_err(|e| anyhow::anyhow!(trf!("starting ffmpeg: {e}", "iniciando o ffmpeg: {e}")))?;
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
@@ -915,8 +972,10 @@ fn decode_loop(
             set_problem(
                 &shared,
                 &notify,
-                Some(format!(
+                Some(trf!(
                     "This stream is {}, which this computer can't decode. Updating ffmpeg may help.",
+                    "Esta transmissão é {}, que este computador não consegue decodificar. Atualizar o ffmpeg pode \
+                     ajudar.",
                     d.codec.label()
                 )),
             );
@@ -935,7 +994,7 @@ fn decode_loop(
                 crate::diag!(shared.diag.tag(), "decoder started: {} · {}", d.codec.label(), method.label());
                 set_problem(&shared, &notify, None);
             }
-            Err(e) => set_problem(&shared, &notify, Some(format!("decoder: {e:#}"))),
+            Err(e) => set_problem(&shared, &notify, Some(trf!("decoder: {e:#}", "decodificador: {e:#}"))),
         }
     };
     for msg in rx {
@@ -1025,7 +1084,7 @@ fn start_decoder(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| anyhow::anyhow!("starting ffmpeg: {e}"))?;
+        .map_err(|e| anyhow::anyhow!(trf!("starting ffmpeg: {e}", "iniciando o ffmpeg: {e}")))?;
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {

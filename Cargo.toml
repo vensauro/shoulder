@@ -73,6 +73,8 @@ raw-window-handle = { version = "0.6", optional = true }
 windows-core = { version = "0.61", optional = true }
 windows = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
+    # The system's language (src/lang.rs).
+    "Win32_Globalization",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",

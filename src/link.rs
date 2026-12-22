@@ -23,17 +23,20 @@ impl Link {
         let (main, frag) = rest.split_once('#').unwrap_or((rest, ""));
         let addr = main.split('/').next().unwrap_or("");
         if addr.is_empty() {
-            bail!("the link has no server address");
+            bail!(tr!("the link has no server address", "o link não tem o endereço do servidor"));
         }
         let fp = frag
             .split('&')
             .find_map(|kv| kv.strip_prefix("fp="))
-            .ok_or_else(|| anyhow!("the link has no server fingerprint (fp=)"))?;
-        let fp = hex::decode(fp).context("bad server fingerprint in the link")?;
+            .ok_or_else(|| anyhow!(tr!(
+                "the link has no server fingerprint (fp=)",
+                "o link não tem a impressão digital do servidor (fp=)",
+            )))?;
+        let fp = hex::decode(fp).context(tr!("bad server fingerprint in the link", "impressão digital do servidor inválida no link"))?;
         Ok(Link {
             addr: with_port(addr, DEFAULT_PORT),
             fp: <[u8; 32]>::try_from(fp.as_slice())
-                .map_err(|_| anyhow!("the fingerprint must be 32 bytes"))?,
+                .map_err(|_| anyhow!(tr!("the fingerprint must be 32 bytes", "a impressão digital precisa ter 32 bytes")))?,
         })
     }
 
@@ -120,17 +123,20 @@ impl WatchLink {
 
     fn from_parts(addr: &str, nick: &str, fp: Option<&str>, wt: Option<&str>, trusted: bool) -> Result<WatchLink> {
         if addr.is_empty() {
-            bail!("the link has no server address");
+            bail!(tr!("the link has no server address", "o link não tem o endereço do servidor"));
         }
         let nick = crate::proto::normalize_nick(nick);
         if !crate::proto::valid_nick(&nick) {
-            bail!("the link's nick ({nick:?}) isn't valid");
+            bail!(trf!("the link's nick ({nick:?}) isn't valid", "o nome no link ({nick:?}) não é válido"));
         }
-        let fp = fp.ok_or_else(|| anyhow!("the link has no server fingerprint (fp=)"))?;
-        let fp = hex::decode(fp).context("bad server fingerprint in the link")?;
+        let fp = fp.ok_or_else(|| anyhow!(tr!(
+            "the link has no server fingerprint (fp=)",
+            "o link não tem a impressão digital do servidor (fp=)",
+        )))?;
+        let fp = hex::decode(fp).context(tr!("bad server fingerprint in the link", "impressão digital do servidor inválida no link"))?;
         Ok(WatchLink {
             addr: with_port(addr, DEFAULT_PORT),
-            fp: <[u8; 32]>::try_from(fp.as_slice()).map_err(|_| anyhow!("the fingerprint must be 32 bytes"))?,
+            fp: <[u8; 32]>::try_from(fp.as_slice()).map_err(|_| anyhow!(tr!("the fingerprint must be 32 bytes", "a impressão digital precisa ter 32 bytes")))?,
             nick,
             web: wt.map(|w| w.split(',').filter(|h| !h.is_empty()).map(String::from).collect()).unwrap_or_default(),
             trusted,

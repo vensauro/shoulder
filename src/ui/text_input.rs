@@ -52,6 +52,11 @@ impl TextInput {
         }
     }
 
+    pub fn set_placeholder(&mut self, text: &'static str, cx: &mut Context<Self>) {
+        self.placeholder = text.into();
+        cx.notify();
+    }
+
     /// Names the field for the devtools control port.
     pub fn named(mut self, name: &'static str) -> Self {
         self.name = name;
@@ -789,7 +794,7 @@ impl Render for TextInput {
                     .gap(px(8.))
                     .child(div().flex_1().min_w_0().overflow_hidden().child(TextElement { input: cx.entity() }))
                     .children((self.masked && !self.content.is_empty()).then(|| {
-                        let label = if self.revealed { "Hide" } else { "Show" };
+                        let label = if self.revealed { tr!("Hide", "Esconder") } else { tr!("Show", "Mostrar") };
                         div()
                             .id("reveal")
                             .flex_none()

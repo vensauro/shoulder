@@ -9,6 +9,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// `tr!` for the Windows calls here, which take UTF-16.
+macro_rules! wtr {
+    ($en:literal, $pt:literal) => {
+        if crate::lang::pt() { w!($pt) } else { w!($en) }
+    };
+}
+
 pub enum TrayEvent {
     Open,
     TogglePause,
@@ -173,11 +180,11 @@ impl Icon {
         let paused = self.state.lock().unwrap().paused;
         let picked = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            let _ = AppendMenuW(menu, MF_STRING, OPEN, w!("Open Shoulder"));
+            let _ = AppendMenuW(menu, MF_STRING, OPEN, wtr!("Open Shoulder", "Abrir o Shoulder"));
             if let Some(paused) = paused {
-                let _ = AppendMenuW(menu, MF_STRING, PAUSE, if paused { w!("Resume") } else { w!("Pause") });
+                let _ = AppendMenuW(menu, MF_STRING, PAUSE, if paused { wtr!("Resume", "Retomar") } else { wtr!("Pause", "Pausar") });
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, STOP, w!("Stop streaming"));
+                let _ = AppendMenuW(menu, MF_STRING, STOP, wtr!("Stop streaming", "Parar a transmissão"));
             }
             let _ = SetMenuDefaultItem(menu, OPEN as u32, 0);
             // Without the focus, a click elsewhere wouldn't close the menu.

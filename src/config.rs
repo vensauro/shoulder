@@ -87,6 +87,10 @@ pub struct Config {
     /// The first-run screen (server address, password) was answered or skipped.
     #[serde(default)]
     pub setup_done: bool,
+    /// The app's language (see `lang.rs`); none follows the system. Text, not an
+    /// enum: one from a newer version must not make all the settings unreadable.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 /// What sound the Host tab sends.
@@ -214,14 +218,20 @@ impl Server {
     pub fn parse(s: &str) -> Result<Self> {
         let s = s.trim();
         if s.is_empty() {
-            bail!("no server set: type the server address (ask whoever runs it)");
+            bail!(tr!(
+                "no server set: type the server address (ask whoever runs it)",
+                "nenhum servidor definido: digite o endereço (peça a quem cuida dele)",
+            ));
         }
         if s.starts_with(crate::link::SCHEME) {
             let l = Link::parse(s)?;
             return Ok(Server { addr: l.addr, fp: Some(l.fp) });
         }
         if s.contains('/') || s.contains(' ') {
-            bail!("{s:?} doesn't look like a server address (expected host or host:port)");
+            bail!(trf!(
+                "{s:?} doesn't look like a server address (expected host or host:port)",
+                "{s:?} não parece um endereço de servidor (o esperado é host ou host:porta)",
+            ));
         }
         Ok(Server { addr: with_port(s, DEFAULT_PORT), fp: None })
     }
@@ -262,9 +272,11 @@ impl Server {
             .await
             .map_err(|e| {
                 if format!("{e:#}").contains("does not match") && self.fp.is_none() {
-                    e.context(format!(
+                    e.context(trf!(
                         "the server at {} is not the one this computer met before. If it was \
                          reinstalled, remove it from \"known_servers\" in {}",
+                        "o servidor em {} não é o mesmo que este computador conhecia. Se ele foi \
+                         reinstalado, remova-o de \"known_servers\" em {}",
                         self.addr,
                         path().display()
                     ))
@@ -277,7 +289,7 @@ impl Server {
             Config::update(|c| {
                 c.known_servers.insert(addr, fp);
             })
-            .context("saving the server's fingerprint")?;
+            .context(tr!("saving the server's fingerprint", "salvando a impressão digital do servidor"))?;
         }
         Ok((ep, conn))
     }

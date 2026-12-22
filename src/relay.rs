@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
@@ -155,6 +155,8 @@ struct ViewerSlot {
     cam_need_key: bool,
     ctrl: mpsc::UnboundedSender<ServerMsg>,
     need_key: bool,
+    /// It asked for no video or camera for now ([`ClientMsg::Video`]).
+    paused: Arc<AtomicBool>,
     /// What got through to it lately, kbit/s (0: not known yet).
     kbps: Arc<AtomicU64>,
     /// When the host was last told this viewer is struggling.
@@ -201,6 +203,16 @@ impl Room {
         });
     }
 
+    /// Stops viewer `id`'s video and camera, or starts them at the next keyframe.
+    fn set_video(&mut self, id: u64, on: bool) {
+        let Some(v) = self.viewers.get_mut(&id) else { return };
+        if v.paused.swap(!on, Ordering::Relaxed) == on {
+            v.need_key = true;
+            v.cam_need_key = true;
+            crate::diag!("relay", "{}: video {}", v.nick, if on { "on again" } else { "paused (their window is hidden)" });
+        }
+    }
+
     /// The codecs every viewer can decode, best first (all of them when nobody watches).
     fn common_codecs(&self) -> Vec<String> {
         let all = Codec::ALL.map(|c| c.name().to_string());
@@ -225,7 +237,7 @@ impl Room {
                 }
                 let key = flags & F_KEY != 0;
                 let mut full = Vec::new();
-                for (id, v) in self.viewers.iter_mut() {
+                for (id, v) in self.viewers.iter_mut().filter(|(_, v)| !v.paused.load(Ordering::Relaxed)) {
                     if v.need_key {
                         if !key {
                             continue;
@@ -263,7 +275,7 @@ impl Room {
                 // The camera is extra: a viewer that can't keep up loses it
                 // to the next keyframe, and nobody tells the host.
                 let key = flags & F_KEY != 0;
-                for v in self.viewers.values_mut() {
+                for v in self.viewers.values_mut().filter(|v| !v.paused.load(Ordering::Relaxed)) {
                     let Some(cam) = &v.cam else { continue };
                     if v.cam_need_key {
                         if !key {
@@ -397,7 +409,7 @@ impl Relay {
                         if let Some(old) = r.host.take() {
                             old.conn.close(1, b"another host connection replaced this one");
                         }
-                        let _ = ctx.send(ServerMsg::Welcome);
+                        let _ = ctx.send(ServerMsg::Welcome { pauses: true });
                         if share {
                             if let Some(m) = self.share_msg() {
                                 let _ = ctx.send(m);
@@ -424,8 +436,9 @@ impl Relay {
                         false => (None, None),
                     };
                     let kbps = Arc::new(AtomicU64::new(0));
-                    viewer_rx = Some((vrx, arx, crx_cam, vnick.clone(), kbps.clone()));
-                    let _ = ctx.send(ServerMsg::Welcome);
+                    let paused = Arc::new(AtomicBool::new(false));
+                    viewer_rx = Some((vrx, arx, crx_cam, vnick.clone(), kbps.clone(), paused.clone()));
+                    let _ = ctx.send(ServerMsg::Welcome { pauses: true });
                     let _ = ctx.send(if r.host.is_some() {
                         ServerMsg::HostOnline { protected: r.protected }
                     } else {
@@ -443,6 +456,7 @@ impl Relay {
                             cam_need_key: true,
                             ctrl: ctx.clone(),
                             need_key: true,
+                            paused,
                             kbps,
                             told_host: None,
                         },
@@ -513,18 +527,21 @@ impl Relay {
                     r.broadcast(ServerMsg::HostOffline);
                 }
             }
-            Some((mut vrx, mut arx, crx_cam, vnick, kbps)) => {
+            Some((mut vrx, mut arx, crx_cam, vnick, kbps, paused)) => {
                 let struggling = || room_arc.lock().unwrap().struggling(id);
                 let behind = Notify::new();
-                // The viewer's side of the control stream: it may say it's behind.
+                // The viewer's side of the control stream: it may say it's
+                // behind, or that nobody sees the video for now.
                 let listen = async {
                     let mut last: Option<Instant> = None;
                     while let Ok(Some(m)) = read_msg::<ClientMsg, _>(&mut recv).await {
-                        if let ClientMsg::Behind = m {
-                            if last.is_none_or(|t| t.elapsed() >= BEHIND_EVERY) {
+                        match m {
+                            ClientMsg::Behind if last.is_none_or(|t| t.elapsed() >= BEHIND_EVERY) => {
                                 last = Some(Instant::now());
                                 behind.notify_one();
                             }
+                            ClientMsg::Video { on } => room_arc.lock().unwrap().set_video(id, on),
+                            _ => {}
                         }
                     }
                     // An older viewer never writes again; that's fine.
@@ -619,7 +636,13 @@ impl Relay {
                     let mut rate = Throughput::default();
                     for i in 1u64.. {
                         tokio::time::sleep(Duration::from_secs(1)).await;
-                        kbps.store(rate.sample(conn.quic()), Ordering::Relaxed);
+                        if paused.load(Ordering::Relaxed) {
+                            // Only sound goes out: that says nothing about the
+                            // link, so keep what was known before.
+                            rate.last = None;
+                        } else {
+                            kbps.store(rate.sample(conn.quic()), Ordering::Relaxed);
+                        }
                         if i % 5 == 0 {
                             crate::diag!("relay", "to {vnick}: {}", n.line(conn.quic()));
                         }

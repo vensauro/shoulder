@@ -8,6 +8,6 @@ COPY web/crypto ./crypto
 RUN cd crypto && cargo build --release --locked --target wasm32-unknown-unknown
 
 FROM nginx:alpine
-COPY web/index.html web/app.js web/crypto.js web/icon.png /usr/share/nginx/html/
+COPY web/index.html web/app.js web/crypto.js web/lang.js web/icon.png /usr/share/nginx/html/
 COPY --from=build /src/crypto/target/wasm32-unknown-unknown/release/shoulder_crypto.wasm /usr/share/nginx/html/crypto.wasm
 EXPOSE 80

@@ -22,22 +22,25 @@ pub struct Item {
 pub fn items() -> Vec<Item> {
     let data = crate::tls::data_dir();
     let mut v = vec![
-        Item { path: data.join("config.json"), what: "Settings: servers, nicks and passwords" },
-        Item { path: data.join("host"), what: "This PC's certificate for hosting" },
-        Item { path: data.join("server"), what: "The server's certificate (from hosting with --local or shoulder serve)" },
-        Item { path: data.join("logs"), what: "Diagnostic logs" },
-        Item { path: data.join("ffmpeg"), what: "The ffmpeg this app downloaded" },
-        Item { path: data.join("ffmpeg-download"), what: "An unfinished ffmpeg download" },
+        Item { path: data.join("config.json"), what: tr!("Settings: servers, nicks and passwords", "Configurações: servidores, nomes e senhas") },
+        Item { path: data.join("host"), what: tr!("This PC's certificate for hosting", "O certificado deste PC para transmitir") },
+        Item { path: data.join("server"), what: tr!(
+            "The server's certificate (from hosting with --local or shoulder serve)",
+            "O certificado do servidor (de transmitir com --local ou do shoulder serve)",
+        ) },
+        Item { path: data.join("logs"), what: tr!("Diagnostic logs", "Logs de diagnóstico") },
+        Item { path: data.join("ffmpeg"), what: tr!("The ffmpeg this app downloaded", "O ffmpeg que este app baixou") },
+        Item { path: data.join("ffmpeg-download"), what: tr!("An unfinished ffmpeg download", "Um download incompleto do ffmpeg") },
     ];
     #[cfg(target_os = "linux")]
-    v.extend(crate::desktop::files().into_iter().map(|path| Item { path, what: "App menu entry and icon" }));
+    v.extend(crate::desktop::files().into_iter().map(|path| Item { path, what: tr!("App menu entry and icon", "Entrada no menu de aplicativos e ícone") }));
     if let Some(exe) = program() {
         for s in [".old", ".new"] {
             let mut p = exe.as_os_str().to_owned();
             p.push(s);
-            v.push(Item { path: p.into(), what: "Left over from an update" });
+            v.push(Item { path: p.into(), what: tr!("Left over from an update", "Sobra de uma atualização") });
         }
-        v.push(Item { path: exe, what: "The program itself" });
+        v.push(Item { path: exe, what: tr!("The program itself", "O próprio programa") });
     }
     v.retain(|i| i.path.exists());
     v
@@ -72,7 +75,7 @@ pub fn remove_all() -> Result<()> {
         if Some(&item.path) == exe.as_ref() {
             continue;
         }
-        delete(&item.path).with_context(|| format!("deleting {}", item.path.display()))?;
+        delete(&item.path).with_context(|| trf!("deleting {}", "apagando {}", item.path.display()))?;
     }
     // The data folder goes too, unless something else is in it.
     let _ = std::fs::remove_dir(crate::tls::data_dir());
@@ -88,7 +91,7 @@ pub fn remove_all() -> Result<()> {
 #[cfg(not(windows))]
 fn remove_program(exe: &Path) -> Result<()> {
     // Linux lets a running program's file go; it keeps running until it quits.
-    delete(exe).with_context(|| format!("deleting {}", exe.display()))
+    delete(exe).with_context(|| trf!("deleting {}", "apagando {}", exe.display()))
 }
 
 #[cfg(windows)]
@@ -107,6 +110,6 @@ fn remove_program(exe: &Path) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .creation_flags(0x0800_0000 | 0x0000_0008) // CREATE_NO_WINDOW | DETACHED_PROCESS
         .spawn()
-        .context("starting the helper that deletes the program")?;
+        .context(tr!("starting the helper that deletes the program", "iniciando o auxiliar que apaga o programa"))?;
     Ok(())
 }

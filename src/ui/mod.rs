@@ -160,12 +160,20 @@ enum Update {
     Failed(String, String),
 }
 
-/// Host quality presets, in the "Quality & options" drawer.
+/// Host quality presets, in the "Quality & options" drawer (see `preset_label`).
 const QUALITY_PRESETS: [(&str, Quality); 3] = [
-    ("Smooth · 720p 60 fps · 6 Mbps", Quality { height: Some(720), fps: 60, mbps: 6 }),
-    ("Balanced · 1080p 60 fps · 10 Mbps", Quality { height: Some(1080), fps: 60, mbps: 10 }),
-    ("Sharp · native 60 fps · 15 Mbps", Quality { height: None, fps: 60, mbps: 15 }),
+    ("smooth", Quality { height: Some(720), fps: 60, mbps: 6 }),
+    ("balanced", Quality { height: Some(1080), fps: 60, mbps: 10 }),
+    ("sharp", Quality { height: None, fps: 60, mbps: 15 }),
 ];
+
+fn preset_label(id: &str) -> &'static str {
+    match id {
+        "smooth" => tr!("Smooth · 720p 60 fps · 6 Mbps", "Fluida · 720p 60 fps · 6 Mbps"),
+        "balanced" => tr!("Balanced · 1080p 60 fps · 10 Mbps", "Equilibrada · 1080p 60 fps · 10 Mbps"),
+        _ => tr!("Sharp · native 60 fps · 15 Mbps", "Nítida · nativa 60 fps · 15 Mbps"),
+    }
+}
 
 /// How long the controls stay up after the mouse moves or the volume changes.
 /// How many upload-rate samples the live screen's graph keeps.
@@ -190,6 +198,7 @@ pub fn run(launch: Launch) -> Result<()> {
     // Finding out what this computer decodes takes a moment: start now, so
     // watching starts at once.
     crate::decode::warm_up();
+    crate::lang::init(Config::load().language.as_deref());
     crate::update::clean_up();
     crate::handler::register();
     #[cfg(target_os = "linux")]
@@ -299,6 +308,38 @@ impl Picture {
     }
 }
 
+/// Hidden (minimized) for this long, the window stops the video it shows: a
+/// quick look elsewhere doesn't.
+const PAUSE_HIDDEN_AFTER: Duration = Duration::from_secs(2);
+/// "Resuming" stays at least this long, to be readable…
+const RESUMING_MIN: Duration = Duration::from_millis(1200);
+/// …and at most this long: then something else holds the picture (the host paused).
+const RESUMING_MAX: Duration = Duration::from_secs(5);
+fn resuming_text() -> &'static str {
+    tr!("Video was paused while minimized. Resuming…", "O vídeo pausou com a janela minimizada. Retomando…")
+}
+
+/// The window is back, and the video starts again at the next keyframe.
+struct Resuming {
+    since: Instant,
+    /// The first new picture came.
+    live: bool,
+}
+
+impl Resuming {
+    fn start() -> Self {
+        Self { since: Instant::now(), live: false }
+    }
+
+    fn got_frame(&mut self, received_at: Option<Instant>) {
+        self.live |= received_at.is_none_or(|t| t >= self.since);
+    }
+
+    fn showing(&self) -> bool {
+        self.since.elapsed() < if self.live { RESUMING_MIN } else { RESUMING_MAX }
+    }
+}
+
 struct Watching {
     watch: Watch,
     nick: String,
@@ -314,6 +355,7 @@ struct Watching {
     dropped: u64,
     dropped_s: u64,
     cam: CamImage,
+    resuming: Option<Resuming>,
     _events: Task<()>,
 }
 
@@ -346,6 +388,7 @@ struct Preview {
     watch: Watch,
     picture: Picture,
     cam: CamImage,
+    resuming: Option<Resuming>,
     _events: Task<()>,
 }
 
@@ -420,14 +463,14 @@ struct InTray {
 #[cfg(windows)]
 fn tray_state(l: &Live) -> TrayState {
     let what = if l.paused {
-        "paused"
+        tr!("paused", "pausado")
     } else if l.live_since.is_some() {
-        "live"
+        tr!("live", "ao vivo")
     } else {
-        "connecting…"
+        tr!("connecting…", "conectando…")
     };
     let friends = l.viewers.saturating_sub(l.preview.is_some() as usize);
-    TrayState { tip: format!("Shoulder: {what} · {friends} watching"), paused: Some(l.paused) }
+    TrayState { tip: trf!("Shoulder: {what} · {friends} watching", "Shoulder: {what} · {friends} assistindo"), paused: Some(l.paused) }
 }
 
 /// Whether ffmpeg is there: nothing can be watched or hosted without it.
@@ -518,6 +561,10 @@ struct Shell {
     thumbs_drawn: bool,
     thumbs_stale: Vec<Arc<RenderImage>>,
     _thumbs_task: Option<Task<()>>,
+    /// Stops the video once the window has been hidden for a moment, or takes
+    /// "Resuming" away.
+    _hidden_task: Option<Task<()>>,
+    _visibility: gpui::Subscription,
     /// "Device…": send a camera-like device (OBS, a capture card) instead of the screen.
     pick_device: bool,
     device: Option<String>,
@@ -555,7 +602,7 @@ struct Shell {
 }
 
 impl Shell {
-    fn new(mut launch: Launch, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(mut launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = Config::load();
         // One that can't be read stays as typed, and says so (`check_server`).
         let saved_server = cfg
@@ -584,6 +631,7 @@ impl Shell {
         // Nothing works without a server, and nobody looks in Settings first:
         // ask for it up front, once. A share link brings its own server.
         let first_run = server.trim().is_empty() && !cfg.setup_done && launch.watch.is_none();
+        let hints = placeholders();
         Shell {
             focus: cx.focus_handle(),
             tab: if first_run { Tab::Setup } else { Tab::Watch },
@@ -595,16 +643,16 @@ impl Shell {
             _update_task: None,
             remove_confirm: false,
             remove_error: None,
-            nick: cx.new(|cx| TextInput::new(cx, "e.g. ivens, or a link they sent", &nick, false).named("nick")),
-            password: cx.new(|cx| TextInput::new(cx, "only if they set one", "", true).named("password")),
-            my_nick: cx.new(|cx| TextInput::new(cx, "what friends type to watch you", &my_nick, false).named("my_nick")),
-            server: cx.new(|cx| TextInput::new(cx, "e.g. play.example.com:4433", &server, false).named("server")),
+            nick: cx.new(|cx| TextInput::new(cx, hints[0], &nick, false).named("nick")),
+            password: cx.new(|cx| TextInput::new(cx, hints[1], "", true).named("password")),
+            my_nick: cx.new(|cx| TextInput::new(cx, hints[2], &my_nick, false).named("my_nick")),
+            server: cx.new(|cx| TextInput::new(cx, hints[3], &server, false).named("server")),
             error: None,
             watching: None,
             recent: cfg.recent(),
-            h_password: cx.new(|cx| TextInput::new(cx, "optional", &h_password, true).named("h_password")),
+            h_password: cx.new(|cx| TextInput::new(cx, hints[4], &h_password, true).named("h_password")),
             server_password: cx.new(|cx| {
-                TextInput::new(cx, "only to stream, if the server has one", &server_password, true).named("server_password")
+                TextInput::new(cx, hints[5], &server_password, true).named("server_password")
             }),
             back_to: Tab::Watch,
             settings_before: None,
@@ -633,6 +681,8 @@ impl Shell {
             thumbs_drawn: false,
             thumbs_stale: Vec::new(),
             _thumbs_task: None,
+            _hidden_task: None,
+            _visibility: cx.observe_window_visibility(window, Self::on_visibility),
             pick_device: false,
             device: cfg.host_device.clone(),
             cam_hidden: cfg.watch_cam_hidden,
@@ -698,7 +748,7 @@ impl Shell {
 
     /// Settings' "Check for updates".
     fn check_update_now(&mut self, cx: &mut Context<Self>) {
-        self.update_note = Some("Checking…".into());
+        self.update_note = Some(tr!("Checking…", "Verificando…").into());
         cx.notify();
         self._update_task = Some(cx.spawn(async move |this, cx| {
             let found = cx.background_executor().spawn(async { crate::update::check() }).await;
@@ -708,8 +758,8 @@ impl Shell {
                         s.update = Update::Available(tag);
                         None
                     }
-                    Ok(None) => Some("You have the latest version.".into()),
-                    Err(e) => Some(format!("Couldn't check: {e:#}").into()),
+                    Ok(None) => Some(tr!("You have the latest version.", "Você já tem a versão mais recente.").into()),
+                    Err(e) => Some(trf!("Couldn't check: {e:#}", "Não foi possível verificar: {e:#}").into()),
                 };
                 cx.notify();
             });
@@ -749,7 +799,7 @@ impl Shell {
             let result = loop {
                 match rx.try_recv() {
                     Ok(r) => break r,
-                    Err(async_channel::TryRecvError::Closed) => break Err("the update stopped".into()),
+                    Err(async_channel::TryRecvError::Closed) => break Err(tr!("the update stopped", "a atualização parou").into()),
                     Err(async_channel::TryRecvError::Empty) => {}
                 }
                 cx.background_executor().timer(Duration::from_millis(250)).await;
@@ -775,11 +825,11 @@ impl Shell {
         }
         let (label, color, clickable) = match &self.update {
             Update::None => return None,
-            Update::Available(t) => (format!("Update to {t}"), ACCENT, true),
+            Update::Available(t) => (trf!("Update to {t}", "Atualizar para {t}"), ACCENT, true),
             Update::Installing(_, got) => {
-                (format!("Updating… {} MB", got.load(Relaxed) / 1_000_000), ACCENT, false)
+                (trf!("Updating… {} MB", "Atualizando… {} MB", got.load(Relaxed) / 1_000_000), ACCENT, false)
             }
-            Update::Failed(..) => ("Update failed · retry".to_string(), ERROR, true),
+            Update::Failed(..) => (tr!("Update failed · retry", "Falha ao atualizar · tentar de novo").to_string(), ERROR, true),
         };
         let badge = div()
             .id("update")
@@ -811,7 +861,7 @@ impl Shell {
     #[cfg(windows)]
     fn tray_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.live.as_ref()?;
-        let tip = "Hide to the tray (the stream goes on)";
+        let tip = tr!("Hide to the tray (the stream goes on)", "Esconder na bandeja (a transmissão continua)");
         let b = div()
             .id("win-tray")
             .flex()
@@ -841,18 +891,20 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Remove from this computer"));
+            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(tr!("Remove from this computer", "Remover deste computador")));
         if !self.remove_confirm {
             return section
-                .child(hint(format!(
+                .child(hint(trf!(
                     "Shoulder is one program, but it keeps settings, logs and downloads in {}{}. \
                      This deletes all of it, and the program.",
+                    "O Shoulder é um programa só, mas guarda configurações, logs e downloads em {}{}. Isto apaga \
+                     tudo, inclusive o programa.",
                     crate::tls::data_dir().display(),
-                    if cfg!(target_os = "linux") { " and an app menu entry" } else { "" },
+                    if cfg!(target_os = "linux") { tr!(" and an app menu entry", " e uma entrada no menu de aplicativos") } else { "" },
                 )))
                 .child(
                     div().flex().child(
-                        chip("remove-ask".into(), "Remove Shoulder…", false).on_click(cx.listener(
+                        chip("remove-ask".into(), tr!("Remove Shoulder…", "Remover o Shoulder…"), false).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.remove_confirm = true;
                                 this.remove_error = None;
@@ -870,7 +922,7 @@ impl Shell {
                 .child(hint(i.path.display().to_string()))
         });
         section
-            .child(hint("This deletes, and can't be undone:"))
+            .child(hint(tr!("This deletes, and can't be undone:", "Isto apaga, e não pode ser desfeito:")))
             .child(div().flex().flex_col().gap(px(6.)).pl(px(10.)).children(rows))
             .children(self.remove_error.clone().map(error_line))
             .child(
@@ -878,7 +930,7 @@ impl Shell {
                     .flex()
                     .gap(px(8.))
                     .child(
-                        big_button("remove-do", "Remove everything and quit", LIVE, LIVE_HOVER).px(px(18.)).on_click(
+                        big_button("remove-do", tr!("Remove everything and quit", "Remover tudo e sair"), LIVE, LIVE_HOVER).px(px(18.)).on_click(
                             cx.listener(|this, _, _, cx| match crate::remove::remove_all() {
                                 Ok(()) => cx.quit(),
                                 Err(e) => {
@@ -890,7 +942,7 @@ impl Shell {
                     )
                     .child(
                         div().mt(px(4.)).flex().items_center().child(
-                            chip("remove-cancel".into(), "Cancel", false).on_click(cx.listener(
+                            chip("remove-cancel".into(), tr!("Cancel", "Cancelar"), false).on_click(cx.listener(
                                 |this, _, _, cx| {
                                     this.remove_confirm = false;
                                     cx.notify();
@@ -901,24 +953,57 @@ impl Shell {
             )
     }
 
+    /// Settings: the app's language, changed at once.
+    fn render_language_settings(&self, cx: &mut Context<Self>) -> Div {
+        use crate::lang::{BRAZILIAN, ENGLISH};
+        let chosen = Config::load().language;
+        let chips = [
+            ("lang-auto", tr!("Same as the system", "Igual ao sistema"), None),
+            ("lang-en", "English", Some(ENGLISH)),
+            ("lang-pt-br", "Português (Brasil)", Some(BRAZILIAN)),
+        ]
+        .map(|(id, label, lang)| {
+            chip(id.into(), label, chosen.as_deref() == lang)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_language(lang, cx)))
+        });
+        group_list(tr!("Language", "Idioma"), chips.into())
+    }
+
+    fn set_language(&mut self, lang: Option<&'static str>, cx: &mut Context<Self>) {
+        let _ = Config::update(|c| c.language = lang.map(String::from));
+        crate::lang::init(lang);
+        let fields =
+            [&self.nick, &self.password, &self.my_nick, &self.server, &self.h_password, &self.server_password];
+        for (field, hint) in fields.into_iter().zip(placeholders()) {
+            field.update(cx, |f, cx| f.set_placeholder(hint, cx));
+        }
+        // Written in the other language.
+        self.update_note = None;
+        cx.notify();
+    }
+
     /// Settings: this version, and a newer one when there is.
     fn render_update_settings(&self, cx: &mut Context<Self>) -> Div {
         let (text, error, button): (String, Option<String>, Option<(String, bool)>) = match &self.update {
             Update::None => (format!("Shoulder {}.", crate::update::VERSION), None, None),
             Update::Available(t) => (
-                format!("Shoulder {}. Version {} is out.", crate::update::VERSION, t.trim_start_matches('v')),
+                trf!("Shoulder {}. Version {} is out.", "Shoulder {}. A versão {} já saiu.", crate::update::VERSION, t.trim_start_matches('v')),
                 None,
-                Some((format!("Update to {t}"), true)),
+                Some((trf!("Update to {t}", "Atualizar para {t}"), true)),
             ),
             Update::Installing(t, got) => (
-                format!("Downloading {t}… {} MB. The app restarts when it's done.", got.load(Relaxed) / 1_000_000),
+                trf!(
+                    "Downloading {t}… {} MB. The app restarts when it's done.",
+                    "Baixando {t}… {} MB. O app reinicia quando terminar.", got.load(Relaxed) / 1_000_000),
                 None,
                 None,
             ),
             Update::Failed(t, e) => (
-                format!("Shoulder {}. Updating to {t} didn't work.", crate::update::VERSION),
+                trf!(
+                    "Shoulder {}. Updating to {t} didn't work.",
+                    "Shoulder {}. A atualização para {t} não funcionou.", crate::update::VERSION),
                 Some(e.clone()),
-                Some(("Try again".to_string(), true)),
+                Some((tr!("Try again", "Tentar de novo").to_string(), true)),
             ),
         };
         let busy = self.busy();
@@ -934,7 +1019,7 @@ impl Shell {
         }
         if matches!(self.update, Update::None) {
             buttons = buttons.child(
-                chip("check-update".into(), "Check for updates", false)
+                chip("check-update".into(), tr!("Check for updates", "Procurar atualizações"), false)
                     .on_click(cx.listener(|this, _, _, cx| this.check_update_now(cx))),
             );
         }
@@ -943,19 +1028,22 @@ impl Shell {
             Update::None => None,
         };
         buttons = buttons.child(
-            chip("release-page".into(), "Open download page", false)
+            chip("release-page".into(), tr!("Open download page", "Abrir página de download"), false)
                 .on_click(move |_, _, cx| cx.open_url(&crate::update::page(tag.as_deref()))),
         );
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Version"))
+            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(tr!("Version", "Versão")))
             .child(hint(text))
             .children(error.map(|e| error_line(e.into())))
             .children(self.update_note.clone().map(hint))
             .when(busy && !matches!(self.update, Update::None), |d| {
-                d.child(hint("Updating waits until the stream ends: it restarts the app."))
+                d.child(hint(tr!(
+                    "Updating waits until the stream ends: it restarts the app.",
+                    "A atualização espera a transmissão terminar, porque reinicia o app.",
+                )))
             })
             .child(buttons)
     }
@@ -984,7 +1072,7 @@ impl Shell {
             let result = loop {
                 match rx.try_recv() {
                     Ok(r) => break r,
-                    Err(async_channel::TryRecvError::Closed) => break Err("the download stopped".into()),
+                    Err(async_channel::TryRecvError::Closed) => break Err(tr!("the download stopped", "o download parou").into()),
                     Err(async_channel::TryRecvError::Empty) => {}
                 }
                 cx.background_executor().timer(Duration::from_millis(250)).await;
@@ -1011,11 +1099,13 @@ impl Shell {
     fn render_ffmpeg(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (text, error) = match &self.ffmpeg {
             Ffmpeg::Checking | Ffmpeg::Found => return None,
-            Ffmpeg::Missing => ("ffmpeg isn't on this computer. The app needs it to watch and to stream.".to_string(), None),
+            Ffmpeg::Missing => (tr!(
+                "ffmpeg isn't on this computer. The app needs it to watch and to stream.",
+                "O ffmpeg não está neste computador. O app precisa dele para assistir e para transmitir.",
+            ).to_string(), None),
             Ffmpeg::Downloading(_got) => {
                 #[cfg(windows)]
-                let t = format!(
-                    "Downloading ffmpeg… {} of about {} MB",
+                let t = trf!("Downloading ffmpeg… {} of about {} MB", "Baixando o ffmpeg… {} de cerca de {} MB",
                     _got.load(Relaxed) / 1_000_000,
                     crate::getffmpeg::SIZE_MB
                 );
@@ -1023,7 +1113,7 @@ impl Shell {
                 let t = String::new();
                 (t, None)
             }
-            Ffmpeg::Failed(e) => ("Couldn't download ffmpeg.".to_string(), Some(SharedString::from(e.clone()))),
+            Ffmpeg::Failed(e) => (tr!("Couldn't download ffmpeg.", "Não foi possível baixar o ffmpeg.").to_string(), Some(SharedString::from(e.clone()))),
         };
         let panel = div()
             .flex()
@@ -1041,8 +1131,8 @@ impl Shell {
             panel
         } else {
             let label = match self.ffmpeg {
-                Ffmpeg::Failed(_) => "Try again".to_string(),
-                _ => format!("Download ffmpeg (about {} MB)", crate::getffmpeg::SIZE_MB),
+                Ffmpeg::Failed(_) => tr!("Try again", "Tentar de novo").to_string(),
+                _ => trf!("Download ffmpeg (about {} MB)", "Baixar o ffmpeg (cerca de {} MB)", crate::getffmpeg::SIZE_MB),
             };
             panel
                 .child(
@@ -1051,17 +1141,24 @@ impl Shell {
                             .on_click(cx.listener(|this, _, _, cx| this.download_ffmpeg(cx))),
                     ),
                 )
-                .child(hint("Or install it yourself:  winget install Gyan.FFmpeg"))
+                .child(hint(tr!(
+                    "Or install it yourself:  winget install Gyan.FFmpeg",
+                    "Ou instale você mesmo:  winget install Gyan.FFmpeg",
+                )))
         };
         #[cfg(not(windows))]
         let panel = panel
             .child(hint(
-                "Install it with your package manager, e.g.  sudo apt install ffmpeg  \
+                tr!(
+                    "Install it with your package manager, e.g.  sudo apt install ffmpeg  \
                  (Fedora: sudo dnf install ffmpeg, Arch: sudo pacman -S ffmpeg)",
+                    "Instale pelo gerenciador de pacotes, ex.:  sudo apt install ffmpeg  (Fedora: sudo dnf install \
+                     ffmpeg, Arch: sudo pacman -S ffmpeg)",
+                ),
             ))
             .child(
                 div().flex().child(
-                    chip("check-ffmpeg".into(), "Check again", false)
+                    chip("check-ffmpeg".into(), tr!("Check again", "Verificar de novo"), false)
                         .on_click(cx.listener(|this, _, _, cx| this.check_ffmpeg(cx))),
                 ),
             );
@@ -1285,8 +1382,8 @@ impl Shell {
             if let Some(app) = shared_app {
                 out.push(SoundOption {
                     id: "window",
-                    title: format!("Only {}", app_name(&app)),
-                    detail: "Just the sound of the window you share.".into(),
+                    title: trf!("Only {}", "Só {}", app_name(&app)),
+                    detail: tr!("Just the sound of the window you share.", "Só o som da janela que você compartilha.").into(),
                     choice: SoundChoice { mode: SoundMode::Only, only: vec![app], except: self.sound.except.clone() },
                     suggested: true,
                 });
@@ -1308,7 +1405,7 @@ impl Shell {
                 if !on_screen.is_empty() {
                     out.push(SoundOption {
                         id: "screen",
-                        title: format!("Only apps on Screen {}", self.monitor + 1),
+                        title: trf!("Only apps on Screen {}", "Só os apps da Tela {}", self.monitor + 1),
                         detail: name_list(&on_screen),
                         choice: SoundChoice {
                             mode: SoundMode::Only,
@@ -1327,11 +1424,16 @@ impl Shell {
                 let suggested = out.is_empty() && !voice.is_empty();
                 out.push(SoundOption {
                     id: "no-voice",
-                    title: "Everything except voice chat".into(),
+                    title: tr!("Everything except voice chat", "Tudo, menos o chat de voz").into(),
                     detail: if voice.is_empty() {
-                        "Nothing left out yet: pick the voice chats below.".into()
+                        tr!(
+                            "Nothing left out yet: pick the voice chats below.",
+                            "Nada ficou de fora ainda: escolha os chats de voz abaixo.",
+                        ).into()
                     } else {
-                        format!("Left out: {}. Friends won't hear themselves.", name_list(&voice))
+                        trf!(
+                            "Left out: {}. Friends won't hear themselves.",
+                            "De fora: {}. Os amigos não vão ouvir a própria voz.", name_list(&voice))
                     },
                     choice: SoundChoice { mode: SoundMode::Except, except: voice, only: self.sound.only.clone() },
                     suggested,
@@ -1346,19 +1448,19 @@ impl Shell {
             .collect();
         out.push(SoundOption {
             id: "all",
-            title: "Everything".into(),
+            title: tr!("Everything", "Tudo").into(),
             detail: if voice_running.is_empty() {
-                "All the sound this PC plays.".into()
+                tr!("All the sound this PC plays.", "Todo o som deste PC.").into()
             } else {
-                format!("Includes {}: friends will hear themselves.", name_list(&voice_running))
+                trf!("Includes {}: friends will hear themselves.", "Inclui {}: os amigos vão ouvir a própria voz.", name_list(&voice_running))
             },
             choice: SoundChoice { mode: SoundMode::All, ..self.sound.clone() },
             suggested: false,
         });
         out.push(SoundOption {
             id: "off",
-            title: "No sound".into(),
-            detail: "Picture only.".into(),
+            title: tr!("No sound", "Sem som").into(),
+            detail: tr!("Picture only.", "Só a imagem.").into(),
             choice: SoundChoice { mode: SoundMode::Off, ..self.sound.clone() },
             suggested: false,
         });
@@ -1405,7 +1507,7 @@ impl Shell {
             return;
         }
         if let Err(e) = Server::parse(text.trim()) {
-            self.server.update(cx, |f, cx| f.set_error(format!("This address can't be read: {e}"), cx));
+            self.server.update(cx, |f, cx| f.set_error(trf!("This address can't be read: {e}", "Não dá para ler este endereço: {e}"), cx));
         }
     }
 
@@ -1422,7 +1524,7 @@ impl Shell {
         let server = self.server.read(cx).text().trim().to_string();
         let password = self.server_password.read(cx).text();
         if !my_nick.is_empty() && !valid_nick(&my_nick) {
-            self.my_nick.update(cx, |f, cx| f.set_error("Use 2-32 letters, digits, - or _.", cx));
+            self.my_nick.update(cx, |f, cx| f.set_error(tr!("Use 2-32 letters, digits, - or _.", "Use de 2 a 32 letras (sem acento), números, - ou _."), cx));
             window.focus(&self.my_nick.focus_handle(cx), cx);
             return;
         }
@@ -1458,7 +1560,10 @@ impl Shell {
         let server = self.server.read(cx).text().trim().to_string();
         let password = self.server_password.read(cx).text();
         if server.is_empty() {
-            self.server.update(cx, |f, cx| f.set_error("Type the server address, or skip for now.", cx));
+            self.server.update(cx, |f, cx| f.set_error(tr!(
+                "Type the server address, or skip for now.",
+                "Digite o endereço do servidor, ou pule por enquanto.",
+            ), cx));
             window.focus(&self.server.focus_handle(cx), cx);
             return;
         }
@@ -1507,7 +1612,7 @@ impl Shell {
                     self.watch_link(l, window, cx);
                 }
                 Err(e) => {
-                    self.nick.update(cx, |f, cx| f.set_error(format!("This link can't be read: {e}"), cx));
+                    self.nick.update(cx, |f, cx| f.set_error(trf!("This link can't be read: {e}", "Não dá para ler este link: {e}"), cx));
                     cx.notify();
                 }
             }
@@ -1517,13 +1622,16 @@ impl Shell {
         let password = self.password.read(cx).text();
         let server_text = self.server.read(cx).text();
         if !valid_nick(&nick) {
-            self.nick.update(cx, |f, cx| f.set_error("Type your friend's name: 2-32 letters, digits, - or _.", cx));
+            self.nick.update(cx, |f, cx| f.set_error(tr!(
+                "Type your friend's name: 2-32 letters, digits, - or _.",
+                "Digite o nome do seu amigo: de 2 a 32 letras (sem acento), números, - ou _.",
+            ), cx));
             window.focus(&self.nick.focus_handle(cx), cx);
             cx.notify();
             return;
         }
         if server_text.trim().is_empty() {
-            self.need_settings("First, the server your friends use.".into(), window, cx);
+            self.need_settings(tr!("First, the server your friends use.", "Primeiro, o servidor que seus amigos usam.").into(), window, cx);
             return;
         }
         let server = match Server::parse(&server_text) {
@@ -1625,10 +1733,55 @@ impl Shell {
             dropped: 0,
             dropped_s: 0,
             cam: CamImage::default(),
+            resuming: None,
             _events: events,
         });
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Minimized (or on another virtual desktop), nobody sees the video: it
+    /// stops until the window is back. The sound goes on.
+    fn on_visibility(&mut self, v: gpui::WindowVisibility, window: &mut Window, cx: &mut Context<Self>) {
+        if !v.is_visible() {
+            self._hidden_task = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(PAUSE_HIDDEN_AFTER).await;
+                let _ = this.update_in(cx, |s, window, _| {
+                    if let Some(w) = &s.watching {
+                        w.watch.pause_video(true);
+                        // The taskbar still shows the title.
+                        window.set_window_title(&trf!("{} · video paused — shoulder", "{} · vídeo pausado — shoulder", w.nick));
+                    }
+                    if let Some(p) = s.live.as_ref().and_then(|l| l.preview.as_ref()) {
+                        p.watch.pause_video(true);
+                    }
+                });
+            }));
+            return;
+        }
+        self._hidden_task = None;
+        let mut resumed = false;
+        if let Some(w) = self.watching.as_mut().filter(|w| w.watch.video_paused()) {
+            w.watch.pause_video(false);
+            w.resuming = Some(Resuming::start());
+            // Count from now, not across the pause.
+            w.watch.shared.bytes.store(0, Relaxed);
+            (w.shown, w.fps, w.mbps, w.stats_at) = (0, 0.0, 0.0, Instant::now());
+            resumed = true;
+        }
+        if let Some(p) = self.live.as_mut().and_then(|l| l.preview.as_mut()).filter(|p| p.watch.video_paused()) {
+            p.watch.pause_video(false);
+            p.resuming = Some(Resuming::start());
+            resumed = true;
+        }
+        if resumed {
+            self._hidden_task = Some(cx.spawn(async move |this, cx| {
+                // With no new pictures, nothing else redraws the window.
+                cx.background_executor().timer(RESUMING_MAX).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }));
+            cx.notify();
+        }
     }
 
     fn on_watch_event(&mut self, ev: Event, cx: &mut Context<Self>) {
@@ -1637,6 +1790,9 @@ impl Shell {
             Event::Frame => {
                 if let Some(f) = w.watch.shared.take_frame() {
                     w.res = Some(f.source);
+                    if let Some(r) = &mut w.resuming {
+                        r.got_frame(f.received_at);
+                    }
                     if let Some(t) = f.received_at {
                         w.decode_ms = t.elapsed().as_millis() as u64;
                     }
@@ -1656,11 +1812,11 @@ impl Shell {
                 match w.watch.shared.state() {
                     State::NeedPassword => {
                         self.stop_watch("");
-                        self.password.update(cx, |f, cx| f.set_error("This stream has a password: type it here.", cx));
+                        self.password.update(cx, |f, cx| f.set_error(tr!("This stream has a password: type it here.", "Esta transmissão tem senha: digite aqui."), cx));
                     }
                     State::WrongPassword => {
                         self.stop_watch("");
-                        self.password.update(cx, |f, cx| f.set_error("Wrong password.", cx));
+                        self.password.update(cx, |f, cx| f.set_error(tr!("Wrong password.", "Senha incorreta."), cx));
                     }
                     _ => {}
                 }
@@ -1809,7 +1965,10 @@ impl Shell {
         let server_text = self.server.read(cx).text().trim().to_string();
         let server_password = self.server_password.read(cx).text();
         if !valid_nick(&nick) {
-            self.my_nick.update(cx, |f, cx| f.set_error("Pick a name: 2-32 letters, digits, - or _.", cx));
+            self.my_nick.update(cx, |f, cx| f.set_error(tr!(
+                "Pick a name: 2-32 letters, digits, - or _.",
+                "Escolha um nome: de 2 a 32 letras (sem acento), números, - ou _.",
+            ), cx));
             window.focus(&self.my_nick.focus_handle(cx), cx);
             cx.notify();
             return;
@@ -1833,13 +1992,19 @@ impl Shell {
         let app_audio = match self.sound.mode {
             SoundMode::Off | SoundMode::All => crate::audio::AppAudio::All,
             SoundMode::Except if self.sound.except.is_empty() => {
-                self.h_error = Some("Pick the apps friends shouldn't hear (e.g. Discord).".into());
+                self.h_error = Some(tr!(
+                    "Pick the apps friends shouldn't hear (e.g. Discord).",
+                    "Escolha os apps que os amigos não devem ouvir (ex.: Discord).",
+                ).into());
                 cx.notify();
                 return;
             }
             SoundMode::Except => crate::audio::AppAudio::Except(self.sound.except.clone()),
             SoundMode::Only if self.sound.only.is_empty() => {
-                self.h_error = Some("Pick the apps friends should hear (e.g. your game).".into());
+                self.h_error = Some(tr!(
+                    "Pick the apps friends should hear (e.g. your game).",
+                    "Escolha os apps que os amigos devem ouvir (ex.: seu jogo).",
+                ).into());
                 cx.notify();
                 return;
             }
@@ -1847,12 +2012,18 @@ impl Shell {
         };
         let device = if self.pick_device {
             let Some(d) = self.device.clone() else {
-                self.h_error = Some("Pick the device to send, or switch back to the screen.".into());
+                self.h_error = Some(tr!(
+                    "Pick the device to send, or switch back to the screen.",
+                    "Escolha o dispositivo a enviar, ou volte para a tela.",
+                ).into());
                 cx.notify();
                 return;
             };
             if self.camera.as_ref() == Some(&d) {
-                self.h_error = Some("That device is also picked as the camera: pick another, or turn the camera off.".into());
+                self.h_error = Some(tr!(
+                    "That device is also picked as the camera: pick another, or turn the camera off.",
+                    "Esse dispositivo também está escolhido como câmera: escolha outro, ou desligue a câmera.",
+                ).into());
                 cx.notify();
                 return;
             }
@@ -1862,7 +2033,10 @@ impl Shell {
         };
         let window_target = if self.pick_window {
             let Some(id) = self.window_id.clone() else {
-                self.h_error = Some("Pick a window to share, or switch back to Screen.".into());
+                self.h_error = Some(tr!(
+                    "Pick a window to share, or switch back to Screen.",
+                    "Escolha uma janela para compartilhar, ou volte para Tela.",
+                ).into());
                 cx.notify();
                 return;
             };
@@ -2016,7 +2190,7 @@ impl Shell {
                 HostEvent::Capture { encoder, codec, best, fps, mbps, chosen_mbps, lowered, detail } => {
                     let res = match self.quality.height {
                         Some(h) => format!("{h}p"),
-                        None => "native".into(),
+                        None => tr!("native", "nativa").into(),
                     };
                     let mut s = format!(
                         "{} {} · {res} · {fps} fps · {chosen_mbps:.0} Mbps",
@@ -2024,8 +2198,10 @@ impl Shell {
                         codec.label()
                     );
                     l.bitrate_note = lowered.map(|why| {
-                        format!(
-                            "Sending {mbps:.1} Mbps for now ({why}). It goes back up to {chosen_mbps:.0} by itself when things get better."
+                        trf!(
+                            "Sending {mbps:.1} Mbps for now ({why}). It goes back up to {chosen_mbps:.0} by itself when things get better.",
+                            "Enviando {mbps:.1} Mbps por enquanto ({why}). Volta sozinho para {chosen_mbps:.0} quando \
+                             melhorar."
                         )
                     });
                     if let Some(d) = detail {
@@ -2033,8 +2209,10 @@ impl Shell {
                     }
                     l.encoder = Some(s);
                     l.codec_note = (codec != best).then(|| {
-                        format!(
+                        trf!(
                             "Sending {} because someone watching can't play {}. It goes back to {} when they leave.",
+                            "Enviando {} porque alguém que está assistindo não consegue reproduzir {}. Volta para {} quando \
+                             essa pessoa sair.",
                             codec.label(),
                             best.label(),
                             best.label()
@@ -2048,11 +2226,11 @@ impl Shell {
                 }
                 HostEvent::Viewers(n) => l.viewers = n,
                 HostEvent::ViewerJoined(nick) if nick != "(preview)" => {
-                    l.viewer_notice = Some((Instant::now(), format!("{nick} joined")));
+                    l.viewer_notice = Some((Instant::now(), trf!("{nick} joined", "{nick} entrou")));
                     l.watchers.push((nick, Instant::now()));
                 }
                 HostEvent::ViewerLeft(nick) if nick != "(preview)" => {
-                    l.viewer_notice = Some((Instant::now(), format!("{nick} left")));
+                    l.viewer_notice = Some((Instant::now(), trf!("{nick} left", "{nick} saiu")));
                     // Two friends can share a nick ("a friend"): one goes.
                     if let Some(i) = l.watchers.iter().position(|(w, _)| w == &nick) {
                         l.watchers.remove(i);
@@ -2082,8 +2260,10 @@ impl Shell {
                 if let Some(t) = &self.tray {
                     // The window stays hidden: coming up by itself could push
                     // a fullscreen game back.
-                    let why = why.as_deref().unwrap_or("Open Shoulder to go live again.");
-                    t.tray.announce(TrayState { tip: format!("The stream ended. {why}"), paused: None });
+                    let why = why
+                        .as_deref()
+                        .unwrap_or(tr!("Open Shoulder to go live again.", "Abra o Shoulder para entrar ao vivo de novo."));
+                    t.tray.announce(TrayState { tip: trf!("The stream ended. {why}", "A transmissão terminou. {why}"), paused: None });
                 }
                 self.h_error = why.map(SharedString::from);
             }
@@ -2187,9 +2367,9 @@ impl Shell {
                         }
                     }
                 });
-                l.preview = Some(Preview { watch, picture: Picture::default(), cam: CamImage::default(), _events: events });
+                l.preview = Some(Preview { watch, picture: Picture::default(), cam: CamImage::default(), resuming: None, _events: events });
             }
-            Err(e) => l.restarted = Some((Instant::now(), format!("preview failed: {e:#}"))),
+            Err(e) => l.restarted = Some((Instant::now(), trf!("preview failed: {e:#}", "a prévia falhou: {e:#}"))),
         }
         cx.notify();
     }
@@ -2198,6 +2378,9 @@ impl Shell {
         let Some(p) = self.live.as_mut().and_then(|l| l.preview.as_mut()) else { return };
         if let Event::Frame = ev {
             if let Some(f) = p.watch.shared.take_frame() {
+                if let Some(r) = &mut p.resuming {
+                    r.got_frame(f.received_at);
+                }
                 let Some(buf) = image::RgbaImage::from_raw(f.w, f.h, f.bgra) else { return };
                 let img = Arc::new(RenderImage::new([image::Frame::new(buf)]));
                 p.picture.set(img);
@@ -2270,24 +2453,36 @@ impl Shell {
             .p(px(4.))
             .rounded(px(10.))
             .bg(rgb(PANEL))
-            .child(tab_button("tab-watch", "Watch", self.tab == Tab::Watch).on_click(
+            .child(tab_button("tab-watch", tr!("Watch", "Assistir"), self.tab == Tab::Watch).on_click(
                 cx.listener(|this, _, window, cx| this.set_tab(Tab::Watch, window, cx)),
             ))
-            .child(tab_button("tab-host", "Stream", self.tab == Tab::Host).on_click(
+            .child(tab_button("tab-host", tr!("Stream", "Transmitir"), self.tab == Tab::Host).on_click(
                 cx.listener(|this, _, window, cx| this.set_tab(Tab::Host, window, cx)),
             ))
-            .child(tab_button("tab-settings", "Settings", self.tab == Tab::Settings).on_click(
+            .child(tab_button("tab-settings", tr!("Settings", "Configurações"), self.tab == Tab::Settings).on_click(
                 cx.listener(|this, _, window, cx| this.set_tab(Tab::Settings, window, cx)),
             ));
         let (subtitle, body): (&str, AnyElement) = match self.tab {
-            Tab::Setup => ("First, the server you and your friends use.", self.render_setup(cx).into_any_element()),
-            Tab::Watch => ("Watch a friend's stream. Type their name.", self.render_watch_form(cx).into_any_element()),
+            Tab::Setup => (tr!(
+                "First, the server you and your friends use.",
+                "Primeiro, o servidor que você e seus amigos usam.",
+            ), self.render_setup(cx).into_any_element()),
+            Tab::Watch => (tr!(
+                "Watch a friend's stream. Type their name.",
+                "Assista à transmissão de um amigo. Digite o nome dele.",
+            ), self.render_watch_form(cx).into_any_element()),
             Tab::Host => (
-                "Stream your screen. Friends watch by typing your name.",
+                tr!(
+                    "Stream your screen. Friends watch by typing your name.",
+                    "Transmita sua tela. Os amigos assistem digitando seu nome.",
+                ),
                 self.render_host_form(cx).into_any_element(),
             ),
             Tab::Settings => (
-                "Your name and the server you and your friends use.",
+                tr!(
+                    "Your name and the server you and your friends use.",
+                    "Seu nome e o servidor que você e seus amigos usam.",
+                ),
                 self.render_settings(cx).into_any_element(),
             ),
         };
@@ -2355,16 +2550,16 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(field("Friend's name", &self.nick, cx))
+            .child(field(tr!("Friend's name", "Nome do amigo"), &self.nick, cx))
             .children(self.render_recent(cx))
-            .child(field("Password", &self.password, cx))
+            .child(field(tr!("Password", "Senha"), &self.password, cx))
             .child(self.server_line(cx))
             .children(self.error.clone().map(error_line))
             .child(
-                big_button("watch", "Watch", ACCENT, ACCENT_HOVER)
+                big_button("watch", tr!("Watch", "Assistir"), ACCENT, ACCENT_HOVER)
                     .on_click(cx.listener(|this, _, window, cx| this.submit_watch(window, cx))),
             )
-            .child(hint("Enter to watch"));
+            .child(hint(tr!("Enter to watch", "Enter para assistir")));
         let step = |n: &'static str, title: &'static str, text: &'static str| {
             div()
                 .flex()
@@ -2393,19 +2588,32 @@ impl Shell {
                         .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(text)),
                 )
         };
-        let help = card("How it works")
+        let help = card(tr!("How it works", "Como funciona"))
             .child(step(
                 "1",
-                "Your friend goes live",
-                "They open shoulder, pick what to share on the Stream tab and press Go live.",
+                tr!("Your friend goes live", "Seu amigo entra ao vivo"),
+                tr!(
+                    "They open shoulder, pick what to share on the Stream tab and press Go live.",
+                    "Ele abre o shoulder, escolhe o que compartilhar na aba Transmitir e aperta Entrar ao vivo.",
+                ),
             ))
-            .child(step("2", "You type their name", "The name they stream as. A password only if they set one."))
+            .child(step("2", tr!("You type their name", "Você digita o nome dele"), tr!(
+                "The name they stream as. A password only if they set one.",
+                "O nome que ele usa para transmitir. Senha, só se ele definiu uma.",
+            )))
             .child(step(
                 "3",
-                "Watch",
-                "If they aren't live yet, it waits and starts by itself. F goes fullscreen, Esc comes back.",
+                tr!("Watch", "Assistir"),
+                tr!(
+                    "If they aren't live yet, it waits and starts by itself. F goes fullscreen, Esc comes back.",
+                    "Se ele ainda não estiver ao vivo, o app espera e começa sozinho. F abre em tela cheia, Esc \
+                     volta.",
+                ),
             ))
-            .child(hint("You both need the same server: it's set once, in Settings."));
+            .child(hint(tr!(
+                "You both need the same server: it's set once, in Settings.",
+                "Vocês dois precisam do mesmo servidor: ele é definido uma vez, em Configurações.",
+            )));
         columns(form, help)
     }
 
@@ -2437,7 +2645,7 @@ impl Shell {
                             .text_color(rgb(FAINT))
                             .hover(|s| s.text_color(rgb(TEXT)))
                             .child("×")
-                            .tooltip(tooltip("Forget"))
+                            .tooltip(tooltip(tr!("Forget", "Esquecer")))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -2447,7 +2655,7 @@ impl Shell {
                                     cx.notify();
                                 }),
                             )
-                            .tag("button", forget_id, "Forget"),
+                            .tag("button", forget_id, tr!("Forget", "Esquecer")),
                     )
             })
             .collect();
@@ -2458,7 +2666,7 @@ impl Shell {
                 .items_center()
                 .gap(px(8.))
                 .mt(px(-6.))
-                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Recent"))
+                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(tr!("Recent", "Recentes")))
                 .children(chips),
         )
     }
@@ -2469,9 +2677,9 @@ impl Shell {
         let shown = if !s.trim().is_empty() {
             s.trim().to_string()
         } else if self.tab == Tab::Host {
-            "none: this PC will be the server".into()
+            tr!("none: this PC will be the server", "nenhum: este PC será o servidor").into()
         } else {
-            "not set yet".into()
+            tr!("not set yet", "ainda não definido").into()
         };
         let me = normalize_nick(&self.my_nick.read(cx).text());
         let mut row = div()
@@ -2480,15 +2688,15 @@ impl Shell {
             .items_center()
             .gap(px(8.))
             .text_size(px(13.))
-            .child(div().text_color(rgb(MUTED)).child("Server:"))
+            .child(div().text_color(rgb(MUTED)).child(tr!("Server:", "Servidor:")))
             .child(div().child(shown));
         if self.server.read(cx).error().is_some() {
-            row = row.child(div().text_color(rgb(ERROR)).child("can't be read").tag("error", "server", "can't be read"));
+            row = row.child(div().text_color(rgb(ERROR)).child(tr!("can't be read", "não dá para ler")).tag("error", "server", tr!("can't be read", "não dá para ler")));
         }
         if self.tab == Tab::Watch && !me.is_empty() {
             row = row
                 .child(div().text_color(rgb(FAINT)).child("·"))
-                .child(div().text_color(rgb(MUTED)).child("You:"))
+                .child(div().text_color(rgb(MUTED)).child(tr!("You:", "Você:")))
                 .child(div().child(me));
         }
         let change = div()
@@ -2500,55 +2708,72 @@ impl Shell {
             .text_color(rgb(ACCENT_HOVER))
             .cursor_pointer()
             .hover(|s| s.underline())
-            .child("Change")
+            .child(tr!("Change", "Alterar"))
             .on_click(cx.listener(|this, _, window, cx| this.set_tab(Tab::Settings, window, cx)))
-            .tag("link", "change-server", "Change");
+            .tag("link", "change-server", tr!("Change", "Alterar"));
         row.child(keyboard(change, &"change-server".into()))
     }
 
     /// First run: the server, before the tabs.
     fn render_setup(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let form = card("Connect to a server")
-            .child(field("Server address", &self.server, cx))
-            .child(field("Server password (optional)", &self.server_password, cx))
+        let form = card(tr!("Connect to a server", "Conectar a um servidor"))
+            .child(field(tr!("Server address", "Endereço do servidor"), &self.server, cx))
+            .child(field(tr!("Server password (optional)", "Senha do servidor (opcional)"), &self.server_password, cx))
             .child(hint(
-                "Ask whoever runs the server for its address, like play.example.com:4433. \
+                tr!(
+                    "Ask whoever runs the server for its address, like play.example.com:4433. \
                  The password is only needed to stream, if the server has one.",
+                    "Peça o endereço a quem cuida do servidor, como play.example.com:4433. A senha só é necessária \
+                     para transmitir, se o servidor tiver uma.",
+                ),
             ))
             .child(
-                big_button("setup-continue", "Continue", ACCENT, ACCENT_HOVER)
+                big_button("setup-continue", tr!("Continue", "Continuar"), ACCENT, ACCENT_HOVER)
                     .on_click(cx.listener(|this, _, window, cx| this.finish_setup(window, cx))),
             )
             .child(
                 div().flex().child(
-                    chip("setup-skip".into(), "Skip for now", false)
+                    chip("setup-skip".into(), tr!("Skip for now", "Pular por enquanto"), false)
                         .on_click(cx.listener(|this, _, window, cx| this.skip_setup(window, cx))),
                 ),
             )
             .child(hint(
-                "Skip if a friend sent you a link (paste it on the Watch tab), or to stream on your \
+                tr!(
+                    "Skip if a friend sent you a link (paste it on the Watch tab), or to stream on your \
                  local network only. You can change this later in Settings.",
+                    "Pule se um amigo te enviou um link (cole na aba Assistir), ou para transmitir só na sua rede \
+                     local. Dá para mudar isso depois em Configurações.",
+                ),
             ));
         div().w_full().max_w(px(460.)).child(form)
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let you = card("You and the server")
-            .child(field("Your name", &self.my_nick, cx))
-            .child(hint("What friends type to watch you, and what a streamer sees when you watch."))
-            .child(field("Server address", &self.server, cx))
-            .child(field("Server password (optional)", &self.server_password, cx))
+        let you = card(tr!("You and the server", "Você e o servidor"))
+            .child(field(tr!("Your name", "Seu nome"), &self.my_nick, cx))
+            .child(hint(tr!(
+                "What friends type to watch you, and what a streamer sees when you watch.",
+                "O que os amigos digitam para te assistir, e o que quem transmite vê quando você assiste.",
+            )))
+            .child(field(tr!("Server address", "Endereço do servidor"), &self.server, cx))
+            .child(field(tr!("Server password (optional)", "Senha do servidor (opcional)"), &self.server_password, cx))
             .child(hint(
-                "The address is what the server's owner gave you, like play.example.com:4433. \
+                tr!(
+                    "The address is what the server's owner gave you, like play.example.com:4433. \
                  Server password is only needed to host on it. Leave address empty to host locally.",
+                    "O endereço é o que o dono do servidor te passou, como play.example.com:4433. A senha do \
+                     servidor só é necessária para transmitir por ele. Deixe o endereço vazio para transmitir na \
+                     rede local.",
+                ),
             ))
             .child(
-                big_button("save", "Save", ACCENT, ACCENT_HOVER)
+                big_button("save", tr!("Save", "Salvar"), ACCENT, ACCENT_HOVER)
                     .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
             )
-            .child(hint("Enter to save · Esc to leave without saving"));
+            .child(hint(tr!("Enter to save · Esc to leave without saving", "Enter para salvar · Esc para sair sem salvar")));
         // Nothing here waits for Save: each section acts by itself.
-        let app = card("This app")
+        let app = card(tr!("This app", "Este app"))
+            .child(self.render_language_settings(cx))
             .children(self.render_ffmpeg_settings(cx))
             .child(self.render_update_settings(cx))
             .child(
@@ -2556,14 +2781,18 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Diagnostics"))
+                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(tr!("Diagnostics", "Diagnóstico")))
                     .child(hint(
-                        "Every run keeps a log of how the stream went: frames per second at each step, \
+                        tr!(
+                            "Every run keeps a log of how the stream went: frames per second at each step, \
                          and every drop with its cause. If the picture stutters, send the newest file.",
+                            "Cada execução guarda um log de como foi a transmissão: quadros por segundo em cada etapa, e \
+                             cada perda com sua causa. Se a imagem travar, envie o arquivo mais recente.",
+                        ),
                     ))
                     .child(
                         div().flex().child(
-                            chip("open-logs".into(), "Open logs folder", false)
+                            chip("open-logs".into(), tr!("Open logs folder", "Abrir pasta de logs"), false)
                                 .on_click(|_, _, _| open_logs_folder()),
                         ),
                     ),
@@ -2585,18 +2814,18 @@ impl Shell {
         let own = crate::capture::own_ffmpeg();
         let using_own = downloaded.is_some() && std::path::Path::new(&used) == own;
         let text = match (&self.ffmpeg, downloaded) {
-            (Ffmpeg::Missing | Ffmpeg::Failed(_), _) => "Not installed.".to_string(),
-            (_, Some(size)) if using_own => format!(
-                "Downloaded by this app ({} MB), in {}",
+            (Ffmpeg::Missing | Ffmpeg::Failed(_), _) => tr!("Not installed.", "Não instalado.").to_string(),
+            (_, Some(size)) if using_own => trf!("Downloaded by this app ({} MB), in {}", "Baixado por este app ({} MB), em {}",
                 size / 1_000_000,
                 own.parent().map(|d| d.display().to_string()).unwrap_or_default()
             ),
-            (_, Some(size)) => format!(
+            (_, Some(size)) => trf!(
                 "Using {used}. The copy this app downloaded ({} MB) isn't used.",
+                "Usando {used}. A cópia que este app baixou ({} MB) não está em uso.",
                 size / 1_000_000
             ),
-            (_, None) if used == "ffmpeg" => "Using the one installed on this computer.".to_string(),
-            (_, None) => format!("Using {used}"),
+            (_, None) if used == "ffmpeg" => tr!("Using the one installed on this computer.", "Usando o que está instalado neste computador.").to_string(),
+            (_, None) => trf!("Using {used}", "Usando {used}"),
         };
         let section = div()
             .flex()
@@ -2608,7 +2837,7 @@ impl Shell {
         Some(match downloaded {
             Some(_) => section.child(
                 div().flex().child(
-                    chip("delete-ffmpeg".into(), "Delete downloaded ffmpeg", false).on_click(cx.listener(
+                    chip("delete-ffmpeg".into(), tr!("Delete downloaded ffmpeg", "Apagar o ffmpeg baixado"), false).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.f_error = crate::getffmpeg::remove().err().map(|e| format!("{e:#}").into());
                             if this.f_error.is_none() {
@@ -2630,8 +2859,13 @@ impl Shell {
 
     fn render_host_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let q = self.quality;
-        let res = [("Native", None), ("1080p", Some(1080)), ("720p", Some(720))].map(|(label, h)| {
-            chip(SharedString::from(format!("res-{label}")), label, q.height == h).on_click(cx.listener(
+        let res = [
+            ("Native", tr!("Native", "Nativa"), None),
+            ("1080p", "1080p", Some(1080)),
+            ("720p", "720p", Some(720)),
+        ]
+        .map(|(id, label, h)| {
+            chip(SharedString::from(format!("res-{id}")), label, q.height == h).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.quality.height = h;
                     cx.notify();
@@ -2661,9 +2895,9 @@ impl Shell {
         let camera = self.render_camera_picker(cx);
         #[cfg(windows)]
         let pause_opt = Some(group(
-            "Pause shortcut",
+            tr!("Pause shortcut", "Atalho de pausa"),
             [
-                chip("hotkey-off".into(), "In-app (P)", !self.pause_hotkey).on_click(cx.listener(|this, _, _, cx| {
+                chip("hotkey-off".into(), tr!("In-app (P)", "No app (P)"), !self.pause_hotkey).on_click(cx.listener(|this, _, _, cx| {
                     this.pause_hotkey = false;
                     cx.notify();
                 })),
@@ -2679,16 +2913,15 @@ impl Shell {
         let pause_opt: Option<Div> = None;
         let res_label = match q.height {
             Some(h) => format!("{h}p"),
-            None => "Native".into(),
+            None => tr!("Native", "Nativa").into(),
         };
         let quality_summary = format!("{res_label} · {} fps · {} Mbps", q.fps, q.mbps);
         // Presets first; "Custom" opens the separate choices (fewer choices up front).
         let custom = self.custom_quality;
         let mut presets: Vec<Stateful<Div>> = QUALITY_PRESETS
             .iter()
-            .map(|&(label, preset)| {
-                let id = label.split(' ').next().unwrap_or(label).to_lowercase();
-                chip(SharedString::from(format!("preset-{id}")), label, !custom && q == preset).on_click(cx.listener(
+            .map(|&(id, preset)| {
+                chip(SharedString::from(format!("preset-{id}")), preset_label(id), !custom && q == preset).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.quality = preset;
                         this.custom_quality = false;
@@ -2697,7 +2930,7 @@ impl Shell {
                 ))
             })
             .collect();
-        presets.push(chip("preset-custom".into(), "Custom…", custom).on_click(cx.listener(|this, _, _, cx| {
+        presets.push(chip("preset-custom".into(), tr!("Custom…", "Personalizada…"), custom).on_click(cx.listener(|this, _, _, cx| {
             this.custom_quality = true;
             cx.notify();
         })));
@@ -2723,8 +2956,8 @@ impl Shell {
                         this.show_quality = !this.show_quality;
                         cx.notify();
                     }))
-                    .tag("button", "toggle-quality", format!("Quality & options: {quality_summary}"))
-                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Quality & options"))
+                    .tag("button", "toggle-quality", trf!("Quality & options: {quality_summary}", "Qualidade e opções: {quality_summary}"))
+                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(tr!("Quality & options", "Qualidade e opções")))
                     .child(
                         div()
                             .text_size(px(13.))
@@ -2742,19 +2975,20 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(14.))
-                    .child(group_list("Quality", presets))
+                    .child(group_list(tr!("Quality", "Qualidade"), presets))
                     .children(custom.then(|| {
                         div()
                             .flex()
                             .flex_wrap()
                             .gap(px(16.))
-                            .child(group("Resolution", res))
+                            .child(group(tr!("Resolution", "Resolução"), res))
                             .child(group("FPS", fps))
                             .child(group("Mbps", rate))
                     }))
                     .children(pause_opt)
-                    .child(hint(format!(
-                        "Each friend watching uses ~{upload:.0} Mbps of server upload."
+                    .child(hint(trf!(
+                        "Each friend watching uses ~{upload:.0} Mbps of server upload.",
+                        "Cada amigo assistindo usa ~{upload:.0} Mbps de upload do servidor."
                     )))
             }));
         // Left: who you are and what friends see; right: what they hear.
@@ -2766,10 +3000,13 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(14.))
-                    .child(field("Your name", &self.my_nick, cx).flex_1().min_w_0())
-                    .child(field("Stream password", &self.h_password, cx).flex_1().min_w_0()),
+                    .child(field(tr!("Your name", "Seu nome"), &self.my_nick, cx).flex_1().min_w_0())
+                    .child(field(tr!("Stream password", "Senha da transmissão"), &self.h_password, cx).flex_1().min_w_0()),
             )
-            .child(hint("A stream password encrypts the video end-to-end.").mt(px(-8.)))
+            .child(hint(tr!(
+                "A stream password encrypts the video end-to-end.",
+                "A senha da transmissão criptografa o vídeo de ponta a ponta.",
+            )).mt(px(-8.)))
             .child(self.server_line(cx))
             .children(capture)
             .children(window_picker)
@@ -2784,17 +3021,17 @@ impl Shell {
     /// What is shared, in words, for the go-live bar and the live screen.
     fn share_label(&self) -> String {
         if self.pick_device {
-            "a device".to_string()
+            tr!("a device", "um dispositivo").to_string()
         } else if self.pick_window {
             self.window_id
                 .as_ref()
                 .and_then(|id| self.windows.iter().find(|w| &w.id == id))
-                .map(|w| if w.app.is_empty() { "a window".to_string() } else { app_name(&w.app) })
-                .unwrap_or_else(|| "a window".into())
+                .map(|w| if w.app.is_empty() { tr!("a window", "uma janela").to_string() } else { app_name(&w.app) })
+                .unwrap_or_else(|| tr!("a window", "uma janela").into())
         } else if self.screens.len() > 1 {
-            format!("Screen {}", self.monitor + 1)
+            trf!("Screen {}", "Tela {}", self.monitor + 1)
         } else {
-            "your screen".into()
+            tr!("your screen", "sua tela").into()
         }
     }
 
@@ -2804,8 +3041,8 @@ impl Shell {
         let sound = match self.picked_sound(&options) {
             Some(i) => options[i].title.clone(),
             None => match self.sound.mode {
-                SoundMode::Only => format!("Only {}", name_list(&self.sound.only)),
-                _ => format!("Everything except {}", name_list(&self.sound.except)),
+                SoundMode::Only => trf!("Only {}", "Só {}", name_list(&self.sound.only)),
+                _ => trf!("Everything except {}", "Tudo, menos {}", name_list(&self.sound.except)),
             },
         };
         let shortcut = if cfg!(target_os = "macos") { "⌘ Enter" } else { "Ctrl+Enter" };
@@ -2843,14 +3080,14 @@ impl Shell {
                                         div()
                                             .flex()
                                             .gap(px(6.))
-                                            .child(div().text_color(rgb(TEXT)).child(format!("Sharing {share}")))
+                                            .child(div().text_color(rgb(TEXT)).child(trf!("Sharing {share}", "Compartilhando {share}")))
                                             .child(div().text_color(rgb(FAINT)).truncate().child(format!("· {shortcut}"))),
                                     )
-                                    .child(div().text_color(rgb(FAINT)).truncate().child(format!("Sound: {sound}"))),
+                                    .child(div().text_color(rgb(FAINT)).truncate().child(trf!("Sound: {sound}", "Som: {sound}"))),
                             )
                             .child(
                                 div().w(px(180.)).flex_none().child(
-                                    big_button("go-live", "Go live", LIVE, LIVE_HOVER)
+                                    big_button("go-live", tr!("Go live", "Entrar ao vivo"), LIVE, LIVE_HOVER)
                                         .mt(px(0.))
                                         .on_click(cx.listener(|this, _, window, cx| this.go_live(window, cx))),
                                 ),
@@ -2867,8 +3104,8 @@ impl Shell {
             _ => false,
         };
         let shown = match &self.camera {
-            None => "Off".to_string(),
-            Some(c) if missing(self) => format!("{c} (not found)"),
+            None => tr!("Off", "Desligada").to_string(),
+            Some(c) if missing(self) => trf!("{c} (not found)", "{c} (não encontrada)"),
             Some(c) => c.clone(),
         };
         let open = self.camera_open;
@@ -2900,14 +3137,14 @@ impl Shell {
                     this.camera_open = !this.camera_open;
                     cx.notify();
                 }))
-                .tag("button", "camera-toggle", format!("Camera: {shown}")),
+                .tag("button", "camera-toggle", trf!("Camera: {shown}", "Câmera: {shown}")),
             &"camera-toggle".into(),
         );
         let list = open.then(|| {
             let mut rows: Vec<AnyElement> = vec![option_row(
                 "cam-off".into(),
-                "Off".into(),
-                "Only the screen.".into(),
+                tr!("Off", "Desligada").into(),
+                tr!("Only the screen.", "Só a tela.").into(),
                 self.camera.is_none(),
                 false,
             )
@@ -2918,7 +3155,7 @@ impl Shell {
             }))
             .into_any_element()];
             match &self.cameras {
-                None => rows.push(hint("Looking for cameras…").into_any_element()),
+                None => rows.push(hint(tr!("Looking for cameras…", "Procurando câmeras…")).into_any_element()),
                 Some(cams) => {
                     // A camera picked before that isn't plugged in now still shows, so it can be unpicked.
                     let mut names: Vec<String> = cams.iter().map(|c| c.name.clone()).collect();
@@ -2928,7 +3165,7 @@ impl Shell {
                     for (i, name) in names.into_iter().enumerate() {
                         let on = self.camera.as_ref() == Some(&name);
                         let gone = !cams.iter().any(|c| c.name == name);
-                        let detail = if gone { "Not found: plugged out?".to_string() } else { String::new() };
+                        let detail = if gone { tr!("Not found: plugged out?", "Não encontrada: desconectada?").to_string() } else { String::new() };
                         rows.push(
                             option_row(SharedString::from(format!("cam-{i}")), name.clone(), detail, on, false)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2940,7 +3177,7 @@ impl Shell {
                         );
                     }
                     if cams.is_empty() {
-                        rows.push(hint("No camera found.").into_any_element());
+                        rows.push(hint(tr!("No camera found.", "Nenhuma câmera encontrada.")).into_any_element());
                     }
                 }
             }
@@ -2955,9 +3192,9 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Camera"))
+                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(tr!("Camera", "Câmera")))
                     .children(open.then(|| {
-                        chip("cam-refresh".into(), "↻ Refresh", false).py(px(2.)).text_size(px(12.)).on_click(
+                        chip("cam-refresh".into(), tr!("↻ Refresh", "↻ Atualizar"), false).py(px(2.)).text_size(px(12.)).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.cameras = None;
                                 this.refresh_cameras(cx);
@@ -2968,7 +3205,10 @@ impl Shell {
             )
             .child(toggle)
             .children(list)
-            .child(hint("Sent in a corner of the screen; friends can hide it or move it."))
+            .child(hint(tr!(
+                "Sent in a corner of the screen; friends can hide it or move it.",
+                "Enviada em um canto da tela; os amigos podem escondê-la ou movê-la.",
+            )))
     }
 
     /// For "Device…": the camera-like devices (OBS Virtual Camera, capture cards), as chips.
@@ -2978,7 +3218,7 @@ impl Shell {
         }
         let mut chips: Vec<Stateful<Div>> = Vec::new();
         match &self.cameras {
-            None => chips.push(chip("dev-looking".into(), "Looking for devices…", false)),
+            None => chips.push(chip("dev-looking".into(), tr!("Looking for devices…", "Procurando dispositivos…"), false)),
             Some(cams) => {
                 for (i, c) in cams.iter().enumerate() {
                     let name = c.name.clone();
@@ -2992,9 +3232,9 @@ impl Shell {
                     )));
                 }
                 if cams.is_empty() {
-                    chips.push(chip("dev-none".into(), "No device found", false));
+                    chips.push(chip("dev-none".into(), tr!("No device found", "Nenhum dispositivo encontrado"), false));
                 }
-                chips.push(chip("dev-refresh".into(), "↻ Refresh", false).on_click(cx.listener(|this, _, _, cx| {
+                chips.push(chip("dev-refresh".into(), tr!("↻ Refresh", "↻ Atualizar"), false).on_click(cx.listener(|this, _, _, cx| {
                     this.cameras = None;
                     this.refresh_cameras(cx);
                     cx.notify();
@@ -3006,8 +3246,11 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(group_list("Send instead of the screen", chips))
-                .child(hint("OBS Virtual Camera, a capture card, NVIDIA Broadcast… Friends see it full size.")),
+                .child(group_list(tr!("Send instead of the screen", "Enviar no lugar da tela"), chips))
+                .child(hint(tr!(
+                    "OBS Virtual Camera, a capture card, NVIDIA Broadcast… Friends see it full size.",
+                    "OBS Virtual Camera, placa de captura, NVIDIA Broadcast… Os amigos veem em tamanho cheio.",
+                ))),
         )
     }
 
@@ -3021,7 +3264,7 @@ impl Shell {
                 let i = s.index;
                 // Same height for all; the width follows the screen's shape.
                 let w = (TILE_H * s.width as f32 / s.height.max(1) as f32).clamp(44., 120.);
-                let caption = format!("{}×{}{}", s.width, s.height, if s.primary { " · main" } else { "" });
+                let caption = format!("{}×{}{}", s.width, s.height, if s.primary { tr!(" · main", " · principal") } else { "" });
                 tiles.push(
                     capture_tile(format!("screen-{i}").into(), format!("{}", i + 1), caption, w, screen_on && self.monitor == i, self.thumbs.get(&format!("screen-{i}")).cloned())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -3035,7 +3278,7 @@ impl Shell {
                 );
             }
         } else {
-            tiles.push(capture_tile("screen-0".into(), "Screen", "the whole screen".into(), 96., screen_on, self.thumbs.get("screen-0").cloned()).on_click(
+            tiles.push(capture_tile("screen-0".into(), tr!("Screen", "Tela"), tr!("the whole screen", "a tela inteira").into(), 96., screen_on, self.thumbs.get("screen-0").cloned()).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.change_capture(|this| {
                         this.pick_window = false;
@@ -3048,7 +3291,7 @@ impl Shell {
         // The window tile shows the window picked, once there is one.
         let window_thumb = self.window_id.as_ref().filter(|_| self.pick_window).and_then(|id| self.thumbs.get(id).cloned());
         if has_windows {
-            tiles.push(capture_tile("capture-window".into(), "Window", "one app".into(), 96., self.pick_window, window_thumb).on_click(
+            tiles.push(capture_tile("capture-window".into(), tr!("Window", "Janela"), tr!("one app", "um app").into(), 96., self.pick_window, window_thumb).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.change_capture(|this| {
                         this.pick_window = true;
@@ -3060,7 +3303,7 @@ impl Shell {
                 }),
             ));
         }
-        tiles.push(capture_tile("capture-device".into(), "Device", "OBS, capture card".into(), 96., self.pick_device, None).on_click(
+        tiles.push(capture_tile("capture-device".into(), tr!("Device", "Dispositivo"), tr!("OBS, capture card", "OBS, placa de captura").into(), 96., self.pick_device, None).on_click(
             cx.listener(|this, _, _, cx| {
                 this.pick_device = true;
                 this.pick_window = false;
@@ -3073,7 +3316,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Share"))
+                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(tr!("Share", "Compartilhar")))
                 .child(div().flex().flex_wrap().items_end().gap(px(10.)).children(tiles))
         })
     }
@@ -3121,8 +3364,8 @@ impl Shell {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Pick a window"))
-                        .child(chip("refresh-windows".into(), "↻ Refresh", false).on_click(cx.listener(
+                        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(tr!("Pick a window", "Escolha uma janela")))
+                        .child(chip("refresh-windows".into(), tr!("↻ Refresh", "↻ Atualizar"), false).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.refresh_windows();
                                 this.watch_thumbs(cx);
@@ -3133,9 +3376,9 @@ impl Shell {
                 .child(div().flex().flex_col().gap(px(4.)).children(rows))
                 .children(many.then(|| {
                     let label = if self.show_all_windows {
-                        "Show fewer".to_string()
+                        tr!("Show fewer", "Mostrar menos").to_string()
                     } else {
-                        format!("Show all {} windows ({hidden} more)", self.windows.len())
+                        trf!("Show all {} windows ({hidden} more)", "Mostrar todas as {} janelas (mais {hidden})", self.windows.len())
                     };
                     div().flex().child(chip("windows-more".into(), label, false).on_click(cx.listener(
                         |this, _, _, cx| {
@@ -3144,7 +3387,10 @@ impl Shell {
                         },
                     )))
                 }))
-                .children(empty.then(|| hint("No windows found. Open the game, then press Refresh."))),
+                .children(empty.then(|| hint(tr!(
+                    "No windows found. Open the game, then press Refresh.",
+                    "Nenhuma janela encontrada. Abra o jogo e aperte Atualizar.",
+                )))),
         )
     }
 
@@ -3182,13 +3428,13 @@ impl Shell {
         if supported {
             let detail = if custom {
                 match self.sound.mode {
-                    SoundMode::Only => format!("Only: {}", name_list(&self.sound.only)),
-                    _ => format!("Everything except: {}", name_list(&self.sound.except)),
+                    SoundMode::Only => trf!("Only: {}", "Só: {}", name_list(&self.sound.only)),
+                    _ => trf!("Everything except: {}", "Tudo, menos: {}", name_list(&self.sound.except)),
                 }
             } else {
-                "Pick which apps friends hear.".to_string()
+                tr!("Pick which apps friends hear.", "Escolha quais apps os amigos ouvem.").to_string()
             };
-            rows.push(option_row("sound-custom".into(), "Choose apps…".to_string(), detail, custom, false).on_click(
+            rows.push(option_row("sound-custom".into(), tr!("Choose apps…", "Escolher apps…").to_string(), detail, custom, false).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.sound_custom = true;
                     this.sound_follows = false;
@@ -3207,7 +3453,7 @@ impl Shell {
         }
         let custom_panel = (supported && custom).then(|| {
             let mode = self.sound.mode;
-            let toggle = [("except", "Everything except…", SoundMode::Except), ("only", "Only…", SoundMode::Only)].map(
+            let toggle = [("except", tr!("Everything except…", "Tudo, menos…"), SoundMode::Except), ("only", tr!("Only…", "Só…"), SoundMode::Only)].map(
                 |(id, label, m)| {
                     chip(SharedString::from(format!("sound-mode-{id}")), label, mode == m).on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -3231,7 +3477,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Sound"))
+            .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(tr!("Sound", "Som")))
             .child(div().flex().flex_col().gap(px(4.)).children(rows))
             .children(custom_panel)
     }
@@ -3245,7 +3491,7 @@ impl Shell {
             .into_iter()
             .map(|(exe, on_mic)| {
                 let on = self.is_voice(&exe);
-                let mic_note = if on_mic && !is_voice_app(&exe) { " · on the mic" } else { "" };
+                let mic_note = if on_mic && !is_voice_app(&exe) { tr!(" · on the mic", " · no microfone") } else { "" };
                 let label = format!("{}{}{}", if on { "✓ " } else { "" }, app_name(&exe), mic_note);
                 chip(SharedString::from(format!("voice-{}", exe.to_ascii_lowercase())), label, on).on_click(
                     cx.listener(move |this, _, _, cx| {
@@ -3268,9 +3514,16 @@ impl Shell {
             })
             .collect();
         let help = if any_mic {
-            "Ticked apps stay out. \"On the mic\" apps are recording your microphone now: tick one if it's a call."
+            tr!(
+                "Ticked apps stay out. \"On the mic\" apps are recording your microphone now: tick one if it's a call.",
+                "Os apps marcados ficam de fora. Os \"no microfone\" estão gravando seu microfone agora: marque se for \
+                 uma chamada.",
+            )
         } else {
-            "Ticked apps stay out. Untick one to let friends hear it."
+            tr!(
+                "Ticked apps stay out. Untick one to let friends hear it.",
+                "Os apps marcados ficam de fora. Desmarque um para os amigos ouvirem.",
+            )
         };
         div()
             .ml(px(28.))
@@ -3333,16 +3586,22 @@ impl Shell {
                 }))
             })
             .collect();
-        chips.push(chip("apps-refresh".into(), "↻ Refresh", false).on_click(cx.listener(|this, _, _, cx| {
+        chips.push(chip("apps-refresh".into(), tr!("↻ Refresh", "↻ Atualizar"), false).on_click(cx.listener(|this, _, _, cx| {
             this.apps = crate::audio::sound_apps();
             this.refresh_windows();
             cx.notify();
         })));
         let explain = match mode {
-            SoundMode::Except => "Friends hear everything but the apps you pick, including apps that start later.",
-            _ => "Friends hear only the apps you pick, even if they start after you go live.",
+            SoundMode::Except => tr!(
+                "Friends hear everything but the apps you pick, including apps that start later.",
+                "Os amigos ouvem tudo, menos os apps que você escolher, inclusive apps abertos depois.",
+            ),
+            _ => tr!(
+                "Friends hear only the apps you pick, even if they start after you go live.",
+                "Os amigos ouvem só os apps que você escolher, mesmo os abertos depois de entrar ao vivo.",
+            ),
         };
-        let explain = if any_playing { format!("{explain} ♪ = playing now.") } else { explain.to_string() };
+        let explain = if any_playing { trf!("{explain} ♪ = playing now.", "{explain} ♪ = tocando agora.") } else { explain.to_string() };
         Some(
             div()
                 .flex()
@@ -3363,21 +3622,21 @@ impl Shell {
         let friends = l.viewers.saturating_sub(l.preview.is_some() as usize);
         let connected = l.server.is_some();
         let title = match friends {
-            _ if !connected => "Going live… — shoulder".to_string(),
-            1 if l.paused => "⏸ Paused · 1 watching — shoulder".to_string(),
-            n if l.paused => format!("⏸ Paused · {n} watching — shoulder"),
-            1 => "● Live · 1 watching — shoulder".to_string(),
-            n => format!("● Live · {n} watching — shoulder"),
+            _ if !connected => tr!("Going live… — shoulder", "Entrando ao vivo… — shoulder").to_string(),
+            1 if l.paused => tr!("⏸ Paused · 1 watching — shoulder", "⏸ Pausado · 1 assistindo — shoulder").to_string(),
+            n if l.paused => trf!("⏸ Paused · {n} watching — shoulder", "⏸ Pausado · {n} assistindo — shoulder"),
+            1 => tr!("● Live · 1 watching — shoulder", "● Ao vivo · 1 assistindo — shoulder").to_string(),
+            n => trf!("● Live · {n} watching — shoulder", "● Ao vivo · {n} assistindo — shoulder"),
         };
         window.set_window_title(&title);
 
         // ---- The status bar: the state, for how long, and the controls ----
         let (state, state_bg, state_fg) = if !connected {
-            ("CONNECTING", 0x2a2a32, MUTED)
+            (tr!("CONNECTING", "CONECTANDO"), 0x2a2a32, MUTED)
         } else if l.paused {
-            ("PAUSED", 0x3a2a12, WARN)
+            (tr!("PAUSED", "PAUSADO"), 0x3a2a12, WARN)
         } else {
-            ("LIVE", LIVE, 0xffffff)
+            (tr!("LIVE", "AO VIVO"), LIVE, 0xffffff)
         };
         let badge = div()
             .flex()
@@ -3395,35 +3654,38 @@ impl Shell {
             .child(state)
             .tag("text", "live-state", state);
         let headline = if !connected {
-            "Going live…".to_string()
+            tr!("Going live…", "Entrando ao vivo…").to_string()
         } else if l.paused {
-            "Paused".to_string()
+            tr!("Paused", "Pausado").to_string()
         } else {
-            format!("You're live as {}", l.nick)
+            trf!("You're live as {}", "Você está ao vivo como {}", l.nick)
         };
         let subline = match l.live_since {
-            Some(t) => format!("Sharing {} · {}", l.sharing, clock(t.elapsed())),
+            Some(t) => trf!("Sharing {} · {}", "Compartilhando {} · {}", l.sharing, clock(t.elapsed())),
             None if l.started.elapsed() > Duration::from_secs(3) => {
-                "Connecting and starting the capture. On Linux/Wayland, pick the screen in the dialog.".to_string()
+                tr!(
+                    "Connecting and starting the capture. On Linux/Wayland, pick the screen in the dialog.",
+                    "Conectando e iniciando a captura. No Linux/Wayland, escolha a tela na janela que abrir.",
+                ).to_string()
             }
-            None => "Connecting to the server…".to_string(),
+            None => tr!("Connecting to the server…", "Conectando ao servidor…").to_string(),
         };
         let pause = {
             let (icon, label, tone) =
-                if l.paused { ("icons/play.svg", "Resume", TONE_WARN) } else { ("icons/pause.svg", "Pause", TONE_PLAIN) };
+                if l.paused { ("icons/play.svg", tr!("Resume", "Retomar"), TONE_WARN) } else { ("icons/pause.svg", tr!("Pause", "Pausar"), TONE_PLAIN) };
             live_button("pause", icon, label, "P", tone)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_pause(&TogglePause, window, cx)))
         };
         let camera = l.has_cam.then(|| {
             let (icon, label, tone) = if l.cam_on {
-                ("icons/camera.svg", "Camera on", TONE_ON)
+                ("icons/camera.svg", tr!("Camera on", "Câmera ligada"), TONE_ON)
             } else {
-                ("icons/camera-off.svg", "Camera off", TONE_PLAIN)
+                ("icons/camera-off.svg", tr!("Camera off", "Câmera desligada"), TONE_PLAIN)
             };
             live_button("camera", icon, label, "C", tone)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(&ToggleCamera, window, cx)))
         });
-        let stop = live_button("stop", "icons/stop.svg", "Stop", "", TONE_STOP)
+        let stop = live_button("stop", "icons/stop.svg", tr!("Stop", "Parar"), "", TONE_STOP)
             .on_click(cx.listener(|this, _, window, cx| this.stop_live(window, cx)));
         let status = div()
             .w_full()
@@ -3468,34 +3730,44 @@ impl Shell {
             .restarted
             .as_ref()
             .filter(|(t, _)| t.elapsed() < Duration::from_secs(10))
-            .map(|(_, why)| format!("The screen capture was interrupted and restarted ({why})."));
+            .map(|(_, why)| trf!(
+                "The screen capture was interrupted and restarted ({why}).",
+                "A captura da tela foi interrompida e reiniciada ({why})."));
         let mut banners: Vec<Div> = Vec::new();
         if l.paused {
             banners.push(banner(
-                "Friends see a frozen picture and hear nothing until you resume (P).".into(),
+                tr!(
+                    "Friends see a frozen picture and hear nothing until you resume (P).",
+                    "Os amigos veem a imagem parada e não ouvem nada até você retomar (P).",
+                ).into(),
                 true,
             ));
         }
         if slow {
             banners.push(banner(
-                "Your upload can't keep up: friends may see skips until the bitrate comes down.".into(),
+                tr!(
+                    "Your upload can't keep up: friends may see skips until the bitrate comes down.",
+                    "Seu upload não está dando conta: os amigos podem ver saltos até o bitrate baixar.",
+                ).into(),
                 true,
             ));
         }
         if let Some(port) = l.lan_only_port.filter(|_| connected) {
             banners.push(banner(
-                format!(
+                trf!(
                     "This PC is the server, reachable on your local network only. For friends elsewhere, \
-                     forward UDP port {port} on your router, or use a server."
+                     forward UDP port {port} on your router, or use a server.",
+                    "Este PC é o servidor, acessível só na sua rede local. Para amigos de fora, redirecione a porta \
+                     UDP {port} no roteador, ou use um servidor."
                 ),
                 true,
             ));
         }
         if let Some(Err(e)) = &l.audio {
-            banners.push(banner(format!("No sound: {e}"), true));
+            banners.push(banner(trf!("No sound: {e}", "Sem som: {e}"), true));
         }
         if let Some(Err(e)) = &l.cam_status {
-            banners.push(banner(format!("Camera off: {e}"), true));
+            banners.push(banner(trf!("Camera off: {e}", "Câmera desligada: {e}"), true));
         }
         banners.extend(restarted.map(|s| banner(s, false)));
         banners.extend(l.bitrate_note.clone().map(|s| banner(s, false)));
@@ -3503,22 +3775,34 @@ impl Shell {
 
         // ---- Left: inviting friends, and who came ----
         let invite = match &l.server {
-            None => live_card("Getting ready".into(), None).child(hint(
-                "Friends can join as soon as the server accepts you. This usually takes a second or two.",
+            None => live_card(tr!("Getting ready", "Preparando").into(), None).child(hint(
+                tr!(
+                    "Friends can join as soon as the server accepts you. This usually takes a second or two.",
+                    "Os amigos podem entrar assim que o servidor te aceitar. Costuma levar um ou dois segundos.",
+                ),
             )),
             Some(server) => {
-                let mut c = live_card("Invite friends".into(), None);
+                let mut c = live_card(tr!("Invite friends", "Convidar amigos").into(), None);
                 if let Some(link) = l.share_web.clone().or_else(|| l.share_app.clone()) {
                     let copied = l.copied_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                     let note = if l.share_web.as_deref().is_some_and(|w| w.ends_with("&tls=ca")) {
-                        "Opens in the app if they have it, otherwise in their browser."
+                        tr!(
+                            "Opens in the app if they have it, otherwise in their browser.",
+                            "Abre no app, se a pessoa tiver; senão, no navegador.",
+                        )
                     } else if l.share_web.is_some() {
-                        "Opens in the app if they have it, otherwise in their browser. It works for about a week."
+                        tr!(
+                            "Opens in the app if they have it, otherwise in their browser. It works for about a week.",
+                            "Abre no app, se a pessoa tiver; senão, no navegador. Funciona por cerca de uma semana.",
+                        )
                     } else {
-                        "Only for friends who have the app: this server is too old to take browsers."
+                        tr!(
+                            "Only for friends who have the app: this server is too old to take browsers.",
+                            "Só para amigos que têm o app: este servidor é antigo demais para aceitar navegadores.",
+                        )
                     };
                     let (icon, label) =
-                        if copied { ("icons/check.svg", "Copied") } else { ("icons/link.svg", "Copy link") };
+                        if copied { ("icons/check.svg", tr!("Copied", "Copiado")) } else { ("icons/link.svg", tr!("Copy link", "Copiar link")) };
                     c = c
                         .child(
                             div()
@@ -3567,7 +3851,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("Or, in the app, they type"))
+                        .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(tr!("Or, in the app, they type", "Ou, no app, eles digitam")))
                         .child(
                             div()
                                 .text_size(px(28.))
@@ -3581,13 +3865,13 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(detail_row("Server", format!("{server}  (first time only)")))
+                        .child(detail_row(tr!("Server", "Servidor"), trf!("{server}  (first time only)", "{server}  (só na primeira vez)")))
                         .child(detail_row(
-                            "Password",
+                            tr!("Password", "Senha"),
                             if l.protected {
-                                "the one you set · end-to-end encrypted".to_string()
+                                tr!("the one you set · end-to-end encrypted", "a que você definiu · criptografia de ponta a ponta").to_string()
                             } else {
-                                "none".to_string()
+                                tr!("none", "nenhuma").to_string()
                             },
                         )),
                 )
@@ -3596,7 +3880,7 @@ impl Shell {
         let left_notice = l
             .viewer_notice
             .as_ref()
-            .filter(|(t, msg)| t.elapsed() < Duration::from_secs(8) && msg.ends_with(" left"))
+            .filter(|(t, msg)| t.elapsed() < Duration::from_secs(8) && msg.ends_with(tr!(" left", " saiu")))
             .map(|(_, msg)| msg.clone());
         let watching = connected.then(|| {
             let lagging = |n: &str| l.lagging.get(n).is_some_and(|t| t.elapsed() < Duration::from_secs(15));
@@ -3608,7 +3892,7 @@ impl Shell {
                 .text_size(px(12.))
                 .text_color(rgb(if friends > 0 { TEXT } else { MUTED }))
                 .child(format!("{friends}"))
-                .tag("text", "", format!("{friends} watching"));
+                .tag("text", "", trf!("{friends} watching", "{friends} assistindo"));
             let mut rows: Vec<Div> = l
                 .watchers
                 .iter()
@@ -3616,7 +3900,7 @@ impl Shell {
                     let new = joined.elapsed() < Duration::from_secs(8);
                     let slow = lagging(nick);
                     let (side, side_color) = if slow {
-                        ("slow connection".to_string(), WARN)
+                        (tr!("slow connection", "conexão lenta").to_string(), WARN)
                     } else {
                         (since(joined.elapsed()), FAINT)
                     };
@@ -3650,15 +3934,15 @@ impl Shell {
                                 .children(slow.then(|| div().size(px(7.)).rounded_full().bg(rgb(WARN))))
                                 .child(side),
                         )
-                        .tag("text", "", if slow { format!("{nick} (slow connection)") } else { nick.clone() })
+                        .tag("text", "", if slow { trf!("{nick} (slow connection)", "{nick} (conexão lenta)") } else { nick.clone() })
                 })
                 .collect();
             // Friends who were there before we knew their names (after a reconnect).
             let unnamed = friends.saturating_sub(l.watchers.len());
             if unnamed > 0 {
-                rows.push(div().px(px(8.)).child(hint(format!("+{unnamed} more"))));
+                rows.push(div().px(px(8.)).child(hint(trf!("+{unnamed} more", "+{unnamed}"))));
             }
-            let card = live_card("Watching".into(), Some(count.into_any_element()));
+            let card = live_card(tr!("Watching", "Assistindo").into(), Some(count.into_any_element()));
             let card = if rows.is_empty() {
                 card.child(
                     div()
@@ -3667,8 +3951,11 @@ impl Shell {
                         .flex_col()
                         .items_center()
                         .gap(px(4.))
-                        .child(div().text_size(px(14.)).text_color(rgb(MUTED)).child("No one yet"))
-                        .child(hint("Send them the link: they show up here as they join.")),
+                        .child(div().text_size(px(14.)).text_color(rgb(MUTED)).child(tr!("No one yet", "Ninguém ainda")))
+                        .child(hint(tr!(
+                            "Send them the link: they show up here as they join.",
+                            "Envie o link: os amigos aparecem aqui conforme entram.",
+                        ))),
                 )
             } else {
                 card.child(div().flex().flex_col().gap(px(2.)).mx(px(-8.)).children(rows))
@@ -3693,17 +3980,18 @@ impl Shell {
                 .text_size(px(13.))
                 .text_color(rgb(FAINT));
             let screen = match &l.preview {
-                None => screen.child("See what your friends see").child(
-                    live_button("preview", "icons/fullscreen.svg", "Show preview", "", TONE_PLAIN)
+                None => screen.child(tr!("See what your friends see", "Veja o que seus amigos veem")).child(
+                    live_button("preview", "icons/fullscreen.svg", tr!("Show preview", "Mostrar prévia"), "", TONE_PLAIN)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
                 ),
                 Some(p) => {
                     let screen = screen.relative().child(view_meter(p.watch.shared.clone()));
                     let screen = match &p.picture.image {
                         Some(i) => screen.child(fit_picture(i.clone())),
-                        None => screen.child("Starting the preview…"),
+                        None => screen.child(tr!("Starting the preview…", "Iniciando a prévia…")),
                     };
-                    screen.children(p.cam.showing(&p.watch.shared).map(|(i, aspect)| {
+                    let resuming = p.resuming.as_ref().is_some_and(Resuming::showing);
+                    screen.children(resuming.then(|| resuming_note(8.))).children(p.cam.showing(&p.watch.shared).map(|(i, aspect)| {
                         let w = 110.;
                         div()
                             .absolute()
@@ -3718,54 +4006,67 @@ impl Shell {
                 }
             };
             let hide = l.preview.is_some().then(|| {
-                chip("preview-hide".into(), "Hide", false)
+                chip("preview-hide".into(), tr!("Hide", "Esconder"), false)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
                     .into_any_element()
             });
-            live_card("Preview".into(), hide)
+            live_card(tr!("Preview", "Prévia").into(), hide)
                 .child(screen)
-                .child(hint("Your own stream, through the server. It counts as one more viewer."))
+                .child(hint(tr!(
+                    "Your own stream, through the server. It counts as one more viewer.",
+                    "Sua própria transmissão, passando pelo servidor. Conta como mais um espectador.",
+                )))
         };
-        let fps_tile = live_stat("fps sent", if l.fps > 0.0 { format!("{:.0}", l.fps) } else { "–".into() }, None);
+        let fps_tile = live_stat(tr!("fps sent", "fps enviados"), if l.fps > 0.0 { format!("{:.0}", l.fps) } else { "–".into() }, None);
         let mbps_tile = live_stat(
-            "Mbps up",
+            tr!("Mbps up", "Mbps de upload"),
             if l.mbps > 0.0 { format!("{:.1}", l.mbps) } else { "–".into() },
             (l.mbps_history.len() >= 2).then(|| sparkline(&l.mbps_history)),
         );
-        let video = l.encoder.clone().unwrap_or_else(|| "starting…".into());
+        let video = l.encoder.clone().unwrap_or_else(|| tr!("starting…", "iniciando…").into());
         let sound = match &l.audio {
             Some(Ok(name)) => name.clone(),
-            Some(Err(_)) => "none (see above)".into(),
-            None if self.sound.mode == SoundMode::Off => "off".into(),
-            None => "starting…".into(),
+            Some(Err(_)) => tr!("none (see above)", "nenhum (veja acima)").into(),
+            None if self.sound.mode == SoundMode::Off => tr!("off", "desligado").into(),
+            None => tr!("starting…", "iniciando…").into(),
         };
         let cam = l.has_cam.then(|| match (&l.cam_status, l.cam_on) {
-            (Some(Err(_)), _) => "off (see above)".to_string(),
-            (_, false) => "off · C turns it on".to_string(),
+            (Some(Err(_)), _) => tr!("off (see above)", "desligada (veja acima)").to_string(),
+            (_, false) => tr!("off · C turns it on", "desligada · C liga").to_string(),
             (Some(Ok(name)), true) => name.clone(),
-            (None, true) => "starting…".to_string(),
+            (None, true) => tr!("starting…", "iniciando…").to_string(),
         });
-        let stream = live_card("Stream".into(), None)
+        let stream = live_card(tr!("Stream", "Transmissão").into(), None)
             .child(div().flex().gap(px(10.)).child(fps_tile).child(mbps_tile))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(detail_row("Sharing", l.sharing.clone()))
-                    .child(detail_row("Video", video))
-                    .child(detail_row("Sound", sound))
-                    .children(cam.map(|c| detail_row("Camera", c))),
+                    .child(detail_row(tr!("Sharing", "Enviando"), l.sharing.clone()))
+                    .child(detail_row(tr!("Video", "Vídeo"), video))
+                    .child(detail_row(tr!("Sound", "Som"), sound))
+                    .children(cam.map(|c| detail_row(tr!("Camera", "Câmera"), c))),
             );
 
         #[cfg(windows)]
         let pause_hint = if self.pause_hotkey {
-            "You can minimize this window, or hide it to the tray, and play: P here (or Ctrl+Shift+P anywhere) pauses. Closing the window stops the stream."
+            tr!(
+                "You can minimize this window, or hide it to the tray, and play: P here (or Ctrl+Shift+P anywhere) pauses. Closing the window stops the stream.",
+                "Você pode minimizar esta janela, ou escondê-la na bandeja, e jogar: P aqui (ou Ctrl+Shift+P em qualquer lugar) pausa. \
+                 Fechar a janela encerra a transmissão.",
+            )
         } else {
-            "You can minimize this window, or hide it to the tray, and play: P here pauses. Closing the window stops the stream."
+            tr!(
+                "You can minimize this window, or hide it to the tray, and play: P here pauses. Closing the window stops the stream.",
+                "Você pode minimizar esta janela, ou escondê-la na bandeja, e jogar: P aqui pausa. Fechar a janela encerra a transmissão.",
+            )
         };
         #[cfg(not(windows))]
-        let pause_hint = "You can minimize this window and play: P here pauses. Closing the window stops the stream.";
+        let pause_hint = tr!(
+            "You can minimize this window and play: P here pauses. Closing the window stops the stream.",
+            "Você pode minimizar esta janela e jogar: P aqui pausa. Fechar a janela encerra a transmissão.",
+        );
 
         let page = div()
             .w_full()
@@ -3812,14 +4113,16 @@ impl Shell {
         }
         let state = w.watch.shared.state();
         let status: Option<String> = match &state {
-            State::Connecting => Some("Connecting…".into()),
-            State::Waiting => Some(format!("{} isn't live yet. This starts by itself when they are.", w.nick)),
+            State::Connecting => Some(tr!("Connecting…", "Conectando…").into()),
+            State::Waiting => Some(trf!(
+                "{} isn't live yet. This starts by itself when they are.",
+                "{} ainda não está ao vivo. Começa sozinho quando entrar.", w.nick)),
             State::Live if w.picture.image.is_none() => Some(match w.watch.shared.problem() {
                 Some(p) => p,
-                None => format!("{} is live. Waiting for the picture…", w.nick),
+                None => trf!("{} is live. Waiting for the picture…", "{} está ao vivo. Aguardando a imagem…", w.nick),
             }),
             State::Live => None,
-            State::Trouble(e) => Some(format!("{e}. Retrying…")),
+            State::Trouble(e) => Some(trf!("{e}. Retrying…", "{e}. Tentando de novo…")),
             State::NeedPassword | State::WrongPassword => None,
         };
         let title = if state == State::Live && w.fps >= 0.5 {
@@ -3849,19 +4152,20 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(5.))
-                .child(kv("Delay", format!("~{delay_ms} ms")))
+                .child(kv(tr!("Delay", "Atraso"), format!("~{delay_ms} ms")))
                 .child(
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(FAINT))
-                        .child(format!("ping {} ms · buffer {} ms · decode {} ms", w.rtt_ms, w.jitter_ms, w.decode_ms)),
+                        .child(trf!("ping {} ms · buffer {} ms · decode {} ms", "ping {} ms · buffer {} ms · decodificação {} ms", w.rtt_ms, w.jitter_ms, w.decode_ms)),
                 )
-                .child(kv("Dropped frames", dropped))
+                .child(kv(tr!("Dropped frames", "Quadros perdidos"), dropped))
                 .child(kv("Bitrate", format!("{:.1} Mbps", w.mbps)))
                 .child(kv("FPS", if w.fps > 0.0 { format!("{:.0}", w.fps) } else { "–".into() }))
-                .child(kv("Resolution", res))
-                .children(w.watch.shared.decoder().map(|d| kv("Video", d)))
+                .child(kv(tr!("Resolution", "Resolução"), res))
+                .children(w.watch.shared.decoder().map(|d| kv(tr!("Video", "Vídeo"), d)))
         });
+        let resuming = status.is_none() && w.resuming.as_ref().is_some_and(Resuming::showing);
         let nick = w.nick.clone();
         let image = w.picture.image.clone();
         let shared = w.watch.shared.clone();
@@ -3894,7 +4198,7 @@ impl Shell {
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.move_camera(cx)))
-                .tag("button", "cam", "Host's camera (click to move it)")
+                .tag("button", "cam", tr!("Host's camera (click to move it)", "Câmera de quem transmite (clique para mover)"))
                 .child(img(i).size_full().object_fit(ObjectFit::Cover));
             match self.cam_corner {
                 1 => b.left(margin).bottom(bottom),
@@ -3970,10 +4274,12 @@ impl Shell {
                             .items_center()
                             .gap(px(8.))
                             .child(div().text_size(px(18.)).child(s.clone()).tag("text", "", s))
-                            .child(div().text_size(px(13.)).text_color(rgb(0x8a8a96)).child("Esc to go back")),
+                            .child(div().text_size(px(13.)).text_color(rgb(0x8a8a96)).child(tr!("Esc to go back", "Esc para voltar"))),
                     )
             }))
             .children(cam_box)
+            // Clear of the title bar, which is over the picture.
+            .children(resuming.then(|| resuming_note(TITLEBAR + 14.)))
             .children(stats_panel)
             .children(controls)
     }
@@ -4032,7 +4338,7 @@ impl Shell {
                     icon_button(
                         "mute",
                         if self.muted { "icons/muted.svg" } else { "icons/sound.svg" },
-                        if self.muted { "Unmute · M" } else { "Mute · M" },
+                        if self.muted { tr!("Unmute · M", "Ativar som · M") } else { tr!("Mute · M", "Silenciar · M") },
                         self.muted,
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(&ToggleMute, window, cx))),
@@ -4049,11 +4355,11 @@ impl Shell {
                         .w(px(44.))
                         .text_size(px(13.))
                         .text_color(rgb(MUTED))
-                        .child(if self.muted { "muted".to_string() } else { format!("{:.0}%", self.volume * 100.0) }),
+                        .child(if self.muted { tr!("muted", "mudo").to_string() } else { format!("{:.0}%", self.volume * 100.0) }),
                 )
                 .into_any_element()
         } else {
-            div().text_size(px(13.)).text_color(rgb(FAINT)).child("No sound").into_any_element()
+            div().text_size(px(13.)).text_color(rgb(FAINT)).child(tr!("No sound", "Sem som")).into_any_element()
         };
         div()
             .id("controls")
@@ -4078,7 +4384,7 @@ impl Shell {
                 }
             }))
             .child(
-                icon_button("back", "icons/back.svg", "Back · Esc", false)
+                icon_button("back", "icons/back.svg", tr!("Back · Esc", "Voltar · Esc"), false)
                     .on_click(cx.listener(|this, _, window, cx| this.back(&Back, window, cx))),
             )
             .child(
@@ -4092,28 +4398,41 @@ impl Shell {
             .child(sound)
             .children(has_cam.then(|| {
                 let (icon, tip) = if self.cam_hidden {
-                    ("icons/camera-off.svg", "Show the host's camera · C")
+                    ("icons/camera-off.svg", tr!("Show the host's camera · C", "Mostrar a câmera de quem transmite · C"))
                 } else {
-                    ("icons/camera.svg", "Hide the host's camera · C")
+                    ("icons/camera.svg", tr!("Hide the host's camera · C", "Esconder a câmera de quem transmite · C"))
                 };
                 icon_button("camera", icon, tip, false)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(&ToggleCamera, window, cx)))
             }))
             .child(
-                icon_button("stats", "icons/stats.svg", "Stats · I", self.show_stats)
+                icon_button("stats", "icons/stats.svg", tr!("Stats · I", "Estatísticas · I"), self.show_stats)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_stats(&ToggleStats, window, cx))),
             )
             .child(
                 icon_button(
                     "fullscreen",
                     if fullscreen { "icons/windowed.svg" } else { "icons/fullscreen.svg" },
-                    if fullscreen { "Exit fullscreen · F" } else { "Fullscreen · F" },
+                    if fullscreen { tr!("Exit fullscreen · F", "Sair da tela cheia · F") } else { tr!("Fullscreen · F", "Tela cheia · F") },
                     false,
                 )
                 .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen())),
             )
             .child(pin_box(self.bars_pinned).on_click(cx.listener(|this, _, _, cx| this.toggle_bars_pinned(cx))))
     }
+}
+
+/// What the empty text fields say: friend's name, their password, your name,
+/// server, stream password, server password.
+fn placeholders() -> [&'static str; 6] {
+    [
+        tr!("e.g. ivens, or a link they sent", "ex.: ivens, ou um link que te enviaram"),
+        tr!("only if they set one", "só se a pessoa definiu uma"),
+        tr!("what friends type to watch you", "o que os amigos digitam para te assistir"),
+        tr!("e.g. play.example.com:4433", "ex.: play.example.com:4433"),
+        tr!("optional", "opcional"),
+        tr!("only to stream, if the server has one", "só para transmitir, se o servidor tiver uma"),
+    ]
 }
 
 /// One of the Host tab's sound choices.
@@ -4186,9 +4505,9 @@ fn app_name(exe: &str) -> String {
 fn name_list(exes: &[String]) -> String {
     let names: Vec<String> = exes.iter().map(|e| app_name(e)).collect();
     match names.len() {
-        0 => "none picked".into(),
+        0 => tr!("none picked", "nenhum escolhido").into(),
         1..=3 => names.join(", "),
-        n => format!("{} and {} more", names[..3].join(", "), n - 3),
+        n => trf!("{} and {} more", "{} e mais {}", names[..3].join(", "), n - 3),
     }
 }
 
@@ -4353,7 +4672,7 @@ fn option_row_with(
                 .bg(rgba((ACCENT << 8) | 0x30))
                 .text_size(px(11.))
                 .text_color(rgb(ACCENT_HOVER))
-                .child("Suggested")
+                .child(tr!("Suggested", "Sugerido"))
         }))
         .tag("chip", id.clone(), said);
     keyboard(el, &id)
@@ -4384,7 +4703,10 @@ fn icon_button(id: &'static str, icon: &'static str, tip: &'static str, on: bool
 
 /// "Keep visible": the bars stop hiding while watching.
 fn pin_box(on: bool) -> Stateful<Div> {
-    let tip = "Keep the title bar and these controls visible";
+    let tip = tr!(
+        "Keep the title bar and these controls visible",
+        "Manter a barra de título e estes controles visíveis",
+    );
     let el = div()
         .id("pin-bars")
         .flex()
@@ -4412,9 +4734,9 @@ fn pin_box(on: bool) -> Stateful<Div> {
                 .when(on, |d| d.bg(rgb(ACCENT)))
                 .children(on.then(|| svg().path("icons/check.svg").size(px(12.)).text_color(rgb(TEXT)))),
         )
-        .child("Keep visible")
+        .child(tr!("Keep visible", "Manter visível"))
         .tooltip(tooltip(tip))
-        .tag("checkbox", "pin-bars", if on { "Keep visible (on)" } else { "Keep visible (off)" });
+        .tag("checkbox", "pin-bars", if on { tr!("Keep visible (on)", "Manter visível (ligado)") } else { tr!("Keep visible (off)", "Manter visível (desligado)") });
     keyboard(el, &SharedString::from("pin-bars"))
 }
 
@@ -4440,8 +4762,23 @@ impl Render for Tip {
     }
 }
 
-/// Fills its parent without drawing anything, and tells the decoder how many
-/// device pixels the picture gets, so it can send smaller frames to a small view.
+/// Over the last picture, `top` below its edge: why it stands still for a moment.
+fn resuming_note(top: f32) -> Div {
+    div().absolute().top(px(top)).left_0().w_full().flex().justify_center().child(
+        div()
+            .px(px(16.))
+            .py(px(9.))
+            .rounded(px(10.))
+            .bg(gpui::rgba(0x0e0e12eb))
+            .border_1()
+            .border_color(rgb(0x2c2c34))
+            .text_size(px(14.))
+            .text_color(rgb(TEXT))
+            .child(resuming_text())
+            .tag("text", "resuming", resuming_text()),
+    )
+}
+
 /// A picture shrunk to fit its parent (which must be `relative`), with black
 /// bars where the shapes differ. Absolute, so its box is the parent's: in the
 /// flow `img` sizes its box by the picture's aspect ratio, so in a window
@@ -4451,6 +4788,8 @@ fn fit_picture(i: Arc<RenderImage>) -> gpui::Img {
     img(i).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain)
 }
 
+/// Fills its parent without drawing anything, and tells the decoder how many
+/// device pixels the picture gets, so it can send smaller frames to a small view.
 fn view_meter(shared: Arc<Shared>) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
@@ -4722,7 +5061,7 @@ fn clock(d: Duration) -> String {
 fn since(d: Duration) -> String {
     let m = d.as_secs() / 60;
     match m {
-        0 => "just joined".into(),
+        0 => tr!("just joined", "acabou de entrar").into(),
         1..=59 => format!("{m} min"),
         _ => format!("{} h {} min", m / 60, m % 60),
     }
@@ -5206,5 +5545,21 @@ mod tests {
         assert_eq!(stale.len(), 1);
         assert!(Arc::ptr_eq(&stale[0], &drawn));
         assert!(p.stale.is_empty());
+    }
+
+    #[test]
+    fn resuming_waits_for_a_new_picture() {
+        let since = Instant::now().checked_sub(RESUMING_MIN * 2).unwrap();
+        let mut r = Resuming { since, live: false };
+        assert!(r.showing());
+        // One from before the pause doesn't count.
+        r.got_frame(since.checked_sub(Duration::from_secs(1)));
+        assert!(r.showing());
+        r.got_frame(Some(Instant::now()));
+        assert!(!r.showing());
+        // Readable even when the picture is back at once.
+        assert!(Resuming { since: Instant::now(), live: true }.showing());
+        // No picture for long: something else is the reason.
+        assert!(!Resuming { since: Instant::now().checked_sub(RESUMING_MAX).unwrap(), live: false }.showing());
     }
 }

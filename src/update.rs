@@ -104,13 +104,13 @@ pub fn check() -> Result<Option<String>> {
         .arg(page(None))
         .stderr(Stdio::piped())
         .output()
-        .context("starting curl")?;
+        .context(tr!("starting curl", "iniciando o curl"))?;
     if !out.status.success() {
         bail!("curl: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let Some(tag) = url.rsplit_once("/tag/").map(|(_, t)| t.to_string()) else {
-        bail!("no release found ({url:?})");
+        bail!(trf!("no release found ({url:?})", "nenhuma versão encontrada ({url:?})"));
     };
     Ok(newer(&tag, VERSION).then_some(tag))
 }
@@ -123,7 +123,7 @@ fn with_suffix(p: &Path, s: &str) -> PathBuf {
 
 /// The program's own file.
 fn exe() -> Result<PathBuf> {
-    let p = std::env::current_exe().context("finding the app's own file")?;
+    let p = std::env::current_exe().context(tr!("finding the app's own file", "procurando o arquivo do próprio app"))?;
     Ok(std::fs::canonicalize(&p).unwrap_or(p))
 }
 
@@ -131,7 +131,7 @@ fn exe() -> Result<PathBuf> {
 /// `progress` gets the bytes downloaded so far, now and then. Returns the
 /// program to start.
 pub fn install(tag: &str, progress: impl Fn(u64)) -> Result<PathBuf> {
-    let name = asset().context("there's no release for this system")?;
+    let name = asset().context(tr!("there's no release for this system", "não há versão para este sistema"))?;
     let exe = exe()?;
     let new = with_suffix(&exe, ".new");
     let base = format!("{}/{REPO}/releases/download/{tag}", base());
@@ -141,9 +141,13 @@ pub fn install(tag: &str, progress: impl Fn(u64)) -> Result<PathBuf> {
         .arg(format!("{base}/SHA256SUMS"))
         .stderr(Stdio::piped())
         .output()
-        .context("starting curl")?;
+        .context(tr!("starting curl", "iniciando o curl"))?;
     if !sums.status.success() {
-        bail!("couldn't get the release's checksums: {}", String::from_utf8_lossy(&sums.stderr).trim());
+        bail!(trf!(
+            "couldn't get the release's checksums: {}",
+            "não foi possível obter os checksums da versão: {}",
+            String::from_utf8_lossy(&sums.stderr).trim()
+        ));
     }
     let want = String::from_utf8_lossy(&sums.stdout)
         .lines()
@@ -151,7 +155,7 @@ pub fn install(tag: &str, progress: impl Fn(u64)) -> Result<PathBuf> {
             let (sum, file) = l.split_once(char::is_whitespace)?;
             (file.trim().trim_start_matches('*') == name).then(|| sum.trim().to_ascii_lowercase())
         })
-        .with_context(|| format!("the release has no checksum for {name}"))?;
+        .with_context(|| trf!("the release has no checksum for {name}", "a versão não tem checksum para {name}"))?;
 
     let _ = std::fs::remove_file(&new);
     let mut child = curl()
@@ -161,7 +165,7 @@ pub fn install(tag: &str, progress: impl Fn(u64)) -> Result<PathBuf> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .context("starting curl")?;
+        .context(tr!("starting curl", "iniciando o curl"))?;
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
@@ -175,13 +179,16 @@ pub fn install(tag: &str, progress: impl Fn(u64)) -> Result<PathBuf> {
             let _ = e.read_to_string(&mut msg);
         }
         let _ = std::fs::remove_file(&new);
-        bail!("download failed: {}", msg.trim());
+        bail!(trf!("download failed: {}", "o download falhou: {}", msg.trim()));
     }
 
-    let got = hex::encode(Sha256::digest(std::fs::read(&new).context("reading the download")?));
+    let got = hex::encode(Sha256::digest(std::fs::read(&new).context(tr!("reading the download", "lendo o download"))?));
     if got != want {
         let _ = std::fs::remove_file(&new);
-        bail!("the download is damaged (its checksum doesn't match); nothing was changed");
+        bail!(tr!(
+            "the download is damaged (its checksum doesn't match); nothing was changed",
+            "o download está corrompido (o checksum não confere); nada foi alterado",
+        ));
     }
     swap(&exe, &new)?;
     Ok(exe)
@@ -191,10 +198,10 @@ pub fn install(tag: &str, progress: impl Fn(u64)) -> Result<PathBuf> {
 fn swap(exe: &Path, new: &Path) -> Result<()> {
     let old = with_suffix(exe, ".old");
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old).context("moving the running app aside")?;
+    std::fs::rename(exe, &old).context(tr!("moving the running app aside", "movendo o app em execução"))?;
     if let Err(e) = std::fs::rename(new, exe) {
         let _ = std::fs::rename(&old, exe);
-        return Err(e).context("putting the new version in place");
+        return Err(e).context(tr!("putting the new version in place", "colocando a nova versão no lugar"));
     }
     Ok(())
 }
@@ -203,7 +210,7 @@ fn swap(exe: &Path, new: &Path) -> Result<()> {
 fn swap(exe: &Path, new: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(new, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::rename(new, exe).context("putting the new version in place")
+    std::fs::rename(new, exe).context(tr!("putting the new version in place", "colocando a nova versão no lugar"))
 }
 
 /// Starts the program at `exe`, on its own (the caller quits next).
@@ -215,7 +222,7 @@ pub fn relaunch(exe: &Path) -> Result<()> {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0000_0008); // DETACHED_PROCESS: no console
     }
-    c.spawn().context("starting the new version")?;
+    c.spawn().context(tr!("starting the new version", "iniciando a nova versão"))?;
     Ok(())
 }
 

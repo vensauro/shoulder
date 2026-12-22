@@ -84,7 +84,10 @@ pub fn start_capture(source: Option<String>, apps: &AppAudio, tx: mpsc::Sender<C
         return crate::pipewire::capture_apps(apps, tx);
         #[allow(unreachable_code)]
         {
-            bail!("choosing which apps to send only works on Windows and Linux (PipeWire)");
+            bail!(tr!(
+                "choosing which apps to send only works on Windows and Linux (PipeWire)",
+                "escolher quais apps enviar só funciona no Windows e no Linux (PipeWire)",
+            ));
         }
     }
     #[cfg(target_os = "linux")]
@@ -113,7 +116,10 @@ pub fn linux_parec(source: Option<String>, tx: mpsc::Sender<Chunk>) -> Result<St
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("could not run parec (install pulseaudio-utils)")?;
+        .context(tr!(
+            "could not run parec (install pulseaudio-utils)",
+            "não foi possível rodar o parec (instale o pulseaudio-utils)",
+        ))?;
     let mut out = child.stdout.take().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 48000 / 100 * 4];
@@ -141,13 +147,13 @@ fn cpal_capture(tx: mpsc::Sender<Chunk>) -> Result<String> {
             // recording of everything it plays.
             #[cfg(windows)]
             let (dev, sup) = {
-                let d = host.default_output_device().context("no audio output device")?;
+                let d = host.default_output_device().context(tr!("no audio output device", "nenhum dispositivo de saída de áudio"))?;
                 let s = d.default_output_config()?;
                 (d, s)
             };
             #[cfg(not(windows))]
             let (dev, sup) = {
-                let d = host.default_input_device().context("no audio input device")?;
+                let d = host.default_input_device().context(tr!("no audio input device", "nenhum dispositivo de entrada de áudio"))?;
                 let s = d.default_input_config()?;
                 (d, s)
             };
@@ -261,7 +267,7 @@ impl Player {
         std::thread::spawn(move || {
             let setup = || -> Result<cpal::Stream> {
                 let host = cpal::default_host();
-                let dev = host.default_output_device().context("no audio output device")?;
+                let dev = host.default_output_device().context(tr!("no audio output device", "nenhum dispositivo de saída de áudio"))?;
                 let sup = dev.default_output_config()?;
                 let (chans, fmt) = (sup.channels() as usize, sup.sample_format());
                 b.lock().unwrap().out_rate = sup.sample_rate().0;

@@ -31,6 +31,8 @@ Two computers are best. One is enough for most of it: open the app twice, or use
       Continue and Skip work.
 - [ ] Without ffmpeg, the app says so (and offers to download it on Windows).
 
+- [ ] In both languages (Settings → Language), no text is cut off and none is left in the other one.
+
 **Stream**
 - [ ] A screen, a window and a device each go live.
 - [ ] Friends hear the game, and don't hear themselves with "Everything except voice chat".
@@ -46,6 +48,8 @@ Two computers are best. One is enough for most of it: open the app twice, or use
 - [ ] Opened before the streamer is live, it waits and then starts.
 - [ ] Stopping removes the friend from the streamer's list at once.
 - [ ] Fullscreen, mute, volume and stats work, and volume is remembered.
+- [ ] Minimized for a few seconds, the sound goes on and the picture is back within about a second of
+      restoring the window, with a note saying why it waited.
 
 **Passwords**
 - [ ] Streaming with a wrong server password is refused; watching works without it.
