@@ -40,6 +40,8 @@ mod pipewire;
 #[cfg(all(feature = "client", windows))]
 mod win;
 #[cfg(all(feature = "client", windows))]
+mod tray;
+#[cfg(all(feature = "client", windows))]
 mod getffmpeg;
 #[cfg(feature = "client")]
 mod update;

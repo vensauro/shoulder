@@ -119,6 +119,14 @@ never while live or watching. *Remove Shoulder…* deletes everything it left on
 GNOME on Wayland draws no frame around other apps' windows, so shoulder's couldn't be moved. Drawing
 it ourselves makes it work, and look the same, everywhere.
 
+### Hiding to the tray is a button, and only on Windows
+
+✕ still stops the stream, so closing never leaves one running unnoticed. The button is there only
+while live, and the icon only while the window is hidden. If the stream ends meanwhile, the icon says
+why and the window stays hidden: coming up by itself could push a fullscreen game back.
+
+**Not on Linux:** a Wayland window can't hide itself, and GNOME shows no tray icons.
+
 ## Still open
 
 - **Rooms.** Only the streamer can send a screen or camera. A room where several people share, and

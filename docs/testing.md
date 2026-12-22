@@ -39,6 +39,8 @@ Two computers are best. One is enough for most of it: open the app twice, or use
 - [ ] The camera shows in the corner, and turns off and on.
 - [ ] Pause freezes the picture and mutes the sound; Resume brings both back.
 - [ ] The stream survives a game going fullscreen or a resolution change.
+- [ ] Windows: hidden to the tray, the stream goes on, and the icon opens the window, pauses and stops.
+      Restarting Explorer brings the icon back. If the server goes away, a notification says so.
 
 **Watch**
 - [ ] By name, by pasted link, and by **Open in the app** from the browser page.

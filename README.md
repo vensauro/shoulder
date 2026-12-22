@@ -56,6 +56,9 @@ On the **Stream** tab:
 While you're live you see who is watching, the fps and Mbps being sent, and why the quality was
 lowered if someone's connection can't keep up. You can minimize the window while you play.
 
+On Windows, the **⌄** button beside minimize hides the window to the tray (near the clock, maybe behind
+**^**). Click the icon to bring it back, or right-click it to pause or stop.
+
 - **Pause** (**P**, or **Ctrl+Shift+P** from any program on Windows if you turn it on) freezes the
   picture and mutes the sound.
 - **Camera on/off** (**C**).
