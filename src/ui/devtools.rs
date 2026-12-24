@@ -150,8 +150,9 @@ async fn handle(req: &Value, shell: &WeakEntity<Shell>, win: AnyWindowHandle, cx
             let at = target(req)?;
             let dy = req["dy"].as_f64().unwrap_or(-200.) as f32;
             let dx = req["dx"].as_f64().unwrap_or(0.) as f32;
+            let ctrl = req["ctrl"].as_bool().unwrap_or(false);
             cx.update_window(win, |_, window, cx| {
-                let modifiers = Modifiers::default();
+                let modifiers = if ctrl { Modifiers::secondary_key(cx) } else { Modifiers::default() };
                 let moved = MouseMoveEvent { position: at, pressed_button: None, modifiers };
                 window.dispatch_event(PlatformInput::MouseMove(moved), cx);
                 let scroll = ScrollEvent {
@@ -162,6 +163,27 @@ async fn handle(req: &Value, shell: &WeakEntity<Shell>, win: AnyWindowHandle, cx
                     source: Default::default(),
                 };
                 window.dispatch_event(PlatformInput::Scroll(scroll), cx);
+            })?;
+            next_frame(win, cx).await;
+            json!({ "ok": true })
+        }
+        "drag" => {
+            let at = target(req)?;
+            let by = point(
+                px(req["dx"].as_f64().unwrap_or(0.) as f32),
+                px(req["dy"].as_f64().unwrap_or(0.) as f32),
+            );
+            cx.update_window(win, |_, window, cx| {
+                let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+                let moved = |position, pressed_button| {
+                    PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button, modifiers })
+                };
+                window.dispatch_event(moved(at, None), cx);
+                let down = MouseDownEvent { button, position: at, modifiers, click_count: 1, first_mouse: false };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                window.dispatch_event(moved(at + by, Some(button)), cx);
+                let up = MouseUpEvent { button, position: at + by, modifiers, click_count: 1 };
+                window.dispatch_event(PlatformInput::MouseUp(up), cx);
             })?;
             next_frame(win, cx).await;
             json!({ "ok": true })
@@ -235,7 +257,7 @@ async fn handle(req: &Value, shell: &WeakEntity<Shell>, win: AnyWindowHandle, cx
             json!({ "ok": true })
         }
         _ => bail!(
-            "unknown cmd {cmd:?}; the commands are snapshot, click, hover, scroll, type, key, action, actions, screenshot, quit"
+            "unknown cmd {cmd:?}; the commands are snapshot, click, drag, hover, scroll, type, key, action, actions, screenshot, quit"
         ),
     };
     Ok(r)
@@ -405,6 +427,7 @@ fn state(s: &Shell, window: &Window, cx: &App) -> Value {
                 "jitter_ms": w.jitter_ms,
                 "dropped": w.dropped,
                 "volume": s.volume,
+                "zoom": [w.zoom.level, w.zoom.x, w.zoom.y],
                 "muted": s.muted,
                 "stats_shown": s.show_stats,
                 "camera_hidden": s.cam_hidden,

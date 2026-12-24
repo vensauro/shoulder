@@ -28,7 +28,7 @@ use crate::tray::{Tray, TrayEvent, TrayState};
 use crate::viewer::{Event, Shared, State, Watch, WatchParams};
 use anyhow::Result;
 use gpui::{
-    actions, canvas, div, img, prelude::*, px, rgb, rgba, size, svg, AnyElement, App, AssetSource, Bounds,
+    actions, canvas, div, img, prelude::*, px, relative, rgb, rgba, size, svg, AnyElement, App, AssetSource, Bounds,
     Context, CursorStyle,
     Decorations, DispatchPhase, Div, Entity, FocusHandle, Focusable, HitboxBehavior, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, RenderImage, ResizeEdge, ScrollEvent,
@@ -48,7 +48,7 @@ actions!(
     shoulder,
     [
         Submit, Back, ToggleFullscreen, FocusNext, Quit, ToggleMute, VolumeUp, VolumeDown, TogglePause, ToggleStats,
-        ToggleCamera, FocusPrev, ShowWatch, ShowHost, ShowSettings, GoLive
+        ToggleCamera, FocusPrev, ShowWatch, ShowHost, ShowSettings, GoLive, ZoomIn, ZoomOut, ZoomReset
     ]
 );
 
@@ -107,6 +107,7 @@ const ICON_SOUND: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" 
 const ICON_MUTED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6v4H5l3.5 3V3L5 6z"/><path d="M11 6l3.5 4"/><path d="M14.5 6 11 10"/></svg>"##;
 const ICON_STATS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 13V8.5"/><path d="M8 13V3"/><path d="M12.5 13V6"/></svg>"##;
 const ICON_FULLSCREEN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V2.5H6"/><path d="M10 2.5h3.5V6"/><path d="M13.5 10v3.5H10"/><path d="M6 13.5H2.5V10"/></svg>"##;
+const ICON_ZOOM: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.4 10.4 14 14"/><path d="M7 5.2v3.6"/><path d="M5.2 7h3.6"/></svg>"##;
 const ICON_WINDOWED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5V6H2.5"/><path d="M13.5 6H10V2.5"/><path d="M10 13.5V10h3.5"/><path d="M2.5 10H6v3.5"/></svg>"##;
 const ICON_CAMERA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="4.2" width="9" height="7.6" rx="1.6"/><path d="M10.8 7 14.2 5v6l-3.4-2"/></svg>"##;
 const ICON_CAMERA_OFF: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="4.2" width="9" height="7.6" rx="1.6"/><path d="M10.8 7 14.2 5v6l-3.4-2"/><path d="M1.5 1.5l13 13"/></svg>"##;
@@ -130,6 +131,7 @@ impl AssetSource for Assets {
             "icons/muted.svg" => Some(ICON_MUTED.as_bytes().into()),
             "icons/stats.svg" => Some(ICON_STATS.as_bytes().into()),
             "icons/fullscreen.svg" => Some(ICON_FULLSCREEN.as_bytes().into()),
+            "icons/zoom.svg" => Some(ICON_ZOOM.as_bytes().into()),
             "icons/windowed.svg" => Some(ICON_WINDOWED.as_bytes().into()),
             "icons/camera.svg" => Some(ICON_CAMERA.as_bytes().into()),
             "icons/camera-off.svg" => Some(ICON_CAMERA_OFF.as_bytes().into()),
@@ -221,6 +223,11 @@ pub fn run(launch: Launch) -> Result<()> {
             KeyBinding::new("up", VolumeUp, Some("Watching")),
             KeyBinding::new("down", VolumeDown, Some("Watching")),
             KeyBinding::new("i", ToggleStats, Some("Watching")),
+            KeyBinding::new("+", ZoomIn, Some("Watching")),
+            KeyBinding::new("shift-=", ZoomIn, Some("Watching")),
+            KeyBinding::new("=", ZoomIn, Some("Watching")),
+            KeyBinding::new("-", ZoomOut, Some("Watching")),
+            KeyBinding::new("0", ZoomReset, Some("Watching")),
             KeyBinding::new("p", TogglePause, Some("Live")),
             KeyBinding::new("c", ToggleCamera, Some("Live")),
             KeyBinding::new("c", ToggleCamera, Some("Watching")),
@@ -340,6 +347,71 @@ impl Resuming {
     }
 }
 
+/// The largest zoom while watching.
+const ZOOM_MAX: f32 = 8.;
+/// One press of + or -.
+const ZOOM_STEP: f32 = 1.25;
+
+/// Which part of the picture shows while watching. At zoom 1 the picture fits
+/// the window; its box is the whole window, black edges included.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Zoom {
+    level: f32,
+    /// The point of the box (0..=1 each way) in the middle of the window.
+    x: f32,
+    y: f32,
+}
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Self { level: 1., x: 0.5, y: 0.5 }
+    }
+}
+
+impl Zoom {
+    fn zoomed(&self) -> bool {
+        self.level > 1.
+    }
+
+    /// Zooms by `factor`, keeping what's at `at` (0..=1 of the window) in place.
+    /// `fit` is the share of the window the picture takes at zoom 1.
+    fn by(&mut self, factor: f32, at: (f32, f32), fit: (f32, f32)) {
+        let old = self.level;
+        self.level = (old * factor).clamp(1., ZOOM_MAX);
+        // Steps back out land on the whole picture, not on 100.01%.
+        if self.level < 1.01 {
+            self.level = 1.;
+        }
+        let k = 1. / old - 1. / self.level;
+        self.x += (at.0 - 0.5) * k;
+        self.y += (at.1 - 0.5) * k;
+        self.keep_inside(fit);
+    }
+
+    /// Moves the picture by a share of the window.
+    fn pan(&mut self, dx: f32, dy: f32, fit: (f32, f32)) {
+        self.x -= dx / self.level;
+        self.y -= dy / self.level;
+        self.keep_inside(fit);
+    }
+
+    /// No black past the picture's edges, except where it's smaller than the
+    /// window: there it stays centred.
+    fn keep_inside(&mut self, fit: (f32, f32)) {
+        let room = |fit: f32| ((fit - 1. / self.level) / 2.).max(0.);
+        let (rx, ry) = (room(fit.0), room(fit.1));
+        self.x = self.x.clamp(0.5 - rx, 0.5 + rx);
+        self.y = self.y.clamp(0.5 - ry, 0.5 + ry);
+    }
+}
+
+/// The share of a `win` sized window (0..=1 each way) that a `pic` sized picture takes.
+fn fit_share(pic: (f32, f32), win: (f32, f32)) -> (f32, f32) {
+    let s = (win.0 / pic.0).min(win.1 / pic.1);
+    let share = (pic.0 * s / win.0, pic.1 * s / win.1);
+    if share.0.is_finite() && share.1.is_finite() { share } else { (1., 1.) }
+}
+
 struct Watching {
     watch: Watch,
     nick: String,
@@ -356,7 +428,18 @@ struct Watching {
     dropped_s: u64,
     cam: CamImage,
     resuming: Option<Resuming>,
+    zoom: Zoom,
+    /// Dragging the zoomed picture: where the mouse was last.
+    pan_from: Option<gpui::Point<Pixels>>,
     _events: Task<()>,
+}
+
+impl Watching {
+    fn fit_share(&self, window: &Window) -> (f32, f32) {
+        let win = window.viewport_size();
+        let Some((w, h)) = self.res else { return (1., 1.) };
+        fit_share((w as f32, h as f32), (f32::from(win.width), f32::from(win.height)))
+    }
 }
 
 /// The host's camera picture, while watching.
@@ -1734,6 +1817,8 @@ impl Shell {
             dropped_s: 0,
             cam: CamImage::default(),
             resuming: None,
+            zoom: Zoom::default(),
+            pan_from: None,
             _events: events,
         });
         window.focus(&self.focus, cx);
@@ -1866,6 +1951,30 @@ impl Shell {
         self.show_controls(cx);
     }
 
+    /// Zooms the picture around `at`, a point in the window (default: the middle).
+    fn zoom_by(&mut self, factor: f32, at: Option<gpui::Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+        let Some(w) = self.watching.as_mut().filter(|w| w.picture.image.is_some()) else { return };
+        let win = window.viewport_size();
+        let at = at.map_or((0.5, 0.5), |p| (p.x / win.width, p.y / win.height));
+        w.zoom.by(factor, at, w.fit_share(window));
+        self.show_controls(cx);
+    }
+
+    fn zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_by(ZOOM_STEP, None, window, cx);
+    }
+
+    fn zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_by(1. / ZOOM_STEP, None, window, cx);
+    }
+
+    fn zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(w) = self.watching.as_mut() {
+            w.zoom = Zoom::default();
+            self.show_controls(cx);
+        }
+    }
+
     /// Shows the controls for a few seconds.
     fn show_controls(&mut self, cx: &mut Context<Self>) {
         self.controls_shown = Some(Instant::now());
@@ -1895,6 +2004,16 @@ impl Shell {
 
     /// While watching, the bars come up when the mouse goes near their edge.
     fn watch_mouse_moved(&mut self, e: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        if let Some(w) = self.watching.as_mut() {
+            if e.pressed_button != Some(MouseButton::Left) {
+                w.pan_from = None;
+            } else if let Some(from) = w.pan_from.replace(e.position) {
+                let win = window.viewport_size();
+                let by = e.position - from;
+                w.zoom.pan(by.x / win.width, by.y / win.height, w.fit_share(window));
+                cx.notify();
+            }
+        }
         let y = f32::from(e.position.y);
         let h = f32::from(window.viewport_size().height);
         let fresh = |t: Option<Instant>| t.is_none_or(|t| t.elapsed() > Duration::from_millis(300));
@@ -3985,7 +4104,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
                 ),
                 Some(p) => {
-                    let screen = screen.relative().child(view_meter(p.watch.shared.clone()));
+                    let screen = screen.relative().child(view_meter(p.watch.shared.clone(), 1.));
                     let screen = match &p.picture.image {
                         Some(i) => screen.child(fit_picture(i.clone())),
                         None => screen.child(tr!("Starting the preview…", "Iniciando a prévia…")),
@@ -4169,6 +4288,10 @@ impl Shell {
         let nick = w.nick.clone();
         let image = w.picture.image.clone();
         let shared = w.watch.shared.clone();
+        // The window or the stream may have changed shape.
+        let fit = w.fit_share(window);
+        w.zoom.keep_inside(fit);
+        let zoom = w.zoom;
         let cam = w.cam.showing(&shared).filter(|_| status.is_none());
         let has_cam = cam.is_some();
         // Up when the mouse goes near the bottom, while hovered, when pinned,
@@ -4178,6 +4301,10 @@ impl Shell {
             || self.bars_pinned
             || status.is_some()
             || self.controls_shown.is_some_and(|t| t.elapsed() < CONTROLS_SHOWN);
+        // A clicked button keeps the keyboard; hidden, it would take the shortcuts with it.
+        if !show && !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
         let cam_box = cam.filter(|_| !self.cam_hidden).map(|(i, aspect)| {
             // A fifth of the window across, within reason.
             let vw = f32::from(window.viewport_size().width);
@@ -4208,7 +4335,7 @@ impl Shell {
             }
         });
         let controls = show.then(|| {
-            self.render_controls(nick, live_stats, has_sound, has_cam, window.is_fullscreen(), cx)
+            self.render_controls(nick, live_stats, has_sound, has_cam, zoom, window.is_fullscreen(), cx)
         });
         div()
             .key_context("Watching")
@@ -4219,8 +4346,19 @@ impl Shell {
             .on_action(cx.listener(Self::volume_down))
             .on_action(cx.listener(Self::toggle_stats))
             .on_action(cx.listener(Self::toggle_camera))
-            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_reset))
+            .on_pinch(cx.listener(|this, e: &gpui::PinchEvent, window, cx| {
+                this.zoom_by((1. + e.delta).max(0.1), Some(e.position), window, cx);
+            }))
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
                 let dy = e.delta.pixel_delta(px(20.)).y;
+                if e.modifiers.secondary(cx) {
+                    // About 20% for one notch of a wheel.
+                    this.zoom_by((f32::from(dy) * 0.003).exp(), Some(e.position), window, cx);
+                    return;
+                }
                 if dy > px(0.) {
                     this.change_volume(0.05, cx);
                 } else if dy < px(0.) {
@@ -4230,22 +4368,28 @@ impl Shell {
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| this.watch_mouse_moved(e, window, cx)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|_, e: &MouseDownEvent, window, _| {
+                cx.listener(|this, e: &MouseDownEvent, window, _| {
                     if e.click_count == 2 {
                         window.toggle_fullscreen();
+                    } else if let Some(w) = this.watching.as_mut().filter(|w| w.zoom.zoomed()) {
+                        w.pan_from = Some(e.position);
                     }
                 }),
             )
             .size_full()
             .relative()
+            .overflow_hidden()
+            .when(zoom.zoomed(), |d| d.cursor(CursorStyle::OpenHand))
             .bg(gpui::black())
             .text_color(rgb(TEXT))
-            .child(view_meter(shared))
-            .children(
-                image
-                    .clone()
-                    .map(fit_picture),
-            )
+            .child(view_meter(shared, zoom.level))
+            .children(image.map(|i| {
+                fit_picture(i)
+                    .left(relative(0.5 - zoom.x * zoom.level))
+                    .top(relative(0.5 - zoom.y * zoom.level))
+                    .w(relative(zoom.level))
+                    .h(relative(zoom.level))
+            }))
             .children(status.map(|s| {
                 div()
                     .absolute()
@@ -4291,6 +4435,7 @@ impl Shell {
         live_stats: Option<String>,
         has_sound: bool,
         has_cam: bool,
+        zoom: Zoom,
         fullscreen: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -4405,6 +4550,36 @@ impl Shell {
                 icon_button("camera", icon, tip, false)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_camera(&ToggleCamera, window, cx)))
             }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .children(zoom.zoomed().then(|| {
+                        div().text_size(px(13.)).text_color(rgb(MUTED)).child(format!("{:.0}%", zoom.level * 100.))
+                    }))
+                    .child(
+                        icon_button(
+                            "zoom",
+                            "icons/zoom.svg",
+                            if zoom.zoomed() {
+                                tr!("Show the whole picture · 0", "Mostrar a imagem inteira · 0")
+                            } else if cfg!(target_os = "macos") {
+                                tr!("Zoom in · Cmd+scroll or + / −, drag to move", "Ampliar · Cmd+rolagem ou + / −, arraste para mover")
+                            } else {
+                                tr!("Zoom in · Ctrl+scroll or + / −, drag to move", "Ampliar · Ctrl+rolagem ou + / −, arraste para mover")
+                            },
+                            zoom.zoomed(),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if zoom.zoomed() {
+                                this.zoom_reset(&ZoomReset, window, cx);
+                            } else {
+                                this.zoom_by(2., None, window, cx);
+                            }
+                        })),
+                    ),
+            )
             .child(
                 icon_button("stats", "icons/stats.svg", tr!("Stats · I", "Estatísticas · I"), self.show_stats)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_stats(&ToggleStats, window, cx))),
@@ -4789,13 +4964,14 @@ fn fit_picture(i: Arc<RenderImage>) -> gpui::Img {
 }
 
 /// Fills its parent without drawing anything, and tells the decoder how many
-/// device pixels the picture gets, so it can send smaller frames to a small view.
-fn view_meter(shared: Arc<Shared>) -> impl IntoElement {
+/// device pixels the picture gets, so it can send smaller frames to a small view
+/// (and all the detail there is to a zoomed one).
+fn view_meter(shared: Arc<Shared>, zoom: f32) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
             let s = window.scale_factor();
-            let w = (f32::from(bounds.size.width) * s).round() as u32;
-            let h = (f32::from(bounds.size.height) * s).round() as u32;
+            let w = (f32::from(bounds.size.width) * s * zoom).round() as u32;
+            let h = (f32::from(bounds.size.height) * s * zoom).round() as u32;
             shared.set_view_size(w, h);
         },
         |_, _, _, _| {},
@@ -5545,6 +5721,44 @@ mod tests {
         assert_eq!(stale.len(), 1);
         assert!(Arc::ptr_eq(&stale[0], &drawn));
         assert!(p.stale.is_empty());
+    }
+
+    #[test]
+    fn zoom_keeps_the_point_under_the_mouse() {
+        let mut z = Zoom::default();
+        let at = (0.8, 0.3);
+        // The point of the box shown at `at`.
+        let under = |z: &Zoom| (z.x + (at.0 - 0.5) / z.level, z.y + (at.1 - 0.5) / z.level);
+        let before = under(&z);
+        for _ in 0..4 {
+            z.by(ZOOM_STEP, at, (1., 1.));
+            let now = under(&z);
+            assert!((now.0 - before.0).abs() < 1e-4 && (now.1 - before.1).abs() < 1e-4);
+        }
+        for _ in 0..4 {
+            z.by(1. / ZOOM_STEP, (0.1, 0.9), (1., 1.));
+        }
+        assert_eq!(z, Zoom::default());
+        z.by(1000., at, (1., 1.));
+        assert_eq!(z.level, ZOOM_MAX);
+    }
+
+    #[test]
+    fn zoomed_picture_stays_in_the_window() {
+        // A wide window: black at the sides.
+        let fit = fit_share((1600., 900.), (3200., 900.));
+        assert_eq!(fit, (0.5, 1.));
+        let mut z = Zoom::default();
+        z.by(1.5, (0.9, 0.5), fit);
+        // Still narrower than the window: centred.
+        assert_eq!(z.x, 0.5);
+        z.by(4. / 1.5, (0.5, 0.5), fit);
+        z.pan(-10., 10., fit);
+        // The right and top edges of the picture are at the window's.
+        assert!((z.x + 0.5 / z.level - 0.75).abs() < 1e-4);
+        assert!((z.y - 0.5 / z.level).abs() < 1e-4);
+        // No picture size yet.
+        assert_eq!(fit_share((0., 0.), (100., 100.)), (1., 1.));
     }
 
     #[test]

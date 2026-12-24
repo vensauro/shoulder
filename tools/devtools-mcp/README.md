@@ -15,7 +15,7 @@ Two parts:
 
 `app_start` (builds into `target/devtools`, then opens the app; again after code
 changes), `app_stop`, `app_snapshot`, `app_click`, `app_type`, `app_key`,
-`app_scroll`, `app_hover`, `app_action`, `app_actions`, `app_screenshot` (Windows only),
+`app_scroll`, `app_drag`, `app_hover`, `app_action`, `app_actions`, `app_screenshot` (Windows only),
 `app_logs`.
 
 ## Without MCP

@@ -57,6 +57,7 @@ const TEXTS = {
   watching: `Assistindo <b id="bar-host"></b>`,
   mute: `Silenciar`,
   hideCamera: `Esconder câmera`,
+  zoom: `Zoom`,
   stats: `Estatísticas`,
   fullscreen: `Tela cheia`,
 };
@@ -66,6 +67,7 @@ const ATTRS = {
   "paste-link": { placeholder: "Recebeu um link? Cole aqui", "aria-label": "Link da transmissão" },
   me: { placeholder: "opcional" },
   cam: { title: "Clique: mover · C: esconder" },
+  zoom: { title: "Ctrl+rolagem, + / − ou pinça; arraste para mover; 0: imagem inteira" },
   full: { title: "F ou clique duplo" },
 };
 
