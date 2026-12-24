@@ -341,6 +341,7 @@ class VideoPipe {
     if (this.canvas.width !== f.displayWidth || this.canvas.height !== f.displayHeight) {
       this.canvas.width = f.displayWidth;
       this.canvas.height = f.displayHeight;
+      if (this.canvas === $("video")) zoom.apply();
     }
     this.ctx.drawImage(f, 0, 0);
     f.close();
@@ -457,6 +458,7 @@ const watcher = {
     }
     $("intro").hidden = true;
     $("stage").hidden = false;
+    zoom.reset();
     this.running = true;
     this.attempt = 0;
     this.loop();
@@ -745,6 +747,54 @@ function toggleFullscreen() {
   else $("stage").requestFullscreen().catch(() => {});
 }
 
+/// Which part of the picture shows. At level 1 it fits the window. Same as
+/// `Zoom` in src/ui/mod.rs: x and y are the point of the canvas's box (0 to 1)
+/// in the middle of the window.
+const ZOOM_MAX = 8, ZOOM_STEP = 1.25;
+const zoom = {
+  level: 1, x: 0.5, y: 0.5,
+
+  /// Zooms by `factor`, keeping what's at (px, py) in the window in place.
+  by(factor, px = innerWidth / 2, py = innerHeight / 2) {
+    const old = this.level;
+    this.level = Math.min(ZOOM_MAX, Math.max(1, old * factor));
+    if (this.level < 1.01) this.level = 1;
+    const k = 1 / old - 1 / this.level;
+    this.x += (px / innerWidth - 0.5) * k;
+    this.y += (py / innerHeight - 0.5) * k;
+    this.apply();
+  },
+
+  pan(dx, dy) {
+    this.x -= dx / innerWidth / this.level;
+    this.y -= dy / innerHeight / this.level;
+    this.apply();
+  },
+
+  reset() {
+    this.level = 1;
+    this.apply();
+  },
+
+  apply() {
+    const c = $("video");
+    // No black past the picture's edges, except where it's smaller than the window.
+    const s = Math.min(innerWidth / c.width, innerHeight / c.height);
+    const inside = (v, share) => {
+      const room = Math.max(0, (share - 1 / this.level) / 2);
+      return Math.min(0.5 + room, Math.max(0.5 - room, v));
+    };
+    this.x = inside(this.x, (c.width * s) / innerWidth);
+    this.y = inside(this.y, (c.height * s) / innerHeight);
+    const left = (0.5 - this.x * this.level) * innerWidth;
+    const top = (0.5 - this.y * this.level) * innerHeight;
+    const zoomed = this.level > 1;
+    c.style.transform = zoomed ? `translate(${left}px, ${top}px) scale(${this.level})` : "";
+    c.classList.toggle("zoomed", zoomed);
+    say($("zoom"), zoomed ? `${Math.round(this.level * 100)}%` : "Zoom");
+  },
+};
+
 function toggleCam() {
   camHidden = !camHidden;
   localStorage.setItem("shoulder-cam-hidden", camHidden ? "1" : "0");
@@ -758,6 +808,41 @@ $("mute").onclick = () => { muted = !muted; applyVolume(); };
 $("vol").oninput = (e) => { volume = Number(e.target.value); muted = false; applyVolume(); };
 $("full").onclick = toggleFullscreen;
 $("video").ondblclick = toggleFullscreen;
+$("zoom").onclick = () => { if (zoom.level > 1) zoom.reset(); else zoom.by(2); };
+addEventListener("resize", () => zoom.apply());
+$("stage").addEventListener("wheel", (e) => {
+  // A touchpad pinch comes as Ctrl+wheel too.
+  if (!e.ctrlKey && !e.metaKey) return;
+  e.preventDefault();
+  const dy = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? e.deltaY * 33 : e.deltaY;
+  // Wheels send ~100 a notch, pinches a few at a time.
+  zoom.by(Math.exp(-dy * (Math.abs(dy) < 50 ? 0.01 : 0.002)), e.clientX, e.clientY);
+}, { passive: false });
+
+// One finger (or the mouse) moves the zoomed picture, two pinch it.
+const fingers = new Map();
+$("video").addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  $("video").setPointerCapture(e.pointerId);
+});
+$("video").addEventListener("pointermove", (e) => {
+  const was = fingers.get(e.pointerId);
+  if (!was) return;
+  const now = { x: e.clientX, y: e.clientY };
+  const other = [...fingers].find(([id]) => id !== e.pointerId)?.[1];
+  fingers.set(e.pointerId, now);
+  if (!other) {
+    zoom.pan(now.x - was.x, now.y - was.y);
+    return;
+  }
+  const apart = (p) => Math.max(1, Math.hypot(p.x - other.x, p.y - other.y));
+  zoom.pan((now.x - was.x) / 2, (now.y - was.y) / 2);
+  zoom.by(apart(now) / apart(was), (now.x + other.x) / 2, (now.y + other.y) / 2);
+});
+for (const end of ["pointerup", "pointercancel"]) {
+  $("video").addEventListener(end, (e) => fingers.delete(e.pointerId));
+}
 $("cam-toggle").onclick = toggleCam;
 $("cam").onclick = () => {
   camCorner = (camCorner + 1) % 4;
@@ -780,6 +865,11 @@ document.addEventListener("keydown", (e) => {
     applyVolume();
   } else if (k === "i") $("stats").hidden = !$("stats").hidden;
   else if (k === "c") toggleCam();
+  // With Ctrl they're the browser's own zoom.
+  else if (e.ctrlKey || e.metaKey) return;
+  else if (k === "+" || k === "=") zoom.by(ZOOM_STEP);
+  else if (k === "-") zoom.by(1 / ZOOM_STEP);
+  else if (k === "0") zoom.reset();
 });
 
 // The bar hides when the mouse rests.

@@ -48,6 +48,8 @@ Two computers are best. One is enough for most of it: open the app twice, or use
 - [ ] Opened before the streamer is live, it waits and then starts.
 - [ ] Stopping removes the friend from the streamer's list at once.
 - [ ] Fullscreen, mute, volume and stats work, and volume is remembered.
+- [ ] Ctrl+scroll zooms where the mouse is, dragging moves the picture, and 0 shows all of it, in the app
+      and in the browser. Scrolling without Ctrl still changes the volume in the app.
 - [ ] Minimized for a few seconds, the sound goes on and the picture is back within about a second of
       restoring the window, with a note saying why it waited.
 

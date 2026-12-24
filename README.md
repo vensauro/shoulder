@@ -80,6 +80,7 @@ about a second after you restore it.
 | **Esc** | Leave fullscreen, then go back |
 | **M**, **↑ / ↓** | Mute, volume |
 | **C** | Hide or show their camera (click it to move it to another corner) |
+| **Ctrl+scroll**, **+ / −**, pinch | Zoom in and out (**Cmd** on macOS). Drag to move the picture, **0** to see all of it |
 | **I** | Stats: delay, dropped frames, Mbps |
 
 ### Share links

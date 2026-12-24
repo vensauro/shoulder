@@ -101,6 +101,10 @@ fn tools() -> Value {
     let mut scroll = target;
     scroll["dy"] = json!({ "type": "number", "description": "Pixels; negative scrolls down (default -200)" });
     scroll["dx"] = json!({ "type": "number" });
+    let mut drag = scroll.clone();
+    drag["dy"] = json!({ "type": "number", "description": "Pixels to move down" });
+    drag["dx"] = json!({ "type": "number", "description": "Pixels to move right" });
+    scroll["ctrl"] = json!({ "type": "boolean", "description": "Hold Ctrl (Cmd on macOS)" });
     json!([
         {
             "name": "app_start",
@@ -152,6 +156,11 @@ fn tools() -> Value {
             "name": "app_scroll",
             "description": "Scroll at an element or a point.",
             "inputSchema": { "type": "object", "properties": scroll },
+        },
+        {
+            "name": "app_drag",
+            "description": "Drag with the left button from an element or a point, by dx and dy.",
+            "inputSchema": { "type": "object", "properties": drag },
         },
         {
             "name": "app_hover",
@@ -207,6 +216,7 @@ impl App {
             "app_type" => forward("type", args),
             "app_key" => forward("key", args),
             "app_scroll" => forward("scroll", args),
+            "app_drag" => forward("drag", args),
             "app_hover" => forward("hover", args),
             "app_action" => forward("action", args),
             "app_actions" => send(json!({ "cmd": "actions" })).map(|v| {
