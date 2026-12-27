@@ -367,10 +367,13 @@ fn has_filter(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Asks `f` once per ffmpeg binary (the app may download one while it runs).
+/// Asks `f` once per ffmpeg binary: the app may download one while it runs,
+/// also over an older one in the same place, which the file's date tells apart.
 #[cfg(windows)]
 fn cached(cache: &std::sync::Mutex<Option<(String, bool)>>, f: impl FnOnce() -> bool) -> bool {
     let bin = ffmpeg_bin();
+    let date = std::fs::metadata(&bin).and_then(|m| m.modified()).ok();
+    let bin = format!("{bin} {date:?}");
     let mut c = cache.lock().unwrap();
     match &*c {
         Some((b, v)) if *b == bin => *v,
@@ -409,6 +412,27 @@ fn gpu_scale_works() -> bool {
 fn has_gfxcapture() -> bool {
     static C: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
     cached(&C, || has_filter("gfxcapture"))
+}
+
+/// Whether windows are captured the old way (GDI), which misses what a program
+/// draws with the GPU: embedded browsers, video, many games. Runs ffmpeg the
+/// first time.
+#[cfg(windows)]
+pub fn old_window_capture() -> bool {
+    !has_gfxcapture()
+}
+
+#[cfg(not(windows))]
+pub fn old_window_capture() -> bool {
+    false
+}
+
+/// Whether an ffmpeg downloaded by the app would be the one used: not when
+/// `SHOULDER_FFMPEG` or one next to the program comes first.
+#[cfg(windows)]
+pub fn download_would_be_used() -> bool {
+    let bin = ffmpeg_bin();
+    bin == "ffmpeg" || std::path::Path::new(&bin) == own_ffmpeg()
 }
 
 /// `hwnd=0x1234` → `4660`, as gfxcapture's `hwnd` option takes it.
@@ -465,8 +489,9 @@ pub fn ffmpeg_args(e: Encoder, o: &Opts) -> Vec<String> {
             Encoder::X264 | Encoder::Vaapi => Some(to_yuv.clone()),
         }
     } else if let Some(win) = o.window.as_ref().filter(|w| hwnd_number(w).is_none() || !has_gfxcapture()) {
-        // An older ffmpeg: GDI copies the part of the screen where the window
-        // is, so whatever covers it shows, and games often freeze on one frame.
+        // An older ffmpeg: GDI misses what the program draws with the GPU
+        // (embedded browsers, video), and games often freeze on one frame.
+        // The app says so where the window is picked (`old_window_capture`).
         push(&mut a, &[
             "-f",
             "gdigrab",

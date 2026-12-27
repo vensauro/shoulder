@@ -28,7 +28,9 @@ Download the app from [Releases](https://github.com/vensauro/shoulder/releases/l
     already there on desktops running PipeWire).
 
 ffmpeg 6.1 or newer is best; an older one works, with lower quality at the same bitrate (H.264 only).
-An `ffmpeg` next to the program is used before the installed one.
+On Windows, sharing **one window** needs 9 or newer to show all of it (videos and web pages inside it
+too); with an older one, the app says so and offers to download it. An `ffmpeg` next to the program is
+used before the installed one.
 
 **The first time**, the app asks for a server address: the server passes your stream on to your
 friends. Get it from whoever runs one, or [run your own](docs/server.md). Press **Skip for now** if a
@@ -117,6 +119,9 @@ The app remembers what you type, passwords included, in plain text in its settin
   lost and why ([how to read it](docs/testing.md#when-a-stream-stutters)).
 - **A fullscreen game shows black (Windows):** use borderless windowed. Some drivers don't allow
   capturing exclusive fullscreen.
+- **Part of a shared window is missing or frozen (Windows):** ffmpeg is older than 9. Pick the window
+  again on the **Stream** tab and press **Download a newer ffmpeg**. A minimized window doesn't
+  update either.
 - **The camera doesn't open:** another app (Discord, OBS) may be using it. The live screen says why.
 - **A device sent instead of the screen** brings only its picture; the sound is still the PC's.
 - **Only the streamer** can send a camera.
