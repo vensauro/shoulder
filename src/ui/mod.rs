@@ -572,6 +572,8 @@ struct Shell {
     focus: FocusHandle,
     tab: Tab,
     ffmpeg: Ffmpeg,
+    /// The ffmpeg found is too old to capture windows well.
+    old_ffmpeg: bool,
     _ffmpeg_task: Option<Task<()>>,
     update: Update,
     /// Settings: what the last check found, when the user asked for one.
@@ -719,6 +721,7 @@ impl Shell {
             focus: cx.focus_handle(),
             tab: if first_run { Tab::Setup } else { Tab::Watch },
             ffmpeg: Ffmpeg::Checking,
+            old_ffmpeg: false,
             _ffmpeg_task: None,
             update: Update::None,
             update_note: None,
@@ -1134,8 +1137,15 @@ impl Shell {
     fn check_ffmpeg(&mut self, cx: &mut Context<Self>) {
         self.ffmpeg = Ffmpeg::Checking;
         self._ffmpeg_task = Some(cx.spawn(async move |this, cx| {
-            let ok = cx.background_executor().spawn(async { crate::capture::check_ffmpeg().is_ok() }).await;
+            let (ok, old) = cx
+                .background_executor()
+                .spawn(async {
+                    let ok = crate::capture::check_ffmpeg().is_ok();
+                    (ok, ok && crate::capture::old_window_capture())
+                })
+                .await;
             let _ = this.update(cx, |s, cx| {
+                s.old_ffmpeg = old;
                 s.ffmpeg = if ok { Ffmpeg::Found } else { Ffmpeg::Missing };
                 cx.notify();
             });
@@ -1149,6 +1159,7 @@ impl Shell {
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let r = crate::getffmpeg::download(|b| got.store(b, Relaxed));
+            let r = r.map(|_| crate::capture::old_window_capture());
             let _ = tx.send_blocking(r.map_err(|e| format!("{e:#}")));
         });
         self._ffmpeg_task = Some(cx.spawn(async move |this, cx| {
@@ -1166,7 +1177,8 @@ impl Shell {
             };
             let _ = this.update(cx, |s, cx| {
                 s.ffmpeg = match result {
-                    Ok(_) => {
+                    Ok(old) => {
+                        s.old_ffmpeg = old;
                         // What this PC decodes couldn't be found out without ffmpeg.
                         crate::decode::warm_up();
                         Ffmpeg::Found
@@ -1176,6 +1188,42 @@ impl Shell {
                 cx.notify();
             });
         }));
+    }
+
+    /// Where a window is picked: says when ffmpeg is too old to capture it
+    /// whole, and offers a newer one.
+    #[cfg(windows)]
+    fn render_old_ffmpeg(&self, cx: &mut Context<Self>) -> Option<Div> {
+        // While downloading, or if that failed, the panel at the top says so.
+        if !self.old_ffmpeg || !matches!(self.ffmpeg, Ffmpeg::Found) {
+            return None;
+        }
+        let warning = banner(
+            tr!(
+                "Your ffmpeg is too old to capture windows well: parts of the window may be missing or frozen, \
+                 like videos and web pages inside it. Version 9 or newer fixes it.",
+                "Seu ffmpeg é antigo demais para capturar janelas direito: partes da janela podem sumir ou congelar, \
+                 como vídeos e páginas dentro dela. A versão 9 ou mais nova resolve.",
+            )
+            .into(),
+            true,
+        );
+        let fix = if crate::capture::download_would_be_used() {
+            let label = trf!("Download a newer ffmpeg (about {} MB)", "Baixar um ffmpeg mais novo (cerca de {} MB)", crate::getffmpeg::SIZE_MB);
+            div().flex().child(chip("update-ffmpeg".into(), label, true).on_click(cx.listener(|this, _, _, cx| {
+                this.download_ffmpeg(cx);
+                cx.notify();
+            })))
+        } else {
+            // One the app can't replace: SHOULDER_FFMPEG, or next to the program.
+            hint(trf!("Replace this one:  {}", "Troque este:  {}", crate::capture::ffmpeg_bin()))
+        };
+        Some(div().flex().flex_col().gap(px(8.)).child(warning).child(fix))
+    }
+
+    #[cfg(not(windows))]
+    fn render_old_ffmpeg(&self, _: &mut Context<Self>) -> Option<Div> {
+        None
     }
 
     /// Says when ffmpeg is missing, and offers to get it.
@@ -2933,7 +2981,8 @@ impl Shell {
         let own = crate::capture::own_ffmpeg();
         let using_own = downloaded.is_some() && std::path::Path::new(&used) == own;
         let text = match (&self.ffmpeg, downloaded) {
-            (Ffmpeg::Missing | Ffmpeg::Failed(_), _) => tr!("Not installed.", "Não instalado.").to_string(),
+            // Failing to get a newer one leaves the old one working.
+            (Ffmpeg::Missing | Ffmpeg::Failed(_), _) if !self.old_ffmpeg => tr!("Not installed.", "Não instalado.").to_string(),
             (_, Some(size)) if using_own => trf!("Downloaded by this app ({} MB), in {}", "Baixado por este app ({} MB), em {}",
                 size / 1_000_000,
                 own.parent().map(|d| d.display().to_string()).unwrap_or_default()
@@ -3492,6 +3541,7 @@ impl Shell {
                             },
                         ))),
                 )
+                .children(self.render_old_ffmpeg(cx))
                 .child(div().flex().flex_col().gap(px(4.)).children(rows))
                 .children(many.then(|| {
                     let label = if self.show_all_windows {
